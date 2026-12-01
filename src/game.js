@@ -2350,7 +2350,48 @@
 
   // --- Luce dei fari sui muri ----------------------------------------------
   const headGlows = [];
+  // Fascio dei fari a terra: tre ventagli (vicino più chiaro) nella stessa
+  // scena dell'auto, ricalcolati a ogni fotogramma: non resta mai indietro.
+  const beamMeshes = [];
+  function renderHeadBeam(scene, pose) {
+    const rings = onFoot.active ? [] : world.headlightRings || [];
+    for (let i = 0; i < Math.max(rings.length, beamMeshes.length); i++) {
+      let b = beamMeshes[i];
+      if (!b && i < rings.length) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(64 * 9), 3));
+        const mat = new THREE.MeshBasicMaterial({ color: 0xfff1c2, transparent: true, opacity: 0.1, depthWrite: false, side: THREE.DoubleSide });
+        b = { mesh: new THREE.Mesh(geo, mat), geo, mat };
+        b.mesh.renderOrder = 2;
+        b.mesh.frustumCulled = false;
+        beamMeshes.push(b);
+        scene.add(b.mesh);
+      }
+      if (!b) continue;
+      const r = rings[i];
+      b.mesh.visible = !!r;
+      if (!r) continue;
+      b.mat.opacity = r.o;
+      // ventaglio dal centro dei fari verso i punti del contorno
+      const arr = b.geo.attributes.position.array;
+      const pts = r.ring;
+      let n = 0;
+      for (let k = 0; k < pts.length && n < 63; k++) {
+        const p0 = pts[k];
+        const p1 = pts[(k + 1) % pts.length];
+        arr.set([r.cx - pose.x, 0.04 + i * 0.005, r.cy - pose.y, p0[0] - pose.x, 0.04 + i * 0.005, p0[1] - pose.y, p1[0] - pose.x, 0.04 + i * 0.005, p1[1] - pose.y], n * 9);
+        n++;
+      }
+      b.geo.setDrawRange(0, n * 3);
+      b.geo.attributes.position.needsUpdate = true;
+    }
+  }
+  // Finestre accese di sera e di notte sui palazzi vicini (windows.js)
+  const nightWindows = window.NightWindows ? window.NightWindows.create({ getScene: () => car3d && car3d.scene() }) : null;
   function renderHeadlightGlows(dt, pose) {
+    if (nightWindows) nightWindows.render(pose);
+    const sceneB = car3d && car3d.scene();
+    if (sceneB) renderHeadBeam(sceneB, pose);
     const hits = world.headlightHits;
     const scene = car3d && car3d.scene();
     if (!scene) return;
@@ -2641,6 +2682,10 @@
     updateCarVisuals(dt, input);
     updateStats(dt);
     updateStunts(dt);
+    if (nightWindows) {
+      const foW = focus();
+      nightWindows.update({ x: foW.x, y: foW.y }, buildingCache, world.night, world.hour());
+    }
     const fo = focus();
     const mmCenter = onFoot.active ? { x: fo.x, y: fo.y, theta: onFoot.pos.heading } : car;
     const dots = minimapOthers();

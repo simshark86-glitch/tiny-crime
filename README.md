@@ -6,7 +6,7 @@ Cinque mezzi (utilitaria, sportiva, furgone, fuoristrada 4x4, moto), danni,
 benzina, soldi e livelli del gioco, cartoline dei monumenti, si può scendere a
 piedi e prendere un'altra auto.
 
-Versione 0.7.3.
+Versione 0.7.4.
 
 ## Cosa serve
 

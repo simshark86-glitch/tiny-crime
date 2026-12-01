@@ -1002,6 +1002,9 @@
   function createCar3DLayer(originLng, originLat) {
     const originMerc = mapboxgl.MercatorCoordinate.fromLngLat([originLng, originLat], 0);
     const metersToMerc = originMerc.meterInMercatorCoordinateUnits();
+    // stessi numeri di GeoOrigin (geo.js)
+    const M_PER_DEG_LAT = (Math.PI / 180) * 6378137;
+    const mPerDegLng = M_PER_DEG_LAT * Math.cos((originLat * Math.PI) / 180);
 
     // Stato aggiornato ogni frame da fuori (vedi attach().update).
     // pose = centro della scena (l'auto, o chi va a piedi); carPose = l'auto.
@@ -1084,13 +1087,23 @@
           pose.y = carPose.y;
         }
 
-        const tx = originMerc.x + pose.x * metersToMerc;
-        const ty = originMerc.y - pose.y * metersToMerc; // Mercator: y cresce verso sud
+        // Centro della scena sulla mappa con la STESSA conversione del gioco
+        // (geo.js, equirettangolare sull'origine). Prima si usava una scala di
+        // Mercator fissa presa all'origine: lontano qualche km (dopo "Porta
+        // l'auto qui") i due conti divergevano di metri e l'auto 3D finiva
+        // spostata rispetto a strade, fari e luci disegnati sulla mappa.
+        const plng = originLng + pose.x / mPerDegLng;
+        const plat = originLat + pose.y / M_PER_DEG_LAT;
+        const pm = mapboxgl.MercatorCoordinate.fromLngLat([plng, plat], 0);
+        const pn = mapboxgl.MercatorCoordinate.fromLngLat([plng, plat + 0.001], 0);
+        const sx = 1 / (360 * mPerDegLng); // Mercator x per metro del gioco (costante)
+        const sy = (pm.y - pn.y) / (0.001 * M_PER_DEG_LAT); // Mercator y per metro (verso nord)
+        const sz = pm.meterInMercatorCoordinateUnits(); // altezze: metri veri
         const rotationX = new THREE.Matrix4().makeRotationAxis(new THREE.Vector3(1, 0, 0), Math.PI / 2);
         const m = new THREE.Matrix4().fromArray(matrix);
         const l = new THREE.Matrix4()
-          .makeTranslation(tx, ty, originMerc.z)
-          .scale(new THREE.Vector3(metersToMerc, metersToMerc, metersToMerc));
+          .makeTranslation(pm.x, pm.y, pm.z)
+          .scale(new THREE.Vector3(sx, sy, sz));
         l.multiply(rotationX);
         l.scale({ x: 1, y: 1, z: -1 }); // annulla lo specchio della scena (vedi onAdd)
 

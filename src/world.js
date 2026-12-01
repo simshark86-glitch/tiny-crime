@@ -554,6 +554,11 @@
     // (e lì il gioco disegna la luce sul muro: headlightHits).
     let lightsAdded = false;
     let headlightHits = [];
+    // Fascio dei fari a terra: tre poligoni (metri locali) che il gioco disegna
+    // nella scena 3D insieme all'auto. Prima era uno strato della mappa
+    // aggiornato con setData: Mapbox lo elabora in differita e a velocità il
+    // fascio restava indietro e di lato rispetto all'auto.
+    let headlightRings = [];
     function rayHit(x0, y0, dx, dy, maxD) {
       let best = maxD;
       const bb = { minX: Math.min(x0, x0 + dx * maxD), minY: Math.min(y0, y0 + dy * maxD), maxX: Math.max(x0, x0 + dx * maxD), maxY: Math.max(y0, y0 + dy * maxD) };
@@ -598,26 +603,12 @@
       }
       const hdg = Math.atan2(car.getShape().fwd[0], car.getShape().fwd[1]);
       const still = lightPose && wasDark === dark && Math.hypot(car.x - lightPose[0], car.y - lightPose[1]) < 0.25 && Math.abs(hdg - lightPose[2]) < 0.015 && lightAge < 0.25;
-      if (lightsAdded && still && !world.lightsOff) return;
+      if (still && !world.lightsOff && headlightRings.length) return;
       lightPose = [car.x, car.y, hdg];
       lightAge = 0;
       wasDark = dark;
-      if (!lightsAdded) {
-        if (!map.isStyleLoaded()) return;
-        map.addSource(HEADLIGHT_SRC, { type: "geojson", data: { type: "FeatureCollection", features: [] } });
-        map.addLayer({
-          id: HEADLIGHT_SRC,
-          type: "fill",
-          source: HEADLIGHT_SRC,
-          slot: "middle",
-          paint: { "fill-color": "#fff1c2", "fill-opacity": ["get", "o"], "fill-emissive-strength": 1 },
-        });
-        lightsAdded = true;
-      }
-      const src = map.getSource(HEADLIGHT_SRC);
-      if (!src) return;
       if (!dark || world.lightsOff) {
-        src.setData({ type: "FeatureCollection", features: [] });
+        headlightRings = [];
         headlightHits = [];
         return;
       }
@@ -645,7 +636,7 @@
         ends.push([dx, dy, d]);
         if (d < MAXD * 0.85) headlightHits.push({ x: bx + dx * d, y: by + dy * d, d, nx: -dx, ny: -dy });
       }
-      const features = [];
+      const rings = [];
       // nella foschia la luce si sparge: un po' più chiara vicino all'auto
       const scatter = 1 + Math.min(0.5, murk);
       for (const [frac, o0] of [[1, 0.09], [0.62, 0.1], [0.3, 0.12]]) {
@@ -656,11 +647,9 @@
           const dd = Math.min(d, MAXD * frac);
           ring.push([bx + dx * dd, by + dy * dd]);
         }
-        const ll = ring.map(([x, y]) => origin.toLngLat(x, y));
-        ll.push(ll[0]);
-        features.push({ type: "Feature", properties: { o }, geometry: { type: "Polygon", coordinates: [ll] } });
+        rings.push({ ring, o, cx: bx, cy: by });
       }
-      src.setData({ type: "FeatureCollection", features });
+      headlightRings = rings;
     }
 
     // Quota del terreno (m) dalle curve di livello: la quota più alta la cui
@@ -740,6 +729,9 @@
       elevation,
       setBuildingsProvider(fn) {
         buildingsNear = fn;
+      },
+      get headlightRings() {
+        return headlightRings;
       },
       get headlightHits() {
         return headlightHits;
