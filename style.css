@@ -1,0 +1,1077 @@
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #111;
+  font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+}
+
+#map {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+#hood-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 4;
+  pointer-events: none;
+}
+
+/* Sfocatura ai bordi ad alta velocità: il centro resta nitido */
+#weather-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 3;
+  pointer-events: none;
+}
+
+#speed-blur {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  opacity: 0;
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+  -webkit-mask-image: radial-gradient(ellipse 62% 58% at 50% 55%, transparent 55%, #000 100%);
+  mask-image: radial-gradient(ellipse 62% 58% at 50% 55%, transparent 55%, #000 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #speed-blur {
+    display: none;
+  }
+}
+
+#crash-flash {
+  position: absolute;
+  inset: 0;
+  background: #ff0000;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease-out;
+  z-index: 10;
+}
+
+#hud {
+  position: absolute;
+  right: 24px;
+  bottom: 24px;
+  z-index: 6;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  color: #fff;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.8);
+  pointer-events: none;
+}
+
+#hud-speed-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+#hud-speed {
+  font-size: 56px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.hud-unit {
+  font-size: 16px;
+  opacity: 0.85;
+}
+
+#hud-gear {
+  font-size: 28px;
+  font-weight: 700;
+  background: rgba(0, 0, 0, 0.35);
+  border-radius: 8px;
+  padding: 4px 12px;
+}
+
+#controls-hint {
+  position: absolute;
+  left: 20px;
+  bottom: 20px;
+  z-index: 6;
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.5;
+  background: rgba(0, 0, 0, 0.35);
+  padding: 10px 14px;
+  border-radius: 10px;
+  pointer-events: none;
+}
+
+#btn-audio {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 999px;
+  padding: 7px 14px 7px 10px;
+  cursor: pointer;
+}
+
+#btn-audio:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+#btn-audio svg {
+  width: 22px;
+  height: 22px;
+  fill: #fff;
+  stroke: #fff;
+  display: block;
+}
+
+#btn-audio .audio-off,
+#btn-audio[aria-pressed="false"] .audio-waves {
+  display: none;
+}
+
+#btn-audio[aria-pressed="false"] .audio-off {
+  display: inline;
+}
+
+#btn-audio[aria-pressed="false"] {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+body.map-mode #btn-audio {
+  display: none;
+}
+
+#hud-view {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  background: rgba(0, 0, 0, 0.4);
+  padding: 6px 14px;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+#nav-panel {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: min(560px, calc(100% - 32px));
+  padding: 12px 18px;
+  border-radius: 14px;
+  background: #1a73e8;
+  color: #fff;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+#nav-panel[hidden],
+#map-panel[hidden],
+#btn-clear-route[hidden] {
+  display: none;
+}
+
+#nav-arrow svg {
+  width: 40px;
+  height: 40px;
+  fill: #fff;
+  display: block;
+  transition: transform 150ms ease-out;
+}
+
+#nav-distance {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+#nav-instruction {
+  font-size: 15px;
+  line-height: 1.3;
+}
+
+#nav-remaining {
+  margin-top: 2px;
+  font-size: 13px;
+  opacity: 0.85;
+}
+
+#map-panel {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  z-index: 8;
+  width: min(340px, calc(100% - 32px));
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.96);
+  color: #1c1c1e;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.map-title {
+  font-size: 17px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.map-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.map-buttons button {
+  font: inherit;
+  font-weight: 600;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid #c9ccd1;
+  background: #fff;
+  color: #1c1c1e;
+  cursor: pointer;
+}
+
+#btn-back-to-drive {
+  background: #1a73e8;
+  border-color: #1a73e8;
+  color: #fff;
+}
+
+.map-help {
+  margin-top: 12px;
+  font-size: 12px;
+  color: #5f6368;
+}
+
+.car-marker {
+  position: relative;
+  width: 22px;
+  height: 38px;
+}
+
+.car-marker svg {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: block;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.55));
+}
+
+.car-marker-halo {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 64px;
+  height: 64px;
+  margin: -32px 0 0 -32px;
+  border-radius: 50%;
+  background: rgba(200, 22, 27, 0.18);
+  border: 2px solid rgba(200, 22, 27, 0.55);
+  animation: car-halo 1.6s ease-out infinite;
+}
+
+@keyframes car-halo {
+  from {
+    transform: scale(0.5);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.3);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .car-marker-halo {
+    animation: none;
+    opacity: 0.8;
+  }
+}
+
+body.map-mode #controls-hint,
+body.map-mode #hud,
+body.map-mode #hud-view,
+body.map-mode #nav-panel {
+  display: none;
+}
+
+#status {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  display: none;
+  background: #b00020;
+  color: #fff;
+  padding: 14px 18px;
+  font-size: 15px;
+}
+
+/* --- Menu (avvio e pausa) --------------------------------------------- */
+#menu {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(10, 12, 16, 0.55);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+
+#menu[hidden] {
+  display: none;
+}
+
+.menu-card {
+  width: min(520px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  padding: 22px 22px 18px;
+  border-radius: 18px;
+  background: #fff;
+  color: #1c1c1e;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+}
+
+.menu-brand {
+  margin-bottom: 18px;
+}
+
+.menu-title {
+  font-size: 34px;
+  font-weight: 800;
+  letter-spacing: -0.5px;
+  color: #c8161b;
+}
+
+.menu-sub {
+  color: #5f6368;
+  font-size: 15px;
+}
+
+.menu-main {
+  display: grid;
+  gap: 8px;
+}
+
+.menu-card button {
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 11px;
+  border: 1px solid #d5d7db;
+  background: #fff;
+  color: #1c1c1e;
+  cursor: pointer;
+}
+
+.menu-card button:hover {
+  background: #f4f5f7;
+}
+
+.menu-card button:focus-visible,
+.menu-card input:focus-visible,
+.menu-card select:focus-visible {
+  outline: 2px solid #1a73e8;
+  outline-offset: 2px;
+}
+
+.menu-card button small {
+  display: block;
+  font-weight: 400;
+  color: #5f6368;
+  font-size: 13px;
+  margin-top: 2px;
+}
+
+.menu-card .menu-primary {
+  background: #c8161b;
+  border-color: #c8161b;
+  color: #fff;
+  font-size: 17px;
+  text-align: center;
+}
+
+.menu-card .menu-primary:hover {
+  background: #a8101a;
+}
+
+.menu-card .menu-danger {
+  color: #b00020;
+  margin-top: 14px;
+}
+
+.menu-version {
+  margin-top: 16px;
+  font-size: 12px;
+  color: #80868b;
+  text-align: right;
+}
+
+.menu-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.menu-head h2 {
+  font-size: 22px;
+}
+
+.menu-card .menu-back {
+  padding: 6px 12px;
+  font-size: 14px;
+}
+
+.menu-card h3 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: #5f6368;
+  margin: 18px 0 8px;
+}
+
+.menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 8px 0;
+  border-bottom: 1px solid #eceef1;
+  font-size: 15px;
+}
+
+.menu-row-label small {
+  display: block;
+  color: #5f6368;
+  font-size: 12.5px;
+}
+
+.menu-row input[type="range"] {
+  width: 160px;
+  accent-color: #c8161b;
+}
+
+.menu-row input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  accent-color: #c8161b;
+}
+
+.menu-row select {
+  font: inherit;
+  font-size: 14px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid #d5d7db;
+  max-width: 220px;
+}
+
+.menu-note {
+  margin-top: 12px;
+  font-size: 13px;
+  color: #5f6368;
+}
+
+.garage-models {
+  display: grid;
+  gap: 8px;
+}
+
+.menu-card .garage-model[aria-pressed="true"] {
+  border-color: #c8161b;
+  box-shadow: inset 0 0 0 1px #c8161b;
+}
+
+.garage-colors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.menu-card .garage-color {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid #d5d7db;
+}
+
+.menu-card .garage-color[aria-pressed="true"] {
+  border-color: #1c1c1e;
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px #1c1c1e;
+}
+
+.garage-plate {
+  font: inherit;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid #d5d7db;
+  width: 200px;
+}
+
+.menu-stats,
+.menu-keys {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 16px;
+  font-size: 15px;
+}
+
+.menu-stats dt,
+.menu-keys dd {
+  color: #5f6368;
+}
+
+.menu-stats dd {
+  font-weight: 700;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.menu-keys dt {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+body.menu-open #controls-hint,
+body.menu-open #btn-audio {
+  display: none;
+}
+
+/* --- Tachimetro analogico e bussola ------------------------------------ */
+#hud-dial {
+  display: none;
+  width: 190px;
+  height: 190px;
+}
+
+body.speedo-analogico #hud-dial {
+  display: block;
+}
+
+body.speedo-analogico #hud-speed-wrap {
+  display: none;
+}
+
+#hud {
+  align-items: flex-end;
+}
+
+#compass {
+  position: absolute;
+  top: 60px;
+  right: 16px;
+  z-index: 6;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  pointer-events: none;
+}
+
+#compass svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+body.no-compass #compass,
+body.map-mode #compass,
+body.menu-open #compass {
+  display: none;
+}
+
+/* --- Navigazione: corsie, limite, riepilogo ---------------------------- */
+#nav-lanes {
+  display: flex;
+  gap: 4px;
+  margin: 6px 0 2px;
+}
+
+#nav-lanes[hidden],
+#speed-limit[hidden],
+#trip-summary[hidden],
+#btn-teleport[hidden] {
+  display: none;
+}
+
+.lane {
+  width: 26px;
+  height: 30px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.18);
+  display: grid;
+  place-items: center;
+}
+
+.lane svg {
+  width: 20px;
+  height: 20px;
+  fill: rgba(255, 255, 255, 0.45);
+}
+
+.lane.ok {
+  background: #fff;
+}
+
+.lane.ok svg {
+  fill: #1a73e8;
+}
+
+#speed-limit {
+  position: absolute;
+  right: 24px;
+  bottom: 96px;
+  z-index: 6;
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  background: #fff;
+  border: 6px solid #d0021b;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 19px;
+  color: #111;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+}
+
+body.speedo-analogico #speed-limit {
+  bottom: 230px;
+}
+
+#speed-limit.over {
+  animation: limit-blink 0.6s steps(2) infinite;
+}
+
+@keyframes limit-blink {
+  to {
+    background: #ffd0d0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #speed-limit.over {
+    animation: none;
+    background: #ffd0d0;
+  }
+}
+
+#trip-summary {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 25;
+  width: min(380px, calc(100% - 32px));
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: #fff;
+  color: #1c1c1e;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.35);
+}
+
+.trip-title {
+  font-size: 22px;
+  font-weight: 800;
+  margin-bottom: 10px;
+}
+
+#trip-stats {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 14px;
+  font-size: 15px;
+}
+
+#trip-stats dt {
+  color: #5f6368;
+}
+
+#trip-stats dd {
+  font-weight: 700;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#trip-stats dd.record {
+  color: #1e8e3e;
+}
+
+#trip-summary .map-buttons button,
+#map-panel .map-buttons button {
+  font: inherit;
+  font-weight: 600;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid #c9ccd1;
+  background: #fff;
+  color: #1c1c1e;
+  cursor: pointer;
+}
+
+#btn-trip-close {
+  background: #1a73e8 !important;
+  border-color: #1a73e8 !important;
+  color: #fff !important;
+}
+
+/* --- Pannello della mappa: ricerca, profili, alternative ---------------- */
+#map-search {
+  display: flex;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+
+#map-search input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid #c9ccd1;
+}
+
+#map-search button,
+.map-profiles button,
+.route-option,
+.result-actions button {
+  font: inherit;
+  font-weight: 600;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid #c9ccd1;
+  background: #fff;
+  color: #1c1c1e;
+  cursor: pointer;
+}
+
+#map-results {
+  display: grid;
+  gap: 6px;
+  max-height: 34vh;
+  overflow-y: auto;
+  margin-bottom: 8px;
+}
+
+.result {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #f4f5f7;
+}
+
+.result-name {
+  font-weight: 700;
+}
+
+.result-address {
+  font-size: 12.5px;
+  color: #5f6368;
+}
+
+.result-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.result-actions button {
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
+.map-profiles {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.map-profiles button[aria-pressed="true"],
+.route-option[aria-pressed="true"] {
+  background: #1a73e8;
+  border-color: #1a73e8;
+  color: #fff;
+}
+
+#route-options {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.route-option {
+  text-align: left;
+}
+
+/* --- Minimappa ---------------------------------------------------------- */
+#minimap {
+  position: absolute;
+  left: 16px;
+  top: 16px;
+  z-index: 6;
+  width: 170px;
+  height: 170px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.8);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+body.map-mode #minimap,
+body.menu-open #minimap,
+body.no-minimap #minimap {
+  display: none;
+}
+
+/* --- Ricercato e missioni ---------------------------------------------- */
+#wanted {
+  position: absolute;
+  top: 16px;
+  right: 190px;
+  z-index: 7;
+  font-size: 26px;
+  letter-spacing: 2px;
+  color: #ffd54a;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+  pointer-events: none;
+}
+
+#wanted[hidden],
+#mission[hidden] {
+  display: none;
+}
+
+#mission {
+  position: absolute;
+  left: 16px;
+  top: 200px;
+  z-index: 7;
+  width: min(300px, calc(100% - 32px));
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 14px;
+  line-height: 1.4;
+  pointer-events: none;
+}
+
+#mission-title {
+  font-weight: 800;
+  font-size: 16px;
+  margin-bottom: 2px;
+}
+
+body.no-minimap #mission {
+  top: 16px;
+}
+
+body.map-mode #wanted,
+body.map-mode #mission,
+body.menu-open #wanted,
+body.menu-open #mission {
+  display: none;
+}
+
+/* --- Comandi sullo schermo (telefono e tablet) ------------------------- */
+#touch-controls {
+  display: none;
+}
+
+body.touch #touch-controls {
+  display: block;
+}
+
+body.touch #controls-hint {
+  display: none;
+}
+
+body.map-mode #touch-controls,
+body.menu-open #touch-controls {
+  display: none !important;
+}
+
+#touch-controls button {
+  position: absolute;
+  z-index: 9;
+  font: inherit;
+  font-weight: 700;
+  font-size: 14px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.45);
+  border: 2px solid rgba(255, 255, 255, 0.55);
+  border-radius: 16px;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+#touch-controls button.on {
+  background: rgba(255, 255, 255, 0.35);
+}
+
+#touch-controls svg {
+  width: 34px;
+  height: 34px;
+  fill: #fff;
+}
+
+#tc-left,
+#tc-right {
+  bottom: 24px;
+  width: 78px;
+  height: 78px;
+}
+
+#tc-left {
+  left: 16px;
+}
+
+#tc-right {
+  left: 104px;
+}
+
+#tc-gas,
+#tc-brake {
+  bottom: 24px;
+  width: 78px;
+  height: 96px;
+}
+
+#tc-gas {
+  right: 16px;
+  background: rgba(30, 142, 62, 0.55) !important;
+}
+
+#tc-brake {
+  right: 104px;
+  background: rgba(176, 0, 32, 0.5) !important;
+}
+
+#tc-hand {
+  right: 16px;
+  bottom: 132px;
+  width: 166px;
+  height: 48px;
+}
+
+#tc-view,
+#tc-map,
+#tc-pause {
+  top: 64px;
+  height: 40px;
+  padding: 0 12px;
+}
+
+#tc-view {
+  right: 16px;
+}
+
+#tc-map {
+  right: 112px;
+}
+
+#tc-pause {
+  right: 196px;
+}
+
+body.touch #hud {
+  bottom: 192px;
+}
+
+body.touch #speed-limit {
+  bottom: 260px;
+}
+
+/* Schermi stretti: minimappa più piccola, pulsanti sotto la bussola */
+@media (max-width: 600px) {
+  #minimap {
+    width: 104px;
+    height: 104px;
+  }
+
+  #mission {
+    top: 132px;
+  }
+
+  #hud-view {
+    top: 68px;
+    font-size: 12px;
+  }
+
+  #tc-view,
+  #tc-map,
+  #tc-pause {
+    top: 118px;
+    height: 36px;
+    font-size: 13px;
+  }
+
+  #wanted {
+    top: 100px;
+    right: 16px;
+    font-size: 20px;
+  }
+
+  body.touch #wanted {
+    top: 160px;
+  }
+
+  #btn-audio {
+    padding: 6px 10px 6px 8px;
+    font-size: 12px;
+  }
+}

@@ -1,0 +1,11 @@
+.git
+.env
+.env.example
+.claude
+.DS_Store
+src/token.js
+Dockerfile
+docker-compose.yml
+README.md
+server.py
+proposte-miglioramenti.html

@@ -1,0 +1,5 @@
+# Token e impostazioni locali: mai su GitHub
+.env
+src/token.js
+.claude/
+.DS_Store

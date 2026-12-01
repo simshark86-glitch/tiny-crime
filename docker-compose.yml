@@ -1,0 +1,9 @@
+services:
+  tiny-crime:
+    build: .
+    image: tiny-crime:0.3.0
+    container_name: tiny-crime
+    env_file: .env
+    ports:
+      - "127.0.0.1:8733:80"
+    restart: unless-stopped

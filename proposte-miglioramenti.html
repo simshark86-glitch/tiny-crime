@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiny Crime · 200 proposte</title>
+<style>
+  :root {
+    --bg: #f4f4f2; --card: #fff; --text: #1c1c1e; --muted: #61646b; --line: #dcdcd8;
+    --accent: #c8161b; --accent-soft: #fbe7e7; --chip: #ececea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151517; --card: #1f1f22; --text: #f1f1f1; --muted: #a4a6ad; --line: #34343a;
+      --accent: #ff5a5f; --accent-soft: #3a1d1f; --chip: #2b2b30; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.45 -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--bg);
+    border-bottom: 1px solid var(--line); padding: 16px; }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input[type=search] { flex: 1 1 220px; font: inherit; padding: 8px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  select, button { font: inherit; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--card); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .count { font-size: 13px; color: var(--muted); }
+  main { padding: 16px; }
+  section { margin-bottom: 22px; }
+  h2 { font-size: 16px; margin: 0 0 8px; display: flex; gap: 8px; align-items: baseline; }
+  h2 small { color: var(--muted); font-weight: 400; font-size: 13px; }
+  ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  li label { display: grid; grid-template-columns: 22px 42px 1fr auto; gap: 8px; align-items: start;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; cursor: pointer; }
+  li input { margin-top: 3px; width: 16px; height: 16px; accent-color: var(--accent); }
+  li .n { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 13px; margin-top: 1px; }
+  li .t { font-weight: 600; }
+  li .d { color: var(--muted); font-size: 13.5px; }
+  li .e { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--chip); white-space: nowrap; }
+  li .e.spesa { background: var(--accent-soft); color: var(--accent); }
+  li input:checked + .n + div .t { color: var(--accent); }
+  li label:has(input:checked) { border-color: var(--accent); }
+  .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--text);
+    color: var(--bg); padding: 8px 14px; border-radius: 10px; font-size: 14px; opacity: 0; transition: opacity .2s; }
+  .toast.on { opacity: 1; }
+  @media (max-width: 560px) {
+    li label { grid-template-columns: 22px 1fr; }
+    li .n { display: none; }
+    li .e { grid-column: 2; justify-self: start; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>Tiny Crime · 200 proposte di miglioramento</h1>
+    <p class="sub">Spunta quelle che vuoi, poi «Copia le scelte» e incollale in chat. Impegno: piccolo (ore), medio (una giornata), grande (più giorni). «Spesa» = potrebbe richiedere un servizio a pagamento: si chiede prima.</p>
+    <div class="bar">
+      <input type="search" id="q" placeholder="Cerca…" aria-label="Cerca tra le proposte">
+      <select id="cat" aria-label="Filtra per argomento"><option value="">Tutti gli argomenti</option></select>
+      <select id="eff" aria-label="Filtra per impegno">
+        <option value="">Ogni impegno</option><option>piccolo</option><option>medio</option><option>grande</option><option>spesa</option>
+      </select>
+      <button type="button" id="only">Solo scelte</button>
+      <button type="button" class="primary" id="copy">Copia le scelte</button>
+      <span class="count" id="count"></span>
+    </div>
+  </div>
+</header>
+<main class="wrap" id="list"></main>
+<div class="toast" id="toast" role="status"></div>
+<script>
+const P = [
+// [argomento, titolo, descrizione, impegno]
+["Guida e fisica","Cambio manuale","Tasti per salire e scendere di marcia, con giri e coppia che cambiano davvero la spinta.","medio"],
+["Guida e fisica","Coppia per marcia","La spinta del motore cala con le marce alte invece di essere uguale a ogni velocità.","piccolo"],
+["Guida e fisica","Velocità massima realistica","Limite di velocità coerente con un'utilitaria, oggi la spinta costante permette velocità esagerate.","piccolo"],
+["Guida e fisica","Trasferimento di carico","In frenata il muso si abbassa e l'avantreno tiene di più; in accelerazione il contrario.","medio"],
+["Guida e fisica","Sospensioni visibili","La carrozzeria si inclina in curva e beccheggia in frenata.","medio"],
+["Guida e fisica","ABS","Frenata a fondo che non blocca le ruote, con pulsazione sentita nel suono.","piccolo"],
+["Guida e fisica","Controllo di trazione","Opzione che limita il pattinamento delle ruote in partenza.","piccolo"],
+["Guida e fisica","Controllo di stabilità","Opzione che corregge il sovrasterzo, disattivabile per chi vuole derapare.","medio"],
+["Guida e fisica","Trazione a scelta","Anteriore, posteriore o integrale, con comportamento diverso in curva.","medio"],
+["Guida e fisica","Sterzo che dipende dalla velocità","Meno angolo di sterzo ad alta velocità per non scodare con un tocco.","piccolo"],
+["Guida e fisica","Controsterzo assistito","Aiuto leggero a riprendere l'auto in derapata, regolabile.","piccolo"],
+["Guida e fisica","Superfici diverse","Meno aderenza su ciottolato, binari del tram e aiuole.","grande"],
+["Guida e fisica","Pioggia","Strada bagnata con meno aderenza e frenate più lunghe.","medio"],
+["Guida e fisica","Danni all'auto","Urti che ammaccano la carrozzeria e peggiorano sterzo o motore.","grande"],
+["Guida e fisica","Gomme che si consumano","Derapate lunghe che riducono l'aderenza fino al cambio gomme.","medio"],
+["Guida e fisica","Salti su dossi e pendenze","Altezza del terreno di Mapbox usata per salite, discese e piccoli salti.","grande"],
+["Guida e fisica","Marciapiedi","Gradino del marciapiede che fa sobbalzare l'auto e rallenta.","grande"],
+["Guida e fisica","Ostacoli piccoli","Pali, panchine, cestini che si abbattono o fermano l'auto.","grande"],
+["Guida e fisica","Collisioni con angolo","Urti di striscio che fanno scivolare lungo il muro invece di fermare.","medio"],
+["Guida e fisica","Nitro","Spinta extra per pochi secondi, con barra che si ricarica.","piccolo"],
+
+["Suoni","Suono dell'urto","Colpo sordo e lamiera negli impatti, più forte quanto più veloce.","piccolo"],
+["Suoni","Volume separato","Cursori per motore, gomme, effetti e musica.","piccolo"],
+["Suoni","Scoppiettio in rilascio","Piccoli scoppi dallo scarico quando si toglie il gas ad alti giri.","piccolo"],
+["Suoni","Turbo","Fischio del turbo e sbuffo della valvola al rilascio.","piccolo"],
+["Suoni","Rumore del vento","Fruscio dell'aria che cresce con la velocità.","piccolo"],
+["Suoni","Rotolamento delle gomme","Ronzio della strada diverso su asfalto e ciottolato.","medio"],
+["Suoni","Audio diverso in prima persona","Motore più ovattato dall'abitacolo, più pieno da fuori.","piccolo"],
+["Suoni","Riverbero tra i palazzi","Eco più forte nelle vie strette e sotto gli archi.","medio"],
+["Suoni","Clacson","Tasto per suonare il clacson.","piccolo"],
+["Suoni","Avviamento del motore","Motorino d'avviamento all'inizio e dopo il reset.","piccolo"],
+["Suoni","Freno a mano","Scatto della leva quando si tira.","piccolo"],
+["Suoni","Cambiata più marcata","Colpo della frizione e calo di giri più netto a ogni marcia.","piccolo"],
+["Suoni","Motori a scelta","Quattro cilindri, sei in linea, V8, elettrico.","medio"],
+["Suoni","Rumori di città","Traffico lontano, tram, campane del Duomo, passanti.","medio"],
+["Suoni","Voce del navigatore","Indicazioni del percorso lette ad alta voce dal browser.","medio"],
+["Suoni","Segnale di arrivo","Suono quando si raggiunge la destinazione.","piccolo"],
+["Suoni","Radio","Stazioni con musica senza diritti, cambio stazione con un tasto.","medio"],
+["Suoni","Audio posizionale","Suoni a sinistra e a destra secondo dove avviene l'urto.","piccolo"],
+["Suoni","Spia sonora del limitatore","Rimbalzo del limitatore più riconoscibile.","piccolo"],
+["Suoni","Suoni dell'interfaccia","Clic leggeri su pulsanti e mappa, disattivabili.","piccolo"],
+
+["Auto e grafica","Scelta dell'auto","Garage con più modelli: utilitaria, sportiva, furgone.","grande"],
+["Auto e grafica","Colori dell'auto","Tavolozza per cambiare il colore della carrozzeria.","piccolo"],
+["Auto e grafica","Ruote che girano","Ruote che ruotano con la velocità e sterzano davvero.","piccolo"],
+["Auto e grafica","Luci dei freni","Fanali posteriori che si accendono in frenata.","piccolo"],
+["Auto e grafica","Luci di retromarcia","Luci bianche posteriori in retromarcia.","piccolo"],
+["Auto e grafica","Fari di notte","Fari che illuminano la strada quando la mappa è in modalità notte.","medio"],
+["Auto e grafica","Frecce","Indicatori di direzione con tasti Q ed E.","piccolo"],
+["Auto e grafica","Fumo delle gomme","Nuvole di fumo nelle derapate.","medio"],
+["Auto e grafica","Scintille negli urti","Scintille quando l'auto striscia contro un muro.","medio"],
+["Auto e grafica","Ombra dell'auto","Ombra a terra che segue la luce della mappa.","piccolo"],
+["Auto e grafica","Riflessi sulla carrozzeria","Materiale più lucido con riflessi del cielo.","medio"],
+["Auto e grafica","Abitacolo vero","Cruscotto, volante che gira e contagiri in prima persona.","grande"],
+["Auto e grafica","Specchietto retrovisore","Piccolo riquadro con la vista posteriore.","medio"],
+["Auto e grafica","Segni delle gomme che svaniscono","Tracce che sbiadiscono col tempo invece di sparire di colpo.","piccolo"],
+["Auto e grafica","Modello 3D dettagliato","Auto con più dettagli: maniglie, tergicristalli, targa.","grande"],
+["Auto e grafica","Targa personalizzabile","Scritta sulla targa scelta da chi gioca.","piccolo"],
+["Auto e grafica","Polvere fuori strada","Polvere quando si passa su aiuole e sterrato.","medio"],
+["Auto e grafica","Vetri sporchi di pioggia","Gocce sullo schermo in prima persona quando piove.","medio"],
+["Auto e grafica","Sfocatura di movimento","Leggero effetto di velocità ai bordi dello schermo ad alta velocità.","medio"],
+["Auto e grafica","Ammaccature visibili","Deformazione della carrozzeria nel punto dell'urto.","grande"],
+
+["Mondo e città","Ciclo giorno e notte","Luce della mappa Standard che cambia con l'ora (alba, giorno, tramonto, notte).","piccolo"],
+["Mondo e città","Ora reale","Luce del giorno sincronizzata con l'ora di Milano.","piccolo"],
+["Mondo e città","Meteo","Pioggia, neve e nebbia con effetti sulla visibilità.","medio"],
+["Mondo e città","Scegliere la città","Partenza da qualsiasi città cercandola per nome.","medio"],
+["Mondo e città","Punti di partenza famosi","Elenco di piazze celebri da cui partire.","piccolo"],
+["Mondo e città","Teletrasporto sulla mappa","Clic destro in mappa per spostare l'auto in quel punto.","piccolo"],
+["Mondo e città","Strade come superficie","Riconoscere strada, marciapiede e prato dai dati della mappa.","grande"],
+["Mondo e città","Muri invisibili sui bordi dell'acqua","Fiumi e laghi non attraversabili.","medio"],
+["Mondo e città","Ponti e sottopassi","Gestione dei livelli: passare sotto un ponte o sopra.","grande"],
+["Mondo e città","Parchi recintati","Aree verdi chiuse dove non si entra.","medio"],
+["Mondo e città","Semafori","Semafori agli incroci principali che cambiano colore.","grande"],
+["Mondo e città","Strisce pedonali","Strisce disegnate con punizione se si passa sopra persone.","grande"],
+["Mondo e città","Lampioni che si accendono","Luci in strada di notte.","medio"],
+["Mondo e città","Alberi abbattibili","Alberi della mappa come ostacoli.","grande"],
+["Mondo e città","Palazzi più dettagliati","Facciate dei palazzi più realistiche nella mappa Standard (se disponibile).","medio"],
+["Mondo e città","Nebbia in lontananza","Orizzonte più morbido per nascondere il caricamento.","piccolo"],
+["Mondo e città","Zone a traffico limitato","Aree con multa simulata se ci si entra.","medio"],
+["Mondo e città","Cantieri","Barriere e coni che chiudono alcune strade.","medio"],
+["Mondo e città","Parcheggi","Aree di parcheggio come obiettivo di gioco.","medio"],
+["Mondo e città","Edifici famosi evidenziati","Monumenti segnati sulla mappa con una scheda.","medio"],
+
+["Traffico e vita","Auto del traffico","Altre auto che seguono le strade.","grande"],
+["Traffico e vita","Traffico che rispetta i semafori","Auto che si fermano al rosso.","grande"],
+["Traffico e vita","Tram","Tram che percorrono le linee reali.","grande"],
+["Traffico e vita","Pedoni","Persone sui marciapiedi che si spostano se arrivi.","grande"],
+["Traffico e vita","Ciclisti","Biciclette sulle ciclabili.","grande"],
+["Traffico e vita","Polizia","Auto della polizia che ti inseguono se guidi male.","grande"],
+["Traffico e vita","Livello di ricercato","Stelle che salgono con le infrazioni, come stato di gioco.","medio"],
+["Traffico e vita","Sirene","Sirene con effetto Doppler.","medio"],
+["Traffico e vita","Ambulanze","Veicoli d'emergenza a cui dare strada.","grande"],
+["Traffico e vita","Densità del traffico","Cursore per più o meno auto.","medio"],
+["Traffico e vita","Clacson delle altre auto","Le auto suonano se le tagli.","medio"],
+["Traffico e vita","Incidenti del traffico","Le auto del traffico si urtano tra loro.","grande"],
+["Traffico e vita","Parcheggiate ai lati","Auto ferme lungo le strade come ostacoli.","medio"],
+["Traffico e vita","Vigile urbano","Personaggio che fischia e fa multe.","grande"],
+["Traffico e vita","Animali","Piccioni in piazza che volano via.","medio"],
+["Traffico e vita","Ore di punta","Più traffico a certe ore del giorno di gioco.","medio"],
+["Traffico e vita","Corsie","Traffico che tiene la destra e cambia corsia.","grande"],
+["Traffico e vita","Autobus","Autobus che si fermano alle fermate.","grande"],
+["Traffico e vita","Fattorini","Scooter che sfrecciano tra le auto.","grande"],
+["Traffico e vita","Eventi in città","Strade chiuse per eventi.","medio"],
+
+["Missioni e obiettivi","Consegne","Ritira un pacco e consegnalo entro un tempo.","medio"],
+["Missioni e obiettivi","Taxi","Carica passeggeri e portali a destinazione.","medio"],
+["Missioni e obiettivi","Gare a tappe","Percorso con punti di controllo e cronometro.","medio"],
+["Missioni e obiettivi","Fantasma del miglior giro","Auto trasparente che ripete il tuo miglior tempo.","medio"],
+["Missioni e obiettivi","Classifica locale","Migliori tempi salvati nel browser.","piccolo"],
+["Missioni e obiettivi","Punteggio derapate","Punti per derapate lunghe e pulite.","piccolo"],
+["Missioni e obiettivi","Moltiplicatore combo","Derapate consecutive moltiplicano i punti.","piccolo"],
+["Missioni e obiettivi","Fuga","Scappa dalla polizia fino a far perdere le tracce.","grande"],
+["Missioni e obiettivi","Inseguimento","Insegui un'auto in fuga e fermala.","grande"],
+["Missioni e obiettivi","Parcheggio di precisione","Parcheggia tra due auto senza toccarle.","medio"],
+["Missioni e obiettivi","Monete sulla mappa","Oggetti da raccogliere sparsi per la città.","piccolo"],
+["Missioni e obiettivi","Sfide giornaliere","Una sfida nuova ogni giorno.","medio"],
+["Missioni e obiettivi","Trofei","Obiettivi sbloccabili (prima derapata, 100 km percorsi…).","piccolo"],
+["Missioni e obiettivi","Statistiche","Km percorsi, velocità massima, urti, derapate.","piccolo"],
+["Missioni e obiettivi","Soldi di gioco","Guadagni per comprare auto e colori.","medio"],
+["Missioni e obiettivi","Modalità senza urti","Raggiungi la meta senza toccare nulla.","piccolo"],
+["Missioni e obiettivi","Sfida a tempo sul percorso GPS","Cronometro automatico quando si sceglie una meta.","piccolo"],
+["Missioni e obiettivi","Visita guidata","Percorso che passa dai monumenti con brevi schede.","medio"],
+["Missioni e obiettivi","Storia a capitoli","Piccola trama con missioni collegate.","grande"],
+["Missioni e obiettivi","Modalità libera","Nessun obiettivo, solo guida: quella di oggi, come voce di menu.","piccolo"],
+
+["Telecamera e visuali","Telecamera dal paraurti","Visuale bassa davanti all'auto.","piccolo"],
+["Telecamera e visuali","Telecamera cinematografica","Inquadrature fisse che cambiano da sole.","medio"],
+["Telecamera e visuali","Guardarsi indietro","Tasto per guardare dietro.","piccolo"],
+["Telecamera e visuali","Guardare ai lati","Tasti per girare lo sguardo a sinistra e a destra.","piccolo"],
+["Telecamera e visuali","Telecamera col mouse","Ruotare la visuale col mouse mentre si guida.","medio"],
+["Telecamera e visuali","Distanza regolabile","Avvicinare o allontanare la terza persona con la rotella.","piccolo"],
+["Telecamera e visuali","Scossa negli urti","La telecamera trema negli impatti.","piccolo"],
+["Telecamera e visuali","Campo visivo che si allarga","Angolo di visuale più ampio ad alta velocità.","piccolo"],
+["Telecamera e visuali","Replay","Rivedere gli ultimi 20 secondi da più angolazioni.","grande"],
+["Telecamera e visuali","Modalità foto","Pausa con telecamera libera per scattare immagini.","medio"],
+["Telecamera e visuali","Elicottero","Visuale alta e lontana che segue l'auto.","piccolo"],
+["Telecamera e visuali","Visuale dalla ruota","Telecamera laterale bassa vicino alla ruota.","piccolo"],
+["Telecamera e visuali","Telecamera più fluida in derapata","Ritardo regolabile nel seguire il muso.","piccolo"],
+["Telecamera e visuali","Inclinazione regolabile","Scegliere quanto è inclinata la vista dall'alto.","piccolo"],
+["Telecamera e visuali","Prima persona più bassa","Occhio più vicino all'altezza reale del guidatore, nei limiti di Mapbox.","medio"],
+
+["Mappa e navigazione","Ricerca di indirizzi","Campo di ricerca per scegliere la meta per nome.","medio"],
+["Mappa e navigazione","Minimappa","Piccola mappa in un angolo mentre si guida.","medio"],
+["Mappa e navigazione","Bussola","Indicatore del nord sempre visibile.","piccolo"],
+["Mappa e navigazione","Tappe intermedie","Percorso con più fermate.","medio"],
+["Mappa e navigazione","Percorsi alternativi","Scegliere tra più strade proposte.","medio"],
+["Mappa e navigazione","Percorso più breve o più veloce","Scelta del tipo di percorso.","piccolo"],
+["Mappa e navigazione","Corsia consigliata","Indicazione della corsia giusta agli incroci.","medio"],
+["Mappa e navigazione","Freccia a terra","Freccia disegnata sulla strada prima della svolta.","medio"],
+["Mappa e navigazione","Linea del percorso più visibile","Linea animata che scorre nella direzione giusta.","piccolo"],
+["Mappa e navigazione","Destinazioni preferite","Mete salvate nel browser.","piccolo"],
+["Mappa e navigazione","Cronologia delle mete","Ultime destinazioni scelte.","piccolo"],
+["Mappa e navigazione","Tempo di arrivo stimato reale","Stima che segue la tua velocità effettiva.","piccolo"],
+["Mappa e navigazione","Ricalcolo più rapido","Ricalcolo appena si esce dal percorso, senza attese.","piccolo"],
+["Mappa e navigazione","Percorso a piedi o in bici","Altri profili per vedere strade diverse.","piccolo"],
+["Mappa e navigazione","Mappa a schermo intero col percorso","Riepilogo del viaggio all'arrivo.","piccolo"],
+["Mappa e navigazione","Traccia del viaggio","Linea di dove sei passato.","piccolo"],
+["Mappa e navigazione","Esportare il viaggio","Salvare il percorso fatto come file GPX.","piccolo"],
+["Mappa e navigazione","Stili di mappa","Scegliere tra Standard, satellite e scuro.","piccolo"],
+["Mappa e navigazione","Mappa con traffico reale","Strato del traffico di Mapbox visibile in mappa (da verificare se gratuito).","spesa"],
+["Mappa e navigazione","Limiti di velocità","Mostrare il limite della strada, se il dato è disponibile.","medio"],
+
+["Interfaccia e comandi","Menu iniziale","Schermata di avvio con Gioca, Opzioni, Comandi.","medio"],
+["Interfaccia e comandi","Pausa","Tasto P o Esc per mettere in pausa.","piccolo"],
+["Interfaccia e comandi","Opzioni","Pannello con audio, grafica, comandi, aiuti alla guida.","medio"],
+["Interfaccia e comandi","Tasti riassegnabili","Scegliere i tasti preferiti.","medio"],
+["Interfaccia e comandi","Volante e joystick","Supporto ai controller con la Gamepad API.","medio"],
+["Interfaccia e comandi","Comandi touch","Pulsanti sullo schermo per telefono e tablet.","medio"],
+["Interfaccia e comandi","Inclinazione del telefono","Sterzare inclinando il telefono.","medio"],
+["Interfaccia e comandi","Contagiri","Lancetta dei giri accanto al tachimetro.","piccolo"],
+["Interfaccia e comandi","Marcia vera nel cruscotto","Mostrare 1–6 invece di D.","piccolo"],
+["Interfaccia e comandi","Tachimetro analogico","Quadrante tondo invece del numero.","piccolo"],
+["Interfaccia e comandi","Nascondere i comandi","Il riquadro dei comandi sparisce dopo qualche secondo.","piccolo"],
+["Interfaccia e comandi","Schermo intero","Pulsante per lo schermo intero.","piccolo"],
+["Interfaccia e comandi","Velocità in mph","Scelta dell'unità di misura.","piccolo"],
+["Interfaccia e comandi","Aiuti per principianti","Spiegazioni al primo avvio.","piccolo"],
+["Interfaccia e comandi","Accessibilità","Contrasto alto, testo più grande, meno animazioni.","medio"],
+["Interfaccia e comandi","Salvataggio automatico","Riprendere dall'ultima posizione alla riapertura.","piccolo"],
+["Interfaccia e comandi","Lingue","Italiano e inglese.","medio"],
+["Interfaccia e comandi","Indicatore derapata","Angolo di derapata e punti mostrati a schermo.","piccolo"],
+["Interfaccia e comandi","Messaggio sugli urti","Velocità dell'impatto mostrata dopo un urto forte.","piccolo"],
+["Interfaccia e comandi","Installabile come app","Gioco installabile dal browser come PWA.","medio"],
+
+["Prestazioni e tecnica","Mostra FPS","Contatore dei fotogrammi al secondo.","piccolo"],
+["Prestazioni e tecnica","Qualità grafica regolabile","Bassa, media, alta per computer meno potenti.","medio"],
+["Prestazioni e tecnica","Collisioni più veloci","Indice spaziale per i palazzi vicini.","medio"],
+["Prestazioni e tecnica","Caricamento anticipato","Caricare i palazzi davanti all'auto prima di arrivarci.","medio"],
+["Prestazioni e tecnica","Meno richieste a Mapbox","Cache delle tessere e dei percorsi.","medio"],
+["Prestazioni e tecnica","Contatore richieste Mapbox","Vedere quante richieste fa il gioco, per restare nel gratuito.","piccolo"],
+["Prestazioni e tecnica","Token protetto","Restringere il token Mapbox al solo indirizzo del gioco.","piccolo"],
+["Prestazioni e tecnica","Pubblicazione online","Mettere il gioco su un indirizzo raggiungibile (con il tuo sì).","medio"],
+["Prestazioni e tecnica","Passaggio a Next.js","Portare il gioco a Next.js come gli altri progetti.","grande"],
+["Prestazioni e tecnica","Prove automatiche della fisica","Test che controllano frenata, curve e derapate a ogni modifica.","medio"],
+["Prestazioni e tecnica","Registro degli errori","Messaggi chiari se la mappa o il percorso non si caricano.","piccolo"],
+["Prestazioni e tecnica","Lavoro senza rete","Messaggio e ripresa automatica se cade la connessione.","piccolo"],
+["Prestazioni e tecnica","Three.js aggiornato","Passare a una versione più recente di Three.js.","medio"],
+["Prestazioni e tecnica","Fisica in un worker","Calcoli della fisica fuori dal thread principale.","grande"],
+["Prestazioni e tecnica","Versione nel gioco","Numero di versione visibile nelle opzioni.","piccolo"],
+
+["Multigiocatore e condivisione","Due giocatori sullo stesso schermo","Schermo diviso con due auto.","grande"],
+["Multigiocatore e condivisione","Gioco in rete","Più giocatori nella stessa città.","spesa"],
+["Multigiocatore e condivisione","Sfida un amico","Link con il tuo tempo da battere.","medio"],
+["Multigiocatore e condivisione","Condividi il percorso","Link che apre il gioco con la stessa meta.","piccolo"],
+["Multigiocatore e condivisione","Salva una foto","Scaricare un'immagine della scena.","piccolo"],
+["Multigiocatore e condivisione","Registra un video","Registrare la partita con l'audio.","medio"],
+["Multigiocatore e condivisione","Classifica online","Tempi di tutti su un server.","spesa"],
+["Multigiocatore e condivisione","Fantasmi degli altri","Gareggiare contro il giro registrato di un amico.","medio"],
+["Multigiocatore e condivisione","Editor di gare","Disegnare un percorso a tappe e condividerlo.","grande"],
+["Multigiocatore e condivisione","Chat rapida","Messaggi predefiniti in partita di rete.","medio"]
+];
+
+const list = document.getElementById("list");
+const q = document.getElementById("q"), cat = document.getElementById("cat"), eff = document.getElementById("eff");
+const onlyBtn = document.getElementById("only"), countEl = document.getElementById("count");
+let onlyChosen = false;
+let chosen = new Set();
+try { chosen = new Set(JSON.parse(localStorage.getItem("tc-proposte") || "[]")); } catch (e) {}
+const save = () => { try { localStorage.setItem("tc-proposte", JSON.stringify([...chosen])); } catch (e) {} };
+
+const cats = [...new Set(P.map(p => p[0]))];
+for (const c of cats) { const o = document.createElement("option"); o.textContent = c; cat.append(o); }
+
+function render() {
+  const text = q.value.trim().toLowerCase();
+  list.innerHTML = "";
+  let n = 0;
+  for (const c of cats) {
+    if (cat.value && cat.value !== c) continue;
+    const items = P.map((p, i) => ({ p, i })).filter(({ p, i }) =>
+      p[0] === c && (!eff.value || p[3] === eff.value) && (!onlyChosen || chosen.has(i + 1)) &&
+      (!text || (p[1] + " " + p[2]).toLowerCase().includes(text)));
+    if (!items.length) continue;
+    const s = document.createElement("section");
+    s.innerHTML = `<h2>${c} <small>${items.length}</small></h2>`;
+    const ol = document.createElement("ol");
+    for (const { p, i } of items) {
+      const id = i + 1;
+      const li = document.createElement("li");
+      li.innerHTML = `<label><input type="checkbox" ${chosen.has(id) ? "checked" : ""}><span class="n">${id}</span>` +
+        `<div><div class="t"></div><div class="d"></div></div><span class="e ${p[3] === "spesa" ? "spesa" : ""}">${p[3]}</span></label>`;
+      li.querySelector(".t").textContent = p[1];
+      li.querySelector(".d").textContent = p[2];
+      li.querySelector("input").addEventListener("change", e => {
+        e.target.checked ? chosen.add(id) : chosen.delete(id); save(); updateCount();
+      });
+      ol.append(li); n++;
+    }
+    s.append(ol); list.append(s);
+  }
+  updateCount(n);
+}
+function updateCount(shown) {
+  if (shown !== undefined) updateCount.shown = shown;
+  countEl.textContent = `${updateCount.shown} di ${P.length} · scelte ${chosen.size}`;
+}
+q.addEventListener("input", render); cat.addEventListener("change", render); eff.addEventListener("change", render);
+onlyBtn.addEventListener("click", () => { onlyChosen = !onlyChosen; onlyBtn.textContent = onlyChosen ? "Mostra tutte" : "Solo scelte"; render(); });
+document.getElementById("copy").addEventListener("click", async () => {
+  const txt = [...chosen].sort((a, b) => a - b).map(id => `${id}. ${P[id - 1][1]}`).join("\n");
+  const toast = document.getElementById("toast");
+  try { await navigator.clipboard.writeText(txt || "(nessuna scelta)"); toast.textContent = chosen.size ? `Copiate ${chosen.size} proposte` : "Nessuna proposta scelta"; }
+  catch (e) { toast.textContent = "Copia non riuscita"; }
+  toast.classList.add("on"); setTimeout(() => toast.classList.remove("on"), 1600);
+});
+render();
+</script>
+</body>
+</html>
