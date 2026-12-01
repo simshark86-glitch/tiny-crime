@@ -1501,6 +1501,7 @@
   });
 
   let firstPlay = true;
+  let orbit = null; // passaggio dolce dalla visuale di guida all'orbita della pausa
   const menu = window.GameUI.create({
     onPlay() {
       loadingEl.classList.add("done");
@@ -1512,12 +1513,19 @@
     },
     onOpen() {
       paused = true;
+      // la telecamera parte da dove è e scivola nell'orbita attorno all'auto
+      orbit = { t: 0, zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
+      previewBearing = orbit.bearing;
+      // in prima persona l'auto è nascosta: in pausa si vede da fuori
+      if (car3d) car3d.setVisible(true);
+      hoodView.setVisible(false);
       for (const k of Object.keys(keys)) keys[k] = false;
       carAudio.setHorn(false);
       carAudio.setPaused(true);
     },
     onClose() {
       paused = false;
+      applyView(); // torna la visuale scelta (auto o abitacolo)
       carAudio.start();
       carAudio.setPaused(document.hidden || mapMode);
       lastTime = performance.now();
@@ -2566,11 +2574,21 @@
     if (paused && !mapMode) {
       accumulator = 0;
       if (car3d) car3d.update(car.x, car.y, car.headingDeg);
-      // prima partita: la zona vista dall'alto che gira piano
-      if (firstPlay) {
-        previewBearing = (previewBearing + dt * 6) % 360;
-        map.jumpTo({ center: origin.toLngLat(car.x, car.y), zoom: 16.2, pitch: 55, bearing: previewBearing });
+      // menu e pausa: la zona vista dall'alto che gira piano attorno all'auto;
+      // entrando in pausa la telecamera ci arriva in un secondo e mezzo
+      let zoom = 16.2;
+      let pitch = 55;
+      let spin = 1;
+      if (orbit && !firstPlay) {
+        orbit.t += dt;
+        const x = Math.min(1, orbit.t / 1.5);
+        const k = x * x * (3 - 2 * x);
+        zoom = orbit.zoom + (16.2 - orbit.zoom) * k;
+        pitch = orbit.pitch + (55 - orbit.pitch) * k;
+        spin = k;
       }
+      previewBearing = (previewBearing + dt * 6 * spin) % 360;
+      map.jumpTo({ center: origin.toLngLat(car.x, car.y), zoom, pitch, bearing: previewBearing });
       return;
     }
     if (mapMode) {
