@@ -1058,9 +1058,15 @@
         v.path = RG().shortestPath(g, from, goal, (e) => !closed.has(ekey(e))) || null;
       }
       if (close) {
-        // vicino e a vista: si va dritti verso l'auto, per bloccarla
-        const ax = real.x + foVx * 0.5;
-        const ay = real.y + foVy * 0.5;
+        // vicino e a vista. Con 1-2 stelle (un'infrazione) la pattuglia si
+        // accosta e si ferma a qualche metro per la multa, senza toccare
+        // l'auto; da 3 stelle in su si va dritti addosso, per bloccarla.
+        const gentle = !chasing && wanted <= 2;
+        const sh0 = car.getShape ? car.getShape() : null;
+        const backX = gentle && sh0 ? -sh0.fwd[0] * 7 : 0;
+        const backY = gentle && sh0 ? -sh0.fwd[1] * 7 : 0;
+        const ax = gentle ? real.x + backX : real.x + foVx * 0.5;
+        const ay = gentle ? real.y + backY : real.y + foVy * 0.5;
         const dx = (chasing ? real.x : ax) - v.x;
         const dy = (chasing ? real.y : ay) - v.y;
         const l = Math.hypot(dx, dy) || 1;
@@ -1070,7 +1076,9 @@
         const hl = Math.hypot(v.hx, v.hy) || 1;
         v.hx /= hl;
         v.hy /= hl;
-        let target = Math.max(0, Math.min(v.vmax + wanted * 2, (real.speedKmh || 0) / 3.6 + 4, (realD - 5) * 1.5));
+        // ci si ferma a 5 m dall'auto (con 1-2 stelle a 6,5 m, con calma)
+        const stopAt = gentle ? 6.5 : 5;
+        let target = Math.max(0, Math.min(v.vmax + wanted * 2, (real.speedKmh || 0) / 3.6 + (gentle ? 2 : 4), (realD - stopAt) * (gentle ? 0.9 : 1.5)));
         if (!Number.isFinite(target)) target = 0;
         v.speed += Math.max(-8 * dt, Math.min(4 * dt, target - v.speed));
         v.x += v.hx * v.speed * dt;
@@ -1133,7 +1141,10 @@
     }
 
     function witnessed(range) {
-      const police = vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - car.x, v.y - car.y) < range);
+      // conta solo una pattuglia che ti vede davvero: abbastanza vicina e senza
+      // palazzi in mezzo (prima bastava averla entro 150 m, anche dietro un isolato)
+      const fo = focus();
+      const police = vehicles.some((v) => v.kind === "polizia" && !v.block && Math.hypot(v.x - fo.x, v.y - fo.y) < range && policeSees(v, fo));
       const vig = vigile && Math.hypot(vigile.x - car.x, vigile.y - car.y) < 60;
       return police || vig;
     }
@@ -1141,7 +1152,7 @@
     function infraction(reason, stars, needsWitness) {
       if (!S.world.police) return;
       if (clock - lastInfraction < 3) return;
-      if (needsWitness && !witnessed(150)) {
+      if (needsWitness && !witnessed(90)) {
         lastInfraction = clock;
         // un passante che ha visto chiama la polizia (ci mette qualche secondo)
         const fo = focus();
@@ -1166,7 +1177,7 @@
         return;
       }
       lastInfraction = clock;
-      setWanted(wanted + stars, reason);
+      setWanted(wanted + stars, needsWitness ? `${reason}, ti ha visto una pattuglia` : reason);
     }
 
     function updateCall(dt) {
@@ -1384,7 +1395,7 @@
           setWanted(wanted - 1);
         }
         // arresto: auto ferma (o chi va a piedi) con una pattuglia accanto
-        const close = vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - fo0.x, v.y - fo0.y) < 8);
+        const close = vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - fo0.x, v.y - fo0.y) < (wanted <= 2 ? 10 : 8));
         bustTimer = close && fo0.speedKmh < 4 ? bustTimer + dt : 0;
         if (bustTimer > 3) {
           bustTimer = 0;
@@ -1399,7 +1410,12 @@
       const have = vehicles.filter((v) => v.kind === "polizia" && !v.block && !v.chaseTarget).length;
       if (have < want && graph && graph.edges.length) {
         const at = spawnPointOn(graph, (e) => !closed.has(ekey(e)));
-        if (at) addVehicle("polizia", at);
+        if (at) {
+          // una pattuglia nuova arriva da lontano: niente volanti che spuntano
+          // a due isolati e ti sono addosso in pochi secondi
+          const p = RG().pointAt(at.e, at.s, at.dir);
+          if (Math.hypot(p.x - fo0.x, p.y - fo0.y) > 110) addVehicle("polizia", at);
+        }
       }
       // eccesso di velocità davanti a una pattuglia
       const limit = ctx.speedLimit() || 50;

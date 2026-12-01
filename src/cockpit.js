@@ -253,9 +253,12 @@
     wheel.add(hub);
     const wheelMount = new THREE.Group();
     wheelMount.position.set(-0.36, beltY + 0.06, zWind - 0.62);
-    // inclinato verso chi guida: con gli occhi ~34° più in alto del centro del
-    // volante, a 0,6 rad (35°) lo si vede quasi di fronte e non "sdraiato"
-    wheelMount.rotation.x = -0.6;
+    // Come in un'auto vera il piantone sale verso chi guida: la faccia del
+    // volante guarda su e indietro, il bordo in alto sta più avanti di quello in
+    // basso. Gli occhi sono ~34° sopra il centro del volante: con la stessa
+    // inclinazione (0,6 rad) lo si vede di fronte. Col segno opposto lo si
+    // vedeva quasi di taglio, "sdraiato" verso il basso.
+    wheelMount.rotation.x = 0.6;
     wheelMount.add(wheel);
     group.add(wheelMount);
 
@@ -548,8 +551,15 @@
           tmpA.set(0.19, 0, 0.02);
           parts.wheel.localToWorld(tmpA);
           parts.knob.getWorldPosition(tmpB);
-          parts.handR.position.copy(tmpA.lerp(tmpB, handK));
-          parts.handR.rotation.set(-0.45 + handK * 0.3, 0, 0);
+          // posizioni nel mondo → coordinate dell'abitacolo (la scena è specchiata)
+          tmpA.lerp(tmpB, handK);
+          if (parts.handR.parent) {
+            parts.handR.parent.updateMatrixWorld(true);
+            parts.handR.parent.worldToLocal(tmpA);
+          }
+          parts.handR.position.copy(tmpA);
+          // stessa inclinazione del volante (0,6 rad), un po' meno sulla leva
+          parts.handR.rotation.set(0.6 - handK * 0.5, 0, 0);
         }
         // tergicristalli
         if (wipersOn || wiperT % (Math.PI * 2) > 0.05) {

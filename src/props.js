@@ -320,20 +320,7 @@
           else carry = carry + Math.floor((len - carry) / STEP) * STEP + STEP - len;
         }
       }
-      // dossi sulle strisce pedonali delle vie piccole
-      for (const [cx, cy] of world.data.crossings) {
-        if (Math.hypot(cx - car.x, cy - car.y) > NEAR) continue;
-        if (hash(Math.round(cx), Math.round(cy), 12) > 0.35) continue;
-        const k = `d${Math.round(cx)},${Math.round(cy)}`;
-        const road = world.nearestRoad(cx, cy, 8, (rr) => ["street", "street_limited", "service", "tertiary"].includes(rr.cls));
-        if (!road) continue;
-        seen.add(k);
-        if (items.has(k)) continue;
-        const dir = roadDirAt(road, cx, cy);
-        const hw = HALF_WIDTH[road.cls];
-        const m = window.Meshes.speedBump(hw * 2);
-        add(k, { type: "dosso", x: cx, y: cy, heading: Math.atan2(dir[0], dir[1]), dir, hw, mesh: m, hitAt: -10 });
-      }
+      // (niente dossi sulle strisce: tolti nella 0.7.3)
       // paletti ai lati delle strisce, ringhiere vicino ai semafori
       for (const [cx, cy] of world.data.crossings) {
         if (Math.hypot(cx - car.x, cy - car.y) > NEAR) continue;
