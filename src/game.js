@@ -184,6 +184,7 @@
       map.setConfigProperty("basemap", "show3dFacades", true);
       map.setConfigProperty("basemap", "show3dTrees", true);
     } catch (e) {}
+    setRoadLabels(mapMode);
     car3d = window.Car3D.attach(map, cfg.START_LNG, cfg.START_LAT);
     car3d.setLook(lookFor3d());
     car3d.addUpdater(renderHeadlightGlows);
@@ -517,7 +518,51 @@
 
   // Inquadratura cinematografica: punti fissi a lato della strada davanti
   // all'auto; quando l'auto è passata oltre se ne sceglie uno nuovo.
+  let thirdOcclZoom = 0; // zoom in più in terza persona per non finire dietro un palazzo
+
+  // Di quanto avvicinare la telecamera (in livelli di zoom) perché nessun
+  // palazzo stia fra lei e l'auto. Raggio dal tetto dell'auto (1,5 m) alla
+  // telecamera: se attraversa un palazzo più alto del raggio in quel punto,
+  // la telecamera va portata davanti a quel punto (con 2 m di margine).
+  function cameraBlockZoom() {
+    let pos;
+    try {
+      pos = map.getFreeCameraOptions().position;
+    } catch (e) {
+      return 0;
+    }
+    if (!pos) return 0;
+    const ll = pos.toLngLat();
+    const [cx, cy] = origin.toLocal(ll.lng, ll.lat);
+    const alt = pos.toAltitude();
+    const dx = cx - car.x;
+    const dy = cy - car.y;
+    const len = Math.hypot(dx, dy);
+    if (!(len > 1) || !Number.isFinite(alt)) return 0;
+    const h0 = 1.5;
+    let first = 1;
+    const bb = { minX: Math.min(car.x, cx), minY: Math.min(car.y, cy), maxX: Math.max(car.x, cx), maxY: Math.max(car.y, cy) };
+    for (const b of buildingsNear(bb)) {
+      const r = b.ring;
+      for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+        const ex = r[i][0] - r[j][0];
+        const ey = r[i][1] - r[j][1];
+        const den = dx * ey - dy * ex;
+        if (Math.abs(den) < 1e-9) continue;
+        const s = ((r[j][0] - car.x) * ey - (r[j][1] - car.y) * ex) / den;
+        const u = ((r[j][0] - car.x) * dy - (r[j][1] - car.y) * dx) / den;
+        if (s <= 0.02 || s >= first || u < 0 || u > 1) continue;
+        const rayH = h0 + (alt - h0) * s;
+        if (b.height > rayH) first = s;
+      }
+    }
+    if (first >= 1) return 0;
+    const keep = Math.max(0.18, first - 2 / len); // parte della distanza che resta
+    return Math.min(2.5, Math.log2(1 / keep));
+  }
+
   let cinemaSpot = null;
+  let firstZoom = 22; // zoom della prima persona (corretto da solo, vedi updateCamera)
   let heliPos = null;
 
   function updateCamera(dt) {
@@ -540,24 +585,37 @@
 
     if (view === "terza") {
       const ahead = cfg.THIRD_AHEAD_M;
-      map.jumpTo({
-        center: origin.toLngLat(car.x + fwdX * ahead, car.y + fwdY * ahead),
-        bearing: camHeading,
-        zoom: cfg.THIRD_ZOOM - Math.max(0, Math.min(1, (car.speedKmh - 90) / 110)) * 0.7,
-        pitch: cfg.THIRD_PITCH,
-      });
+      const baseZoom = cfg.THIRD_ZOOM - Math.max(0, Math.min(1, (car.speedKmh - 90) / 110)) * 0.7;
+      const center = origin.toLngLat(car.x + fwdX * ahead, car.y + fwdY * ahead);
+      map.jumpTo({ center, bearing: camHeading, zoom: baseZoom, pitch: cfg.THIRD_PITCH });
+      // Palazzo fra l'auto e la telecamera: la telecamera si avvicina (zoom)
+      // finché l'auto torna visibile; quando il palazzo non c'è più si
+      // riallontana piano.
+      const want = cameraBlockZoom();
+      thirdOcclZoom += (want - thirdOcclZoom) * Math.min(1, dt * (want > thirdOcclZoom ? 8 : 1.2));
+      if (thirdOcclZoom > 0.01) map.jumpTo({ zoom: Math.min(22.5, baseZoom + thirdOcclZoom) });
     } else if (view === "prima" || view === "muso") {
-      // Sul muso: davanti al paraurti, senza abitacolo. Mapbox non scende
-      // sotto ~4,45 m (verificato anche in 3.35.3): più in basso non si può.
+      // Occhi all'altezza vera di chi guida. La telecamera "libera" di Mapbox
+      // non scende sotto ~4,45 m; jumpTo con inclinazione a 85° sì: il centro
+      // della mappa è il punto di strada guardato, a eye·tan(85°) davanti, e lo
+      // zoom fissa la distanza. Lo zoom giusto si corregge a ogni fotogramma
+      // leggendo la quota avuta (la quota dimezza a ogni livello di zoom).
+      const eyeTable = cfg.FIRST_EYE_M || {};
+      const eye = view === "muso" ? 0.9 : eyeTable[look.modelId] || 1.2;
       const fwd = view === "muso" ? car.halfLength + 0.5 : 0.3;
-      const look = cfg.FIRST_LOOK_AHEAD_M;
-      const cam = map.getFreeCameraOptions();
-      cam.position = mapboxgl.MercatorCoordinate.fromLngLat(
-        origin.toLngLat(car.x + fwdX * fwd, car.y + fwdY * fwd),
-        cfg.FIRST_EYE_M
-      );
-      cam.lookAtPoint(origin.toLngLat(car.x + fwdX * (look + fwd), car.y + fwdY * (look + fwd)));
-      map.setFreeCameraOptions(cam);
+      const pitch = cfg.FIRST_PITCH || 85;
+      const ahead = eye * Math.tan((pitch * Math.PI) / 180);
+      const ex = car.x + fwdX * fwd;
+      const ey = car.y + fwdY * fwd;
+      map.jumpTo({ center: origin.toLngLat(ex + fwdX * ahead, ey + fwdY * ahead), bearing: camHeading, pitch, zoom: firstZoom });
+      const got = map.getFreeCameraOptions().position.toAltitude();
+      if (got > 0.05 && Number.isFinite(got)) {
+        const fix = Math.log2(got / eye);
+        if (Math.abs(fix) > 0.002) {
+          firstZoom = Math.max(18, Math.min(23.5, firstZoom + fix));
+          map.jumpTo({ zoom: firstZoom });
+        }
+      }
       if (view === "prima") hoodView.render(mapFovYDeg(), 90 - map.getPitch(), car, dt);
     } else if (view === "elicottero") {
       // dall'alto e lontano, segue l'auto con calma
@@ -794,8 +852,17 @@
     return `${formatDistance(guide.route.distance)} · circa ${formatDuration(guide.route.duration)}`;
   }
 
+  // Nomi delle vie: solo sulla mappa (M), mai mentre si guida; nel gioco la
+  // via la dice il navigatore. showRoadLabels è un'opzione dello stile Standard.
+  function setRoadLabels(on) {
+    try {
+      map.setConfigProperty("basemap", "showRoadLabels", !!on);
+    } catch (e) {}
+  }
+
   function toggleMapMode() {
     mapMode = !mapMode;
+    setRoadLabels(mapMode);
     document.body.classList.toggle("map-mode", mapMode);
     carAudio.setPaused(mapMode || document.hidden || paused);
     for (const k of Object.keys(keys)) keys[k] = false;
@@ -1086,6 +1153,8 @@
   }
 
   let navAge = Infinity;
+  const navNextStreet = document.getElementById("nav-next-street");
+  const navStreet = document.getElementById("nav-street");
   function updateNavigation(dt) {
     guide.animate(dt);
     updateTrip(dt);
@@ -1093,6 +1162,12 @@
     if (navAge < 0.15) return;
     navAge = 0;
     const p = guide.progress(car.x, car.y);
+    // via della prossima svolta e via in cui si è (solo sul percorso)
+    const onRoute = p && !p.arrived && p.joined && !p.offRoute;
+    navNextStreet.hidden = !(onRoute && p.nextStreet && p.next.type !== "arrive");
+    if (!navNextStreet.hidden) navNextStreet.textContent = `→ ${p.nextStreet}`;
+    navStreet.hidden = !(onRoute && p.currentStreet);
+    if (!navStreet.hidden) navStreet.textContent = `Sei in ${p.currentStreet}`;
     if (!p) {
       navPanel.hidden = true;
       showLanes(null);

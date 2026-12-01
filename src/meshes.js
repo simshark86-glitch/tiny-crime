@@ -1100,7 +1100,9 @@
     return { root };
   }
 
-  function trafficLight() {
+  // opts.single: lampade solo davanti (semaforo all'angolo, per un braccio)
+  function trafficLight(opts) {
+    const single = !!(opts && opts.single);
     const root = new THREE.Group();
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 3.2, 8), mat(0x3a3d42));
     pole.position.y = 1.6;
@@ -1114,9 +1116,16 @@
       lamp.position.set(0, 3.55 - i * 0.3, 0.15);
       root.add(lamp);
       // lato opposto: si vede da entrambe le direzioni dello stesso asse
-      const back = lamp.clone();
-      back.position.z = -0.15;
-      root.add(back);
+      if (!single) {
+        const back = lamp.clone();
+        back.position.z = -0.15;
+        root.add(back);
+      } else {
+        // visiera sopra ogni lampada
+        const visor = box(0.24, 0.03, 0.12, mat(0x202225));
+        visor.position.set(0, 3.55 - i * 0.3 + 0.1, 0.2);
+        root.add(visor);
+      }
       return m;
     });
     return {
@@ -1400,11 +1409,13 @@
     const root = new THREE.Group();
     const n = Math.max(4, Math.round(width / 0.8));
     for (let i = 0; i < n; i++) {
-      const s = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, width / n - 0.02, 10, 1, false, 0, Math.PI), mat(i % 2 ? 0xf2c200 : 0x1a1a1a, { shininess: 30 }));
+      // mezzo cilindro schiacciato: alto 7 cm e profondo 90 cm, come un dosso
+      // vero (prima era alto 35 cm e stretto: sembrava una barriera)
+      const s = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, width / n - 0.01, 16, 1, false, 0, Math.PI), mat(i % 2 ? 0xe8b800 : 0x2a2a2a, { shininess: 10 }));
       s.rotation.z = Math.PI / 2;
       s.rotation.y = 0;
       s.position.set(-width / 2 + (i + 0.5) * (width / n), 0, 0);
-      s.scale.set(1, 1, 0.35);
+      s.scale.set(0.07, 1, 0.45); // x locale = altezza, z = metà profondità
       root.add(s);
     }
     return { root };

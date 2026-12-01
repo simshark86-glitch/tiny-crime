@@ -3,7 +3,7 @@
 // ============================================================================
 // Token Mapbox pubblico (pk.xxxxx): in src/token.js, vedi sotto.
 window.GAME_CONFIG = {
-  VERSION: "0.7.0",
+  VERSION: "0.7.1",
 
   // Il token NON sta qui: si legge da src/token.js, file locale escluso da git
   // (copia src/token.example.js). Nel container Docker lo scrive l'avvio dalla
@@ -25,10 +25,11 @@ window.GAME_CONFIG = {
   THIRD_PITCH: 70,
   THIRD_AHEAD_M: 7, // punto inquadrato davanti all'auto, in metri
 
-  // Prima persona: Mapbox non porta la telecamera sotto ~4,45 m da terra
-  // (misurato: qualunque quota più bassa viene alzata a quel valore).
-  FIRST_EYE_M: 4.5,
-  FIRST_LOOK_AHEAD_M: 45,
+  // Prima persona: occhi all'altezza di chi guida (metri da terra), per mezzo.
+  // Con la telecamera "libera" Mapbox non scende sotto ~4,45 m; con jumpTo e
+  // inclinazione a 85° sì (misurato in 3.35.3: 1,55 m a zoom 22).
+  FIRST_EYE_M: { utilitaria: 1.2, sportiva: 1.05, furgone: 1.95, fuoristrada: 1.6, moto: 1.45 },
+  FIRST_PITCH: 85, // il massimo di Mapbox: l'orizzonte resta poco sopra il centro
 
   // Dall'alto.
   ZOOM: 19.3,

@@ -1040,6 +1040,14 @@
       onAdd(map, gl) {
         this.camera = new THREE.Camera();
         this.scene = new THREE.Scene();
+        // La scena ha x verso est, y in su e z verso NORD: è lo specchio di un
+        // sistema destrorso. Three.js decide quali facce sono "davanti" dal
+        // determinante della matrice dell'oggetto e non vede lo specchio che sta
+        // nella proiezione: così nascondeva le facce davanti e mostrava quelle
+        // di dietro (modelli "rivoltati"). Uno specchio sulla scena (z × −1),
+        // annullato da uno uguale nella proiezione (render), lascia ogni cosa al
+        // suo posto ma fa girare le facce dal verso giusto.
+        this.scene.scale.set(1, 1, -1);
         const sun = new THREE.DirectionalLight(0xffffff, 1.0);
         sun.position.set(80, 120, 60);
         this.scene.add(sun);
@@ -1084,6 +1092,7 @@
           .makeTranslation(tx, ty, originMerc.z)
           .scale(new THREE.Vector3(metersToMerc, metersToMerc, metersToMerc));
         l.multiply(rotationX);
+        l.scale({ x: 1, y: 1, z: -1 }); // annulla lo specchio della scena (vedi onAdd)
 
         const c = this.car;
         c.root.position.set(carPose.x - pose.x, 0, carPose.y - pose.y);
@@ -1184,6 +1193,26 @@
 
         if (this.effects) this.effects.update(dt, pose);
         for (const fn of updaters) fn(dt, pose);
+
+        // Con lo specchio della scena (vedi onAdd) le scritte disegnate sulle
+        // texture (targhe, numeri delle linee, cartelli) si leggerebbero al
+        // contrario. Ogni mezzo secondo le texture nuove si girano in
+        // orizzontale, una volta sola ciascuna.
+        this.flipAge = (this.flipAge || 1) + dt;
+        if (this.flipAge > 0.5) {
+          this.flipAge = 0;
+          this.scene.traverse((o) => {
+            if (!o.isMesh && !o.isSprite) return;
+            const mats = Array.isArray(o.material) ? o.material : [o.material];
+            for (const mt of mats) {
+              const tex = mt && mt.map;
+              if (!tex || tex.userData.tcFlipped) continue;
+              tex.userData.tcFlipped = true;
+              tex.offset.x = 1 - tex.offset.x;
+              tex.repeat.x = -tex.repeat.x;
+            }
+          });
+        }
 
         this.camera.projectionMatrix = m.multiply(l);
         this.renderer.resetState();

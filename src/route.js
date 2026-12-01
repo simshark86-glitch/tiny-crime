@@ -21,10 +21,15 @@
   const ARRIVED_M = 20;
   const PROFILES = { auto: "driving", piedi: "walking", bici: "cycling" };
 
-  // Larghezza della linea che segue lo zoom (circa una corsia alle vedute di guida)
-  const WIDTH = ["interpolate", ["exponential", 2], ["zoom"], 10, 2, 15, 6, 20, 26, 22, 100];
-  const CASING_WIDTH = ["interpolate", ["exponential", 2], ["zoom"], 10, 4, 15, 9, 20, 34, 22, 130];
-  const FLOW_WIDTH = ["interpolate", ["exponential", 2], ["zoom"], 10, 1, 15, 2.5, 20, 9, 22, 34];
+  // Larghezza della linea che segue lo zoom. Sulla mappa si vede bene; alle
+  // vedute di guida è una striscia sottile (circa 60 cm) e trasparente in
+  // mezzo alla corsia, che non copre la strada.
+  const WIDTH = ["interpolate", ["exponential", 2], ["zoom"], 10, 2.5, 15, 6, 17, 7, 20, 7, 22, 16];
+  const CASING_WIDTH = ["interpolate", ["exponential", 2], ["zoom"], 10, 4.5, 15, 9, 17, 9, 20, 0, 22, 0];
+  const FLOW_WIDTH = ["interpolate", ["exponential", 2], ["zoom"], 10, 1, 15, 2.5, 17, 2.5, 20, 2, 22, 4];
+  // trasparenza: piena sulla mappa, leggera mentre si guida
+  const LINE_OPACITY = ["interpolate", ["linear"], ["zoom"], 16, 1, 18.5, 0.45];
+  const FLOW_OPACITY = ["interpolate", ["linear"], ["zoom"], 16, 0.8, 18.5, 0.35];
 
   // Trattini che scorrono nella direzione di marcia (sequenza ciclica).
   const DASH_STEPS = [
@@ -93,11 +98,11 @@
       map.addLayer({ ...common, id: ALT_ID, filter: ["==", ["get", "alt"], true], paint: { "line-color": "#8a97a8", "line-width": WIDTH, "line-emissive-strength": 1, "line-opacity": 0.75 } });
       const main = ["==", ["get", "alt"], false];
       map.addLayer({ ...common, id: CASING_ID, filter: main, paint: { "line-color": "#ffffff", "line-width": CASING_WIDTH, "line-emissive-strength": 1, "line-opacity": 0.9 } });
-      map.addLayer({ ...common, id: LINE_ID, filter: main, paint: { "line-color": "#1a73e8", "line-width": WIDTH, "line-emissive-strength": 1 } });
+      map.addLayer({ ...common, id: LINE_ID, filter: main, paint: { "line-color": "#1a73e8", "line-width": WIDTH, "line-emissive-strength": 1, "line-opacity": LINE_OPACITY } });
       map.addLayer({
         ...common, id: FLOW_ID, filter: main,
         layout: { "line-cap": "butt", "line-join": "round" },
-        paint: { "line-color": "#ffffff", "line-width": FLOW_WIDTH, "line-emissive-strength": 1, "line-opacity": 0.8, "line-dasharray": DASH_STEPS[0] },
+        paint: { "line-color": "#ffffff", "line-width": FLOW_WIDTH, "line-emissive-strength": 1, "line-opacity": FLOW_OPACITY, "line-dasharray": DASH_STEPS[0] },
       });
     }
 
@@ -197,7 +202,8 @@
           const [x, y] = this.origin.toLocal(lng, lat);
           const p = projectOnPolyline(x, y, pts, cum, from);
           from = p.index;
-          steps.push({ along: p.along, instruction: s.maneuver.instruction, type: s.maneuver.type, modifier: s.maneuver.modifier || "" });
+          // name: la via che si percorre da questa manovra in poi
+          steps.push({ along: p.along, instruction: s.maneuver.instruction, type: s.maneuver.type, modifier: s.maneuver.modifier || "", name: s.name || "" });
           for (const it of s.intersections || []) {
             if (!it.lanes) continue;
             const [ix, iy] = this.origin.toLocal(it.location[0], it.location[1]);
@@ -239,9 +245,11 @@
       if (toDest < ARRIVED_M || remaining < 5) this.arrived = true;
       if (p.dist < JOINED_M) this.joined = true;
       let next = r.steps[r.steps.length - 1];
+      let current = r.steps[0];
       for (let i = 1; i < r.steps.length; i++) {
         if (r.steps[i].along > p.along + 3) {
           next = r.steps[i];
+          current = r.steps[i - 1];
           break;
         }
       }
@@ -265,6 +273,8 @@
         remaining,
         etaS: r.length > 0 ? r.duration * (remaining / r.length) : 0,
         next,
+        currentStreet: current ? current.name : "", // la via in cui si è
+        nextStreet: next ? next.name : "", // la via in cui si gira alla prossima svolta
         nextDistance: Math.max(0, next.along - p.along),
         lanes,
         speedLimit,

@@ -467,13 +467,20 @@
           day: ["#d7dbe0", "#c3c8cf"],
         };
         const [c1, c2] = COL[preset] || COL.day;
+        // colore del cielo sopra l'orizzonte: senza, con la visuale bassa
+        // della prima persona sopra l'orizzonte restava una fascia nera
+        const SKY = { night: "#0d1220", dawn: "#d9b2a6", dusk: "#c48d70", day: "#9fc4e4" };
+        const sky = SKY[preset] || SKY.day;
         try {
-          if (fogKey === "no") map.setFog(null);
-          else {
+          if (fogKey === "no") {
+            // sereno: nebbia lontanissima, serve solo a dipingere il cielo
+            map.setFog({ range: [8, 20], color: c1, "high-color": sky, "space-color": sky, "horizon-blend": 0.08, "star-intensity": preset === "night" ? 0.25 : 0 });
+          } else {
             map.setFog({
               range: [0.3 + (1 - lv) * 2, 2.5 + (1 - lv) * 8],
               color: c1,
               "high-color": c2,
+              "space-color": sky,
               "horizon-blend": 0.25 * lv + 0.05,
             });
           }

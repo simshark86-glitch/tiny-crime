@@ -253,7 +253,9 @@
     wheel.add(hub);
     const wheelMount = new THREE.Group();
     wheelMount.position.set(-0.36, beltY + 0.06, zWind - 0.62);
-    wheelMount.rotation.x = -0.45; // inclinato verso chi guida
+    // inclinato verso chi guida: con gli occhi ~34° più in alto del centro del
+    // volante, a 0,6 rad (35°) lo si vede quasi di fronte e non "sdraiato"
+    wheelMount.rotation.x = -0.6;
     wheelMount.add(wheel);
     group.add(wheelMount);
 
@@ -401,6 +403,12 @@
     renderer.setClearColor(0x000000, 0);
 
     const scene = new THREE.Scene();
+    // L'abitacolo è costruito con x = destra, ma la telecamera di Three.js che
+    // guarda verso +z ha la destra dello schermo su −x: così si vedeva
+    // specchiato, con la cabina e la consolle a sinistra del volante (come in
+    // un'auto con la guida a destra). La scena si specchia su x e le scritte
+    // delle texture si rigirano (render): guida a sinistra come dev'essere.
+    scene.scale.set(-1, 1, 1);
     const sun = new THREE.DirectionalLight(0xffffff, 0.9);
     sun.position.set(30, 120, 90);
     scene.add(sun);
@@ -561,8 +569,17 @@
         camera.fov = fov;
         camera.updateProjectionMatrix();
         const eye = parts.eye;
-        camera.position.copy(eye);
-        camera.lookAt(eye.x, eye.y - Math.sin(down), eye.z + Math.cos(down));
+        // occhi al posto di guida, nella scena specchiata (vedi sopra)
+        camera.position.set(-eye.x, eye.y, eye.z);
+        camera.lookAt(-eye.x, eye.y - Math.sin(down), eye.z + Math.cos(down));
+        scene.traverse((o) => {
+          if (!o.isMesh) return;
+          const tex = o.material && o.material.map;
+          if (!tex || tex.userData.tcFlipped) return;
+          tex.userData.tcFlipped = true;
+          tex.offset.x = 1 - tex.offset.x;
+          tex.repeat.x = -tex.repeat.x;
+        });
         renderer.render(scene, camera);
       },
     };

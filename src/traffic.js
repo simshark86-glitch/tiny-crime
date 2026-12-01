@@ -157,7 +157,46 @@
           }
         }
       }
+      for (const c of out) c.poles = polesFor(c);
       return out;
+    }
+
+    // Semafori agli angoli dell'incrocio. Le strade che entrano nell'incrocio
+    // si trovano dove le loro linee attraversano un cerchio di 14 m attorno al
+    // centro; per ogni braccio il palo sta sul marciapiede alla destra di chi
+    // arriva, poco prima dell'incrocio (dove le auto si fermano col rosso),
+    // girato verso chi arriva. Mai in mezzo alla strada.
+    const HALF_WIDTH = { motorway: 9, trunk: 8, primary: 7, secondary: 6, tertiary: 5.5, street: 4.5, residential: 4.5, service: 3.5 };
+    function polesFor(c) {
+      const R = 14;
+      const arms = [];
+      for (const r of world.data.roads) {
+        if (!DRIVABLE.has(r.cls) || r.structure === "tunnel") continue;
+        const pts = r.pts;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const da = Math.hypot(pts[i][0] - c.x, pts[i][1] - c.y);
+          const db = Math.hypot(pts[i + 1][0] - c.x, pts[i + 1][1] - c.y);
+          if ((da < R) === (db < R)) continue;
+          // punto in cui il tratto esce dal cerchio: direzione del braccio
+          const [ix, iy] = da < R ? pts[i] : pts[i + 1];
+          const [ox, oy] = da < R ? pts[i + 1] : pts[i];
+          const t = Math.max(0, Math.min(1, (R - Math.min(da, db)) / (Math.abs(db - da) || 1)));
+          const px = ix + (ox - ix) * t;
+          const py = iy + (oy - iy) * t;
+          const l = Math.hypot(px - c.x, py - c.y) || 1;
+          const ang = Math.atan2(px - c.x, py - c.y);
+          if (arms.some((a) => Math.abs(Math.atan2(Math.sin(a.ang - ang), Math.cos(a.ang - ang))) < 0.45)) continue;
+          arms.push({ ang, ox: (px - c.x) / l, oy: (py - c.y) / l, half: HALF_WIDTH[r.cls] || 4.5 });
+        }
+      }
+      return arms.slice(0, 6).map((a) => {
+        // chi arriva da questo braccio va verso il centro: direzione (-ox, -oy)
+        const hx = -a.ox;
+        const hy = -a.oy;
+        const back = 9.5; // prima dell'incrocio, all'altezza dello stop
+        const side = a.half + 1.2; // sul marciapiede a destra
+        return { x: c.x + a.ox * back + hy * side, y: c.y + a.oy * back - hx * side, heading: Math.atan2(hx, hy) };
+      });
     }
 
     // Colore del semaforo per chi arriva con direzione `heading` (rad).
@@ -194,6 +233,13 @@
     // Punto di comparsa: lontano quanto basta e, se possibile, fuori dalla
     // vista (alle spalle o dietro un palazzo), così niente auto che "nascono"
     // davanti agli occhi. `weight` (0..1) dà più comparse su certi tratti.
+    // Il punto è nascosto a chi guida? Alle spalle, dietro un palazzo o
+    // oltre i 160 m.
+    function hiddenFromPlayer(x, y, d, shape) {
+      if (d > 160 || !inView(x, y, shape)) return true;
+      return rayToBuilding(car.x, car.y, (x - car.x) / d, (y - car.y) / d, d) < d - 2;
+    }
+
     function spawnPointOn(g, filter, weight) {
       if (!g || !g.edges.length) return null;
       const shape = car.getShape ? car.getShape() : null;
@@ -207,11 +253,9 @@
         const p = RG().pointAt(e, s, dir);
         const d = Math.hypot(p.x - car.x, p.y - car.y);
         if (!(d > SPAWN_MIN && d < SPAWN_MAX)) continue;
-        // davanti e allo scoperto: si riprova (gli ultimi tentativi accettano se è lontano)
-        if (shape && d < 150 && inView(p.x, p.y, shape)) {
-          const occluded = rayToBuilding(car.x, car.y, (p.x - car.x) / d, (p.y - car.y) / d, d) < d - 2;
-          if (!occluded && (tries < 12 || d < 120)) continue;
-        }
+        // davanti e allo scoperto: mai (un veicolo che "nasce" davanti agli
+        // occhi si nota); se non c'è un posto nascosto si riprova più tardi
+        if (shape && !hiddenFromPlayer(p.x, p.y, d, shape)) continue;
         return { e, s, dir };
       }
       return null;
@@ -1155,6 +1199,9 @@
         if (d < 80 || d > 170) continue;
         const cos = (dx * fwd[0] + dy * fwd[1]) / d;
         if (cos < 0.75) continue;
+        // le pattuglie si mettono dove non si vedono ancora: dietro un
+        // palazzo o una curva, così non compaiono dal nulla in mezzo alla strada
+        if (rayToBuilding(fo.x, fo.y, dx / d, dy / d, d) >= d - 2) continue;
         const score = cos - Math.abs(d - 120) / 200;
         if (score > bestScore) {
           bestScore = score;
@@ -1290,6 +1337,13 @@
         if (!at) return;
         const runner = addVehicle("auto", at, { vmax: 22, driver: 1.3, distracted: true, keep: true });
         const behind = { e: at.e, s: Math.max(0, at.s - 18 * at.dir), dir: at.dir };
+        const bp = RG().pointAt(behind.e, behind.s, behind.dir);
+        const bd = Math.hypot(bp.x - car.x, bp.y - car.y) || 1;
+        if (!hiddenFromPlayer(bp.x, bp.y, bd, car.getShape())) {
+          removeVehicle(runner);
+          happeningTimer = 20; // si riprova tra poco, altrove
+          return;
+        }
         const cop = addVehicle("polizia", behind, { keep: true });
         cop.chaseTarget = runner;
         happening = { kind: "inseguimento", cars: [runner, cop], t: 0 };
@@ -1910,8 +1964,29 @@
         if (fxs) for (const v of vehicles) if (v.crashed && Math.hypot(v.x - pose.x, v.y - pose.y) < 120) fxs.puff(v.x + v.hx * v.len * 0.35, v.y + v.hy * v.len * 0.35, 0.5, 0, 0, 0x5a5a5a, 0.9);
       }
       for (const v of vehicles) {
-        v.mesh.root.position.set(v.x - pose.x, 0, v.y - pose.y);
-        const head = Math.atan2(v.hx, v.hy);
+        // Il veicolo segue la linea della strada, che agli incroci ha spigoli:
+        // la direzione lì cambia di colpo (anche di 90°). Si disegna allora
+        // una curva: la direzione mostrata gira al più come con un raggio di
+        // ~5 m e la posizione mostrata la segue, richiamata piano verso quella
+        // vera. Solo disegno: collisioni e regole usano v.x, v.y.
+        const trueHead = Math.atan2(v.hx, v.hy);
+        const spR = v.free ? 0 : Math.max(0, v.speed || 0);
+        if (v.rHead === undefined || !Number.isFinite(v.rx) || Math.hypot(v.rx - v.x, v.ry - v.y) > 6 || v.free || v.crashed) {
+          v.rHead = trueHead;
+          v.rx = v.x;
+          v.ry = v.y;
+        } else {
+          const diff = Math.atan2(Math.sin(trueHead - v.rHead), Math.cos(trueHead - v.rHead));
+          const maxStep = Math.max(1.2, spR / 5) * dt;
+          v.rHead += Math.max(-maxStep, Math.min(maxStep, diff));
+          v.rx += Math.sin(v.rHead) * spR * dt;
+          v.ry += Math.cos(v.rHead) * spR * dt;
+          const pull = Math.min(1, dt * 4);
+          v.rx += (v.x - v.rx) * pull;
+          v.ry += (v.y - v.ry) * pull;
+        }
+        v.mesh.root.position.set(v.rx - pose.x, 0, v.ry - pose.y);
+        const head = v.rHead;
         v.mesh.root.rotation.set(0, head, 0);
         // velocità di rotazione: sterzo, rollio, piega delle bici
         const dh = v.prevHead === undefined ? 0 : Math.atan2(Math.sin(head - v.prevHead), Math.cos(head - v.prevHead));
@@ -1997,19 +2072,21 @@
       const seen = new Set();
       for (const c of clusters) {
         if (Math.hypot(c.x - car.x, c.y - car.y) > 160) continue;
-        for (const p of c.pts) {
-          const k = `${p[0].toFixed(1)},${p[1].toFixed(1)}`;
+        // un semaforo per braccio, all'angolo: mostra il colore per chi arriva da lì
+        for (const p of c.poles || []) {
+          const k = `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
           seen.add(k);
           let m = lightMeshes.get(k);
           if (!m) {
-            m = window.Meshes.trafficLight();
+            m = window.Meshes.trafficLight({ single: true });
             m.cluster = c;
             lightMeshes.set(k, m);
             scene.add(m.root);
           }
-          m.root.position.set(p[0] - pose.x, 0, p[1] - pose.y);
-          m.root.rotation.y = c.ref;
-          m.set(lightFor(c, c.ref), night);
+          m.root.position.set(p.x - pose.x, 0, p.y - pose.y);
+          // le lampade (lato +z del modello) guardano chi arriva
+          m.root.rotation.y = p.heading + Math.PI;
+          m.set(lightFor(c, p.heading), night);
         }
       }
       for (const [k, m] of lightMeshes) {
