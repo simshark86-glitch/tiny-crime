@@ -26,6 +26,8 @@
     crashes: 0,
     drifts: 0,
     bestDriftS: 0,
+    nearMisses: 0,
+    bestCombo: 0,
     deliveries: 0,
     taxiRides: 0,
     escapes: 0,

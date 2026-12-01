@@ -538,6 +538,90 @@
       n.stop(t + 0.12);
     }
 
+    // Ticchettio delle frecce: un "tic" secco quando la lampada si accende e
+    // un "toc" più basso quando si spegne, come il relè di un'auto vera.
+    playTick(on) {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      const n = ctx.createBufferSource();
+      n.buffer = this.noise;
+      const f = ctx.createBiquadFilter();
+      f.type = "bandpass";
+      f.frequency.value = on ? 3200 : 2100;
+      f.Q.value = 6;
+      const g = ctx.createGain();
+      const lv = this.interior ? 0.16 : 0.06;
+      g.gain.setValueAtTime(lv, t);
+      g.gain.exponentialRampToValueAtTime(0.0005, t + 0.025);
+      n.connect(f).connect(g).connect(this.bus.effects);
+      n.start(t, Math.random() * 2);
+      n.stop(t + 0.04);
+    }
+
+    // Cicalino di retromarcia (furgone): "bip" morbido a 1 kHz.
+    playBeep(level) {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      const o = ctx.createOscillator();
+      o.type = "sine";
+      o.frequency.value = 1040;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0, t);
+      g.gain.linearRampToValueAtTime(level, t + 0.01);
+      g.gain.setValueAtTime(level, t + 0.22);
+      g.gain.linearRampToValueAtTime(0, t + 0.26);
+      o.connect(g).connect(this.bus.effects);
+      o.start(t);
+      o.stop(t + 0.3);
+    }
+
+    // Avviso del cruscotto (riserva, limitatore): due note dolci.
+    playChime() {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      [[880, 0], [660, 0.18]].forEach(([fr, st]) => {
+        const o = ctx.createOscillator();
+        o.type = "sine";
+        o.frequency.value = fr;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0, t + st);
+        g.gain.linearRampToValueAtTime(0.06, t + st + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0005, t + st + 0.6);
+        o.connect(g).connect(this.bus.effects);
+        o.start(t + st);
+        o.stop(t + st + 0.65);
+      });
+    }
+
+    // Cambiata: piccolo colpo meccanico della trasmissione.
+    playShift(strength) {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      const n = ctx.createBufferSource();
+      n.buffer = this.noise;
+      const f = ctx.createBiquadFilter();
+      f.type = "lowpass";
+      f.frequency.value = 520;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(clamp(0.04 + strength * 0.06, 0, 0.12) * (this.interior ? 1.4 : 1), t);
+      g.gain.exponentialRampToValueAtTime(0.0005, t + 0.07);
+      n.connect(f).connect(g).connect(this.bus.effects);
+      n.start(t, Math.random() * 2);
+      n.stop(t + 0.09);
+    }
+
+    // Stato delle frecce (true = almeno una accesa) e della retromarcia col cicalino.
+    setIndicator(on) {
+      this.indicatorOn = !!on;
+    }
+    setReverseBeeper(on) {
+      this.reverseBeeper = !!on;
+    }
+
     // Clacson lontano: tono breve, attenuato.
     playDistantHorn() {
       const ctx = this.ctx;
@@ -770,6 +854,36 @@
 
       // --- Città ---
       this.rainGain.gain.setTargetAtTime((this.rainLevel || 0) * (this.interior ? 0.22 : 0.14), t, 0.5);
+
+      // --- Frecce: relè a 1,5 lampeggi al secondo ---
+      if (this.indicatorOn) {
+        this.indPhase = (this.indPhase || 0) + dt;
+        const lit = this.indPhase % 0.66 < 0.33;
+        if (lit !== this.indLit) {
+          this.indLit = lit;
+          this.playTick(lit);
+        }
+      } else {
+        this.indPhase = 0;
+        this.indLit = false;
+      }
+
+      // --- Cicalino di retromarcia ---
+      if (this.reverseBeeper) {
+        this.beepTimer = (this.beepTimer || 0) - dt;
+        if (this.beepTimer <= 0) {
+          this.beepTimer = 0.9;
+          this.playBeep(this.interior ? 0.025 : 0.05);
+        }
+      } else {
+        this.beepTimer = 0;
+      }
+
+      // --- Cambiata: colpetto quando entra la marcia nuova ---
+      if (this.lastGear !== undefined && car.gear !== this.lastGear && car.gear > 0 && this.lastGear > 0 && speed > 8) {
+        this.playShift(car.gear > this.lastGear ? throttle : 0.3);
+      }
+      this.lastGear = car.gear;
     }
   }
 

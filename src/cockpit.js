@@ -1,9 +1,11 @@
 // ============================================================================
 // ABITACOLO — la prima persona vista dal posto di guida (guida a sinistra):
 // cruscotto, volante che gira con lo sterzo, strumenti con lancette vere
-// (velocità e giri, illuminati col buio), montanti del parabrezza,
-// specchietto, cofano, mani sul volante (la destra va sulla leva quando si
-// cambia), tergicristalli e crepe nel parabrezza dopo un urto frontale.
+// (velocità e giri, illuminati col buio, con lancette smorzate e spie di
+// cambiata), montanti del parabrezza, specchietto interno con un riflesso
+// finto della strada dietro, bocchette, schermo con ora e marcia, cofano,
+// mani sul volante (la destra va sulla leva quando si cambia),
+// tergicristalli e crepe nel parabrezza dopo un urto frontale.
 //
 // Mapbox non porta la telecamera sotto ~4,45 m (misurato) e ha un campo
 // visivo stretto: l'abitacolo si disegna quindi in un livello sopra la
@@ -57,6 +59,97 @@
     g.fillStyle = "#cfd2d6";
     g.fill();
     g.shadowBlur = 0;
+  }
+
+  // Lamelle delle bocchette dell'aria (una texture per tutte).
+  let ventTex = null;
+  function ventTexture() {
+    if (ventTex) return ventTex;
+    const c = document.createElement("canvas");
+    c.width = 64;
+    c.height = 32;
+    const g = c.getContext("2d");
+    g.fillStyle = "#0a0b0d";
+    g.fillRect(0, 0, 64, 32);
+    g.fillStyle = "#2c2e33";
+    for (let y = 4; y < 30; y += 6) g.fillRect(3, y, 58, 3);
+    g.strokeStyle = "#55585e";
+    g.lineWidth = 2;
+    g.strokeRect(1, 1, 62, 30);
+    ventTex = new THREE.CanvasTexture(c);
+    return ventTex;
+  }
+
+  // Riflesso finto nello specchietto interno: cielo, lunotto e strada che si
+  // allontana, con le strisce che scorrono secondo la strada fatta.
+  function drawRear(g, w, h, dist, night) {
+    const horizon = h * 0.5;
+    const sky = g.createLinearGradient(0, 0, 0, horizon);
+    sky.addColorStop(0, night ? "#05070d" : "#8fb6d9");
+    sky.addColorStop(1, night ? "#1a1f2b" : "#d6e4ef");
+    g.fillStyle = sky;
+    g.fillRect(0, 0, w, horizon);
+    g.fillStyle = night ? "#121317" : "#5d6066";
+    g.fillRect(0, horizon, w, h - horizon);
+    // palazzi lontani ai lati
+    g.fillStyle = night ? "#0c0d11" : "#9aa0a8";
+    for (let i = 0; i < 8; i++) {
+      const bx = i < 4 ? i * 18 : w - (i - 3) * 18;
+      const bh = 8 + ((i * 37) % 17);
+      g.fillRect(bx, horizon - bh, 16, bh);
+    }
+    // strada che converge al centro (vista dietro: specchiata)
+    const vx = w / 2;
+    g.fillStyle = night ? "#1d1e22" : "#3e4046";
+    g.beginPath();
+    g.moveTo(vx - 6, horizon);
+    g.lineTo(vx + 6, horizon);
+    g.lineTo(w * 0.95, h);
+    g.lineTo(w * 0.05, h);
+    g.closePath();
+    g.fill();
+    // strisce di mezzeria: si allontanano mentre si va avanti
+    g.fillStyle = night ? "#8a8a80" : "#e8e8e0";
+    for (let k = 0; k < 6; k++) {
+      const f = (((dist / 6) % 1) + 1) % 1;
+      const t = ((k - f + 6) / 6) % 1; // 0 all'orizzonte … 1 vicino; andando avanti si allontanano
+      const t2 = Math.min(1, t + 0.06);
+      const y1 = horizon + (h - horizon) * t * t;
+      const y2 = horizon + (h - horizon) * t2 * t2;
+      const hw1 = 0.5 + t * 3;
+      const hw2 = 0.5 + t2 * 3;
+      g.beginPath();
+      g.moveTo(vx - hw1, y1);
+      g.lineTo(vx + hw1, y1);
+      g.lineTo(vx + hw2, y2);
+      g.lineTo(vx - hw2, y2);
+      g.closePath();
+      g.fill();
+    }
+    // cornice del lunotto e poggiatesta dei sedili dietro
+    g.strokeStyle = "#0b0c0e";
+    g.lineWidth = 10;
+    g.strokeRect(0, 0, w, h);
+    g.fillStyle = "#16171a";
+    g.fillRect(w * 0.12, h * 0.62, w * 0.16, h * 0.4);
+    g.fillRect(w * 0.72, h * 0.62, w * 0.16, h * 0.4);
+  }
+
+  // Schermo del cruscotto: ora e marcia.
+  function drawScreen(g, gear, night) {
+    g.fillStyle = "#07090c";
+    g.fillRect(0, 0, 128, 64);
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    g.fillStyle = night ? "#ffc58a" : "#cfe6ff";
+    g.font = "bold 26px Arial";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText(`${hh}:${mm}`, 64, 24);
+    g.font = "bold 14px Arial";
+    g.fillStyle = night ? "#c9905a" : "#7fa3c4";
+    g.fillText(gear === 0 ? "RETROMARCIA" : `MARCIA ${gear}`, 64, 50);
   }
 
   // Crepe a raggiera da un punto del parabrezza.
@@ -235,12 +328,66 @@
     const header = new THREE.Mesh(new THREE.BoxGeometry(W, 0.04, 0.12), darker);
     header.position.set(0, roofY - 0.02, zWind - 0.72);
     group.add(header);
-    // Specchietto interno
-    const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.07, 0.03), darker);
-    mirror.position.set(0.02, roofY - 0.16, zWind - 0.66);
-    group.add(mirror);
+    // Specchietto interno, girato verso chi guida, col suo stelo; il vetro
+    // mostra un riflesso finto della strada dietro che scorre con la velocità
+    const mirrorG = new THREE.Group();
+    mirrorG.position.set(0.02, roofY - 0.16, zWind - 0.66);
+    mirrorG.rotation.y = 0.28;
+    const mirrorBox = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.07, 0.03), darker);
+    const rear = { canvas: document.createElement("canvas") };
+    rear.canvas.width = 256;
+    rear.canvas.height = 80;
+    rear.ctx = rear.canvas.getContext("2d");
+    rear.texture = new THREE.CanvasTexture(rear.canvas);
+    const mirrorGlass = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.058), new THREE.MeshBasicMaterial({ map: rear.texture }));
+    mirrorGlass.position.z = -0.016;
+    mirrorGlass.rotation.y = Math.PI; // guarda verso chi guida
+    const mStem = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.1, 0.02), darker);
+    mStem.position.set(0, 0.07, 0.01);
+    mirrorG.add(mirrorBox, mirrorGlass, mStem);
+    group.add(mirrorG);
 
-    return { group, wheel, dial, handR, knob, crack, crackPlane, wipers, eye: new THREE.Vector3(-0.36, beltY + 0.42, zWind - 1.15) };
+    // Bocchette dell'aria sul cruscotto (una texture a lamelle condivisa)
+    const ventMat = new THREE.MeshLambertMaterial({ map: ventTexture() });
+    const ventGeo = new THREE.PlaneGeometry(0.13, 0.06);
+    const dashBack = zWind - dashDepth + 0.05 - 0.003; // faccia verso chi guida
+    for (const x of [-0.72, -0.08, 0.16, W * 0.44]) {
+      if (Math.abs(x) > W * 0.47) continue;
+      const v = new THREE.Mesh(ventGeo, ventMat);
+      v.position.set(x, beltY - 0.06, dashBack);
+      v.rotation.y = Math.PI;
+      group.add(v);
+    }
+    // Schermo al centro: ora e marcia (si ridisegna una volta al secondo)
+    const screen = { canvas: document.createElement("canvas") };
+    screen.canvas.width = 128;
+    screen.canvas.height = 64;
+    screen.ctx = screen.canvas.getContext("2d");
+    screen.texture = new THREE.CanvasTexture(screen.canvas);
+    const screenFrame = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.11, 0.015), darker);
+    screenFrame.position.set(0.04, beltY + 0.11, dashBack + 0.02); // appoggiato sopra il cruscotto
+    screenFrame.rotation.x = -0.25;
+    const screenPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.18, 0.09), new THREE.MeshBasicMaterial({ map: screen.texture }));
+    screenPlane.position.set(0, 0, -0.009);
+    screenPlane.rotation.y = Math.PI;
+    screenFrame.add(screenPlane);
+    group.add(screenFrame);
+    // Clacson con lo stemma al centro del volante
+    const badge = new THREE.Mesh(new THREE.CircleGeometry(0.035, 16), new THREE.MeshPhongMaterial({ color: 0xb8bcc2, shininess: 90 }));
+    badge.position.z = -0.022;
+    badge.rotation.y = Math.PI;
+    wheel.add(badge);
+    // Bordi delle portiere ai lati, sotto i finestrini
+    for (const sx of [1, -1]) {
+      const sill = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.07, 1.2), dark);
+      sill.position.set(sx * W * 0.47, beltY - 0.02, zWind - 0.95);
+      group.add(sill);
+    }
+
+    return {
+      group, wheel, dial, handR, knob, crack, crackPlane, wipers, rear, screen,
+      eye: new THREE.Vector3(-0.36, beltY + 0.42, zWind - 1.15),
+    };
   }
 
   function create() {
@@ -275,6 +422,12 @@
     let wiperT = 0;
     let handK = 0; // 0 = mano destra sul volante, 1 = sulla leva
     let handHold = 0;
+    let spdS = 0; // lancette smorzate
+    let rpmS = 0;
+    let rearDist = 0; // strada fatta, per il riflesso nello specchietto
+    let rearAge = 1;
+    let screenAge = 2;
+    let lastGear = null;
     const tmpA = new THREE.Vector3();
     const tmpB = new THREE.Vector3();
 
@@ -283,6 +436,8 @@
       const model = window.CarModels.CAR_MODELS[modelId] || window.CarModels.CAR_MODELS.utilitaria;
       parts = build(model, colorHex);
       scene.add(parts.group);
+      screenAge = 2; // schermo e specchietto nuovi: si disegnano subito
+      rearAge = 1;
     }
     setLook("utilitaria", "#c8161b");
 
@@ -293,6 +448,7 @@
       },
       setNight(n) {
         night = n;
+        screenAge = 2;
         sun.intensity = n ? 0.3 : 0.9;
         ambient.intensity = n ? 0.2 : 0.4;
       },
@@ -329,19 +485,49 @@
           const step = Math.max(-maxStep, Math.min(maxStep, (want - cur) * Math.min(1, 12 * (dt || 0.016))));
           parts.wheel.rotation.z = cur + step;
           dialAge += dt || 0;
-          if (dialAge > 0.06) {
+          // lancette con un po' d'inerzia, come quelle vere (niente scatti)
+          const kN = Math.min(1, (dt || 0.016) * 9);
+          spdS += (Math.abs(car.speedKmh || 0) - spdS) * kN;
+          rpmS += ((car.rpm || 0) - rpmS) * kN;
+          if (dialAge > 0.045) {
             dialAge = 0;
             const g = parts.dial.ctx;
             g.clearRect(0, 0, 512, 200);
             g.fillStyle = "#16171a";
             g.fillRect(0, 0, 512, 200);
-            drawDial(g, 130, 100, 88, car.speedKmh, 240, "km/h", 12, undefined, night);
-            drawDial(g, 382, 100, 88, car.rpm, 8000, "giri ×1000", 8, 0.85, night);
+            drawDial(g, 130, 100, 88, spdS, 240, "km/h", 12, undefined, night);
+            drawDial(g, 382, 100, 88, rpmS, 8000, "giri ×1000", 8, 0.85, night);
             g.fillStyle = night ? "#ffc58a" : "#ffffff";
             g.font = "bold 30px Arial";
             g.textAlign = "center";
             g.fillText(car.gear === 0 ? "R" : String(car.gear), 256, 112);
+            // spie di cambiata: si accendono verso il limitatore, poi lampeggiano
+            const maxR = car.maxRpm || 7000;
+            const x = (rpmS / maxR - 0.72) / 0.24;
+            const flash = x >= 1 && Math.floor(performance.now() / 90) % 2 === 0;
+            for (let i = 0; i < 5; i++) {
+              const on = x >= 1 ? flash : x * 5 > i;
+              g.beginPath();
+              g.arc(212 + i * 22, 34, 7, 0, Math.PI * 2);
+              g.fillStyle = on ? (i < 2 ? "#3fdc5a" : i < 4 ? "#ffb000" : "#ff3a2a") : "#26282d";
+              g.fill();
+            }
             parts.dial.texture.needsUpdate = true;
+          }
+          // specchietto e schermo del centro
+          rearDist += ((car.speedKmh || 0) / 3.6) * (dt || 0.016);
+          rearAge += dt || 0.016;
+          if (parts.rear && rearAge > 0.05) {
+            rearAge = 0;
+            drawRear(parts.rear.ctx, 256, 80, rearDist, night);
+            parts.rear.texture.needsUpdate = true;
+          }
+          screenAge += dt || 0.016;
+          if (parts.screen && (screenAge > 1 || car.gear !== lastGear)) {
+            screenAge = 0;
+            lastGear = car.gear;
+            drawScreen(parts.screen.ctx, car.gear, night);
+            parts.screen.texture.needsUpdate = true;
           }
         }
         if (car) {

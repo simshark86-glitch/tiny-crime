@@ -28,23 +28,52 @@ function closestPointOnSegment(px, py, ax, ay, bx, by) {
   return [ax + dx * t, ay + dy * t];
 }
 
-// car: { x, y, fwd: [fx, fy], right: [rx, ry], halfLength, halfWidth, perimeter }
+// car: { x, y, fwd: [fx, fy], right: [rx, ry], halfLength, halfWidth, perimeter, vel? }
+// vel (facoltativa): velocità nel mondo [vx, vy]. Se c'è, tra i lati vicini
+// si preferisce quello che riporta l'auto da dove è arrivata: in un muro
+// sottile, a velocità alta, il lato "più vicino" può essere quello oltre il
+// muro e l'auto lo attraverserebbe.
 function collideCarPolygon(car, poly) {
   let best = null;
   let bestDepth = 0;
   let bestPoint = null;
+  const vel = car.vel;
+  const vLen = vel ? Math.hypot(vel[0], vel[1]) : 0;
+  const useVel = vLen > 3 && Number.isFinite(vLen);
+  const vx = useVel ? vel[0] / vLen : 0;
+  const vy = useVel ? vel[1] / vLen : 0;
 
   // 1) Punti del perimetro dell'auto dentro l'edificio: spingi fuori verso il lato più vicino.
   for (const [cx, cy] of car.perimeter) {
     if (!pointInPolygon(cx, cy, poly)) continue;
     let minD2 = Infinity;
     let push = null;
+    let backD2 = Infinity; // lato più vicino che spinge contro la corsa
+    let backPush = null;
     for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
       const [qx, qy] = closestPointOnSegment(cx, cy, poly[j][0], poly[j][1], poly[i][0], poly[i][1]);
       const d2 = (qx - cx) ** 2 + (qy - cy) ** 2;
       if (d2 < minD2) {
         minD2 = d2;
         push = [qx - cx, qy - cy];
+      }
+      if (useVel && d2 > 1e-8) {
+        const along = ((qx - cx) * vx + (qy - cy) * vy) / Math.sqrt(d2);
+        if (along < -0.1 && d2 < backD2) {
+          backD2 = d2;
+          backPush = [qx - cx, qy - cy];
+        }
+      }
+    }
+    // Il lato più vicino spinge in avanti, nel verso della corsa, ma il punto
+    // è entrato da meno di 60 cm dall'altra parte: è un muro sottile appena
+    // toccato, si torna indietro invece di passarci attraverso. (Un veicolo
+    // che tampona ha l'altro lato a metri di distanza: lì non cambia nulla.)
+    if (push && backPush && minD2 > 1e-8 && backD2 < 0.36) {
+      const along = (push[0] * vx + push[1] * vy) / Math.sqrt(minD2);
+      if (along > 0.3) {
+        minD2 = backD2;
+        push = backPush;
       }
     }
     const depth = Math.sqrt(minD2);

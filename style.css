@@ -1218,3 +1218,34 @@ body.map-mode #fx-canvas, body.map-mode #fx-tint, body.map-mode #fx-glare { disp
 .menu-legend { display: grid; grid-template-columns: 18px 1fr; gap: 6px 10px; align-items: center; margin: 8px 0; font-size: 14px; }
 .menu-legend i { display: block; width: 12px; height: 12px; border-radius: 3px; border: 1px solid #111; }
 body.menu-open #target-arrow, body.map-mode #target-arrow, body.menu-open #bust-bar { display: none !important; }
+
+/* Combo: sorpassi al pelo e derapate in serie (0.7.0) */
+#combo {
+  position: fixed;
+  left: 50%;
+  top: 19%;
+  transform: translateX(-50%);
+  z-index: 8;
+  padding: 6px 14px 9px;
+  border-radius: 10px;
+  background: rgba(15, 17, 21, 0.78);
+  color: #ffd60a;
+  font: 700 17px/1.2 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  pointer-events: none;
+  white-space: nowrap;
+}
+#combo::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 4px;
+  height: 2px;
+  border-radius: 1px;
+  background: #ffd60a;
+  transform-origin: left center;
+  transform: scaleX(var(--left, 1));
+}
+#combo.pop { animation: combo-pop 0.25s ease-out; }
+@keyframes combo-pop { from { transform: translateX(-50%) scale(1.15); } to { transform: translateX(-50%) scale(1); } }
+body.menu-open #combo, body.map-mode #combo { display: none !important; }

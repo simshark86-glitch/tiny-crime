@@ -8,6 +8,10 @@
 // punti d'interesse (poi_label) per monumenti, distributori e ospedali;
 // curve di livello ogni 10 m (mapbox-terrain-v2, vettoriale) per le salite.
 // Il sole: posizione calcolata dall'ora (formula astronomica approssimata).
+// 0.7: luce che segue le stagioni (altezza del sole), meteo con cambi
+// graduali, intensità che va e viene e raffiche di vento, strada bagnata e
+// neve a terra che restano dopo, ponti che gelano prima, foschia del
+// mattino, fari anche in galleria e nella nebbia.
 // ============================================================================
 
 (function () {
@@ -77,7 +81,17 @@
     return { az, el };
   }
 
-  function presetFor(hour) {
+  // Luce della mappa dall'altezza del sole (segue le stagioni: a dicembre
+  // a Milano fa buio verso le 17, a giugno dopo le 21). Sotto i -6° (fine
+  // del crepuscolo civile) è notte, fino a +4° alba o tramonto. Senza sole
+  // valido si torna agli orari fissi di prima.
+  function presetFor(hour, el) {
+    if (typeof el === "number" && isFinite(el)) {
+      const deg = (el * 180) / Math.PI;
+      if (deg < -6) return "night";
+      if (deg < 4) return hour < 12 ? "dawn" : "dusk";
+      return "day";
+    }
     if (hour < 5.5 || hour >= 21) return "night";
     if (hour < 7.5) return "dawn";
     if (hour < 18.5) return "day";
@@ -102,6 +116,24 @@
     let fogSet = null;
     let nativeKey = null;
     let night = false;
+    // Meteo che cambia piano: con "variabile" il tempo di prima finisce del
+    // tutto (livello a zero) prima che cominci il nuovo, niente neve che
+    // diventa pioggia di colpo.
+    let pendingWeather = null;
+    // Intensità che va e viene (rovesci, banchi di nebbia): 0.55..1.
+    let intensity = 1;
+    let weatherClock = Math.random() * 1000;
+    // Vento: direzione lenta più raffiche brevi (m/s nel piano x est, y nord).
+    const wind = { x: 0, y: 0, gust: 0, dir: Math.random() * Math.PI * 2 };
+    let gustT = 0;
+    let gustTimer = 4;
+    // Strada bagnata e neve a terra: restano dopo che ha smesso.
+    let roadWet = 0;
+    let snowCover = 0;
+    // Foschia del mattino (anche col sereno), 0..1.
+    let mist = 0;
+    // aderenza che cambia in modo graduale tra una superficie e l'altra
+    let gripNow = 1;
 
     const data = {
       obstacles: [], // {ring, bbox}: recinzioni, siepi, muri, acqua
@@ -181,7 +213,8 @@
             const pts = line.map(([lng, lat]) => origin.toLocal(lng, lat));
             if (!pts.some(([x, y]) => near(x, y))) continue;
             if (/rail/.test(p.class)) rails.push({ pts, type: p.type || p.class });
-            else roads.push({ pts, cls: p.class, type: p.type, surface: p.surface, structure: p.structure, oneway: p.oneway === "true" || p.oneway === true });
+            // bbox: nearestRoad salta subito le strade lontane
+            else roads.push({ pts, cls: p.class, type: p.type, surface: p.surface, structure: p.structure, oneway: p.oneway === "true" || p.oneway === true, bbox: CU.bboxOf(pts) });
           }
         }
         feats = map.querySourceFeatures(SRC, { sourceLayer: "landuse" });
@@ -261,6 +294,8 @@
       let best = null;
       let bestD = maxD;
       for (const r of data.roads) {
+        const b = r.bbox;
+        if (b && (x < b.minX - bestD || x > b.maxX + bestD || y < b.minY - bestD || y > b.maxY + bestD)) continue;
         if (filter && !filter(r)) continue;
         for (let i = 0; i < r.pts.length - 1; i++) {
           const d = distToSegment(x, y, r.pts[i][0], r.pts[i][1], r.pts[i + 1][0], r.pts[i + 1][1]);
@@ -279,11 +314,15 @@
       let roll = 0;
       const onRoad = nearestRoad(car.x, car.y, 4, (r) => !["path", "footway", "steps", "pedestrian", "corridor"].includes(r.cls));
       const onFoot = nearestRoad(car.x, car.y, 5, (r) => r.cls === "pedestrian");
-      if (!onRoad && data.grass.some((gr) => pointInPolygon(car.x, car.y, gr.ring))) {
+      const inGrass = (gr) => car.x >= gr.bbox.minX && car.x <= gr.bbox.maxX && car.y >= gr.bbox.minY && car.y <= gr.bbox.maxY && pointInPolygon(car.x, car.y, gr.ring);
+      const tunnel = !!nearestRoad(car.x, car.y, 6, (r) => r.structure === "tunnel");
+      const bridge = !tunnel && !!nearestRoad(car.x, car.y, 8, (r) => r.structure === "bridge");
+      if (!onRoad && data.grass.some(inGrass)) {
         name = "prato";
         grip = 0.55;
         roll = 0.06 * car.mass * 9.81;
-      } else if (onRoad && onRoad.surface === "unpaved") {
+      } else if (onRoad && (onRoad.surface === "unpaved" || onRoad.cls === "track")) {
+        // strade bianche di campagna (classe track) come lo sterrato
         name = "sterrato";
         grip = 0.7;
         roll = 0.03 * car.mass * 9.81;
@@ -295,16 +334,26 @@
       }
       // 4x4: fuori strada perde molto meno
       if (car.offroad && (name === "prato" || name === "sterrato")) grip = 1 - (1 - grip) * 0.35;
-      // neve: strada scivolosa; all'alba e di notte gela (ghiaccio)
-      let wet = weather === "pioggia" ? 0.8 : 1;
-      if (weather === "neve") {
+      // Bagnato e neve contano per quanto la strada è davvero bagnata o
+      // innevata (restano dopo la fine della pioggia o della nevicata).
+      // In galleria la strada è asciutta. Bagnato pieno: 80%; neve piena:
+      // 45%, ghiaccio all'alba e di notte 35%. I ponti gelano prima.
+      let k = 1;
+      if (!tunnel) {
         const h = hourNow();
-        const cold = h < 8.5 || h >= 20;
-        wet = cold ? 0.35 : 0.45;
-        if (cold && weatherLevel > 0.5) name = name === "asfalto" ? "ghiaccio" : name;
+        const cold = h < 8.5 || h >= 20 || preset === "night";
+        const snowK = cold ? 0.65 : 0.55;
+        k = (1 - 0.2 * roadWet * (1 - snowCover)) * (1 - snowK * snowCover);
+        if (name === "asfalto" && cold && (snowCover > 0.5 || (bridge && snowCover > 0.15))) {
+          name = "ghiaccio";
+          if (bridge) k = Math.min(k, 0.32);
+        }
       }
-      const k = 1 - (1 - wet) * weatherLevel;
-      car.surfaceGrip = grip * k;
+      const target = grip * Math.max(0.2, Math.min(1, k));
+      // passaggio graduale (circa 0,4 s), ma il ghiaccio arriva subito
+      gripNow = target < gripNow && name === "ghiaccio" ? target : gripNow + (target - gripNow) * 0.5;
+      if (!isFinite(gripNow)) gripNow = target;
+      car.surfaceGrip = gripNow;
       car.surfaceRoll = roll;
       car.surfaceName = name;
       audio.setSurface(name);
@@ -320,7 +369,14 @@
 
     function updateLight(dt) {
       if (S.world.timeMode === "ciclo") cycleHour = (cycleHour + dt / 60) % 24; // un'ora di gioco al minuto
-      const p = presetFor(hourNow());
+      const hr = hourNow();
+      let el;
+      try {
+        el = sunPosition(hr, origin.lat0 !== undefined ? origin.lat0 : 45.46, origin.lng0 !== undefined ? origin.lng0 : 9.19).el;
+      } catch (e) {
+        el = undefined;
+      }
+      const p = presetFor(hr, el);
       if (p !== preset) {
         preset = p;
         try {
@@ -335,33 +391,89 @@
 
     function updateWeather(dt) {
       const chosen = S.world.weather;
+      let next = chosen;
       if (chosen === "variabile") {
         variableTimer -= dt;
         if (variableTimer <= 0) {
           variableTimer = 150 + Math.random() * 200;
           const pick = ["sereno", "sereno", "pioggia", "nebbia", "neve"];
-          weather = pick[Math.floor(Math.random() * pick.length)];
+          pendingWeather = pick[Math.floor(Math.random() * pick.length)];
         }
-      } else {
-        weather = chosen;
+        next = pendingWeather || weather;
       }
-      const target = weather === "sereno" ? 0 : 1;
-      weatherLevel += (target - weatherLevel) * Math.min(1, dt / 4);
+      // cambio di tipo: prima finisce quello di prima, poi parte il nuovo
+      if (next !== weather) {
+        if (weather === "sereno" || weatherLevel < 0.04 || chosen !== "variabile") {
+          weather = next;
+          pendingWeather = null;
+        }
+      } else pendingWeather = null;
+      const fading = next !== weather;
+      // intensità che va e viene: somma di onde lente (rovesci di 1-3 minuti)
+      weatherClock += dt;
+      const wave = 0.5 + 0.3 * Math.sin(weatherClock / 37) + 0.2 * Math.sin(weatherClock / 83 + 1.7);
+      intensity = 0.55 + 0.45 * Math.max(0, Math.min(1, wave));
+      const target = weather === "sereno" || fading ? 0 : intensity;
+      weatherLevel += (target - weatherLevel) * Math.min(1, dt / (fading ? 3 : 6));
+      if (!isFinite(weatherLevel)) weatherLevel = 0;
       audio.setRain(weather === "pioggia" ? weatherLevel : 0);
 
-      // nebbia della mappa
-      const fogKey = weather === "nebbia" || weather === "pioggia" || weather === "neve" ? weather + Math.round(weatherLevel * 5) : "no";
+      // vento: gira piano; raffiche brevi più forti col brutto tempo
+      wind.dir += Math.sin(weatherClock / 61) * dt * 0.02;
+      gustTimer -= dt;
+      if (gustTimer <= 0) {
+        gustTimer = 5 + Math.random() * (weather === "sereno" ? 20 : 9);
+        gustT = 1.5 + Math.random() * 2;
+      }
+      gustT = Math.max(0, gustT - dt);
+      const gustTarget = gustT > 0 ? 1 : 0;
+      wind.gust += (gustTarget - wind.gust) * Math.min(1, dt * 1.5);
+      const bad = weather === "sereno" ? 0 : weatherLevel;
+      const strength = 1.5 + 4 * bad + wind.gust * (3 + 6 * bad);
+      wind.x = Math.sin(wind.dir) * strength;
+      wind.y = Math.cos(wind.dir) * strength;
+
+      // strada bagnata e neve a terra: si accumulano e poi spariscono piano
+      // (il sole del giorno asciuga e scioglie più in fretta)
+      const sunny = preset === "day" ? 1.6 : preset === "night" ? 0.6 : 1;
+      if (weather === "pioggia") roadWet = Math.min(1, roadWet + (dt / 20) * weatherLevel);
+      else roadWet = Math.max(0, roadWet - (dt / 240) * sunny);
+      if (weather === "neve") {
+        snowCover = Math.min(1, snowCover + (dt / 45) * weatherLevel);
+        roadWet = Math.max(roadWet, snowCover * 0.5);
+      } else {
+        const melt = (dt / 420) * sunny * (weather === "pioggia" ? 2.5 : 1);
+        if (snowCover > 0) roadWet = Math.min(1, roadWet + melt * 0.6); // la neve sciolta bagna
+        snowCover = Math.max(0, snowCover - melt);
+      }
+
+      // foschia del mattino: dalle 5 alle 10, più fitta verso le 7
+      const hr = hourNow();
+      const mistTarget = hr >= 5 && hr < 10 ? Math.max(0, 1 - Math.abs(hr - 7) / 3) * (0.6 + 0.4 * roadWet) : 0;
+      mist += (mistTarget - mist) * Math.min(1, dt / 8);
+
+      // nebbia della mappa: colore secondo la luce (rosata all'alba,
+      // calda al tramonto, scura di notte); la nebbia vera è più fitta la mattina
+      const morning = hr >= 4 && hr < 11 ? 1.25 : 1;
+      const dense = weather === "nebbia" ? Math.min(1, morning * 0.85) : weather === "sereno" ? 0 : 0.5;
+      const lv = Math.max(Math.min(1, weatherLevel * dense), mist * 0.35);
+      const fogKey = lv > 0.03 ? `${preset}${Math.round(lv * 12)}` : "no";
       if (fogKey !== fogSet) {
         fogSet = fogKey;
+        const COL = {
+          night: ["#2b2f38", "#1b1e25"],
+          dawn: ["#e3d3cc", "#cdbfc4"],
+          dusk: ["#d9bfa6", "#b9a39a"],
+          day: ["#d7dbe0", "#c3c8cf"],
+        };
+        const [c1, c2] = COL[preset] || COL.day;
         try {
           if (fogKey === "no") map.setFog(null);
           else {
-            const dense = weather === "nebbia" ? 1 : 0.5;
-            const lv = weatherLevel * dense;
             map.setFog({
               range: [0.3 + (1 - lv) * 2, 2.5 + (1 - lv) * 8],
-              color: night ? "#2b2f38" : "#d7dbe0",
-              "high-color": night ? "#1b1e25" : "#c3c8cf",
+              color: c1,
+              "high-color": c2,
               "horizon-blend": 0.25 * lv + 0.05,
             });
           }
@@ -402,14 +514,15 @@
         for (let i = 0; i < n; i++) {
           const d = drops[i];
           d.y += dt * (1.6 + d.z) ;
-          d.x += dt * (0.05 + speed * 0.004) * (d.x - 0.5) * 4;
+          d.x += dt * (0.05 + speed * 0.004) * (d.x - 0.5) * 4 + dt * wind.x * 0.02;
           if (d.y > 1 || d.x < 0 || d.x > 1) {
             d.y = Math.random() * -0.2;
             d.x = Math.random();
           }
           const len = 14 * d.z + speed * 0.4;
+          // gocce inclinate dal vento (più storte con le raffiche)
           g.moveTo(d.x * w, d.y * h);
-          g.lineTo(d.x * w - 2, d.y * h + len);
+          g.lineTo(d.x * w - 2 + wind.x * 1.5, d.y * h + len);
         }
         g.stroke();
       } else {
@@ -417,7 +530,7 @@
         for (let i = 0; i < n; i++) {
           const d = drops[i];
           d.y += dt * (0.12 + d.z * 0.12);
-          d.x += dt * (Math.sin((d.y + i) * 6) * 0.03 + (d.x - 0.5) * speed * 0.01);
+          d.x += dt * (Math.sin((d.y + i) * 6) * 0.03 + (d.x - 0.5) * speed * 0.01 + wind.x * 0.012);
           if (d.y > 1 || d.x < 0 || d.x > 1) {
             d.y = Math.random() * -0.1;
             d.x = Math.random();
@@ -435,10 +548,18 @@
     let lightsAdded = false;
     let headlightHits = [];
     function rayHit(x0, y0, dx, dy, maxD) {
-      if (!buildingsNear) return maxD;
       let best = maxD;
       const bb = { minX: Math.min(x0, x0 + dx * maxD), minY: Math.min(y0, y0 + dy * maxD), maxX: Math.max(x0, x0 + dx * maxD), maxY: Math.max(y0, y0 + dy * maxD) };
-      for (const b of buildingsNear(bb)) {
+      // anche muri e siepi fermano la luce (le recinzioni no: sono a giorno)
+      const blockers = [];
+      if (buildingsNear) for (const b of buildingsNear(bb)) blockers.push(b);
+      for (const o of data.obstacles) {
+        if (o.kind !== "muro" && o.kind !== "siepe") continue;
+        const b = o.bbox;
+        if (b.maxX < bb.minX || b.minX > bb.maxX || b.maxY < bb.minY || b.minY > bb.maxY) continue;
+        blockers.push(o);
+      }
+      for (const b of blockers) {
         const r = b.ring;
         for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
           const ex = r[i][0] - r[j][0];
@@ -452,8 +573,28 @@
       }
       return best;
     }
-    function updateHeadlights() {
-      const dark = preset === "night" || preset === "dusk";
+    // Fari accesi anche di giorno in galleria e con nebbia o neve fitte.
+    // Il fascio si ricalcola solo se l'auto si è mossa o girata (o ogni
+    // 0,25 s): setData su ogni fotogramma costa.
+    let lightPose = null;
+    let lightAge = 0;
+    let wasDark = null;
+    function updateHeadlights(dt) {
+      lightAge += dt || 0;
+      const tunnelNow = !!nearestRoad(car.x, car.y, 6, (r) => r.structure === "tunnel");
+      const thick = (weather === "nebbia" || weather === "neve") && weatherLevel > 0.6;
+      const dark = preset === "night" || preset === "dusk" || tunnelNow || thick;
+      if (wasDark !== null && dark !== wasDark) {
+        // luci dell'auto accese o spente entrando e uscendo dal buio
+        const c3 = getCar3d();
+        if (c3) c3.setNight(dark);
+      }
+      const hdg = Math.atan2(car.getShape().fwd[0], car.getShape().fwd[1]);
+      const still = lightPose && wasDark === dark && Math.hypot(car.x - lightPose[0], car.y - lightPose[1]) < 0.25 && Math.abs(hdg - lightPose[2]) < 0.015 && lightAge < 0.25;
+      if (lightsAdded && still && !world.lightsOff) return;
+      lightPose = [car.x, car.y, hdg];
+      lightAge = 0;
+      wasDark = dark;
       if (!lightsAdded) {
         if (!map.isStyleLoaded()) return;
         map.addSource(HEADLIGHT_SRC, { type: "geojson", data: { type: "FeatureCollection", features: [] } });
@@ -482,7 +623,9 @@
       const by = car.y + fy * car.halfLength;
       const RAYS = 9;
       const SPREAD = 0.36;
-      const MAXD = 34;
+      // con nebbia, neve o pioggia fitta il fascio arriva meno lontano
+      const murk = weather === "sereno" ? mist * 0.3 : weatherLevel * (weather === "nebbia" ? 0.45 : 0.25);
+      const MAXD = 34 * (1 - Math.min(0.5, murk));
       const ends = [];
       headlightHits = [];
       for (let i = 0; i < RAYS; i++) {
@@ -496,7 +639,10 @@
         if (d < MAXD * 0.85) headlightHits.push({ x: bx + dx * d, y: by + dy * d, d, nx: -dx, ny: -dy });
       }
       const features = [];
-      for (const [frac, o] of [[1, 0.09], [0.62, 0.1], [0.3, 0.12]]) {
+      // nella foschia la luce si sparge: un po' più chiara vicino all'auto
+      const scatter = 1 + Math.min(0.5, murk);
+      for (const [frac, o0] of [[1, 0.09], [0.62, 0.1], [0.3, 0.12]]) {
+        const o = o0 * (frac < 0.5 ? scatter : 1);
         const ring = [[bx - rx * 0.8, by - ry * 0.8], [bx + rx * 0.8, by + ry * 0.8]];
         for (let i = ends.length - 1; i >= 0; i--) {
           const [dx, dy, d] = ends[i];
@@ -523,6 +669,11 @@
       let best = Infinity;
       for (const c of data.contours) {
         if (c.ele !== ele) continue;
+        // area intera più lontana della distanza migliore: si salta
+        const bb = c.bbox;
+        const ox = x < bb.minX ? bb.minX - x : x > bb.maxX ? x - bb.maxX : 0;
+        const oy = y < bb.minY ? bb.minY - y : y > bb.maxY ? y - bb.maxY : 0;
+        if (ox > best || oy > best) continue;
         for (const [a, b] of c.segs) {
           if (Math.abs(a[0] - x) > 1500 && Math.abs(b[0] - x) > 1500) continue;
           const d = distToSegment(x, y, a[0], a[1], b[0], b[1]);
@@ -565,7 +716,10 @@
       // la luce si applica di nuovo al prossimo giro (cambio di impostazioni)
       applySettings() {
         preset = null;
-        if (S.world.weather !== "variabile") variableTimer = 0;
+        if (S.world.weather !== "variabile") {
+          variableTimer = 0;
+          pendingWeather = null;
+        }
       },
       refresh,
       // Sotto una galleria i palazzi sopra non contano.
@@ -608,9 +762,23 @@
           surfaceAge = 0;
           updateSurface();
         }
-        updateHeadlights();
+        updateHeadlights(dt);
       },
       hour: hourNow,
+      // Aggiunte 0.7 (facoltative): vento {x, y, gust}, strada bagnata e
+      // neve a terra 0..1, foschia del mattino 0..1.
+      get wind() {
+        return wind;
+      },
+      get roadWet() {
+        return roadWet;
+      },
+      get snowCover() {
+        return snowCover;
+      },
+      get mist() {
+        return mist;
+      },
     };
     return world;
   }

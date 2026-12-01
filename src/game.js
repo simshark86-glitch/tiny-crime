@@ -368,6 +368,19 @@
       indicator = other ? 2 : indicator === dir ? 0 : dir; // Q+E insieme = quattro frecce
       indicatorArmed = false;
     }
+    if (e.code === "KeyL" && !onFoot.active) {
+      // regolatore di velocità: tiene quella attuale, sopra i 20 km/h
+      if (cruiseKmh) {
+        cruiseKmh = null;
+        flashMessage("Regolatore spento");
+      } else if (car.speedKmh > 20 && car.gear > 0) {
+        cruiseKmh = Math.round(car.speedKmh);
+        cruiseImpacts = car.impactCount;
+        flashMessage(`Regolatore a ${cruiseKmh} km/h`);
+      } else {
+        flashMessage("Regolatore: serve andare oltre i 20 km/h");
+      }
+    }
     if (e.code === "KeyG") {
       car.assists.manual = !car.assists.manual;
       flashMessage(car.assists.manual ? "Cambio manuale (X su, Z giù)" : "Cambio automatico");
@@ -421,8 +434,23 @@
       }
     }
 
-    return extraControls.merge({ throttle, brake, steer, handbrake }, car.u);
+    const merged = extraControls.merge({ throttle, brake, steer, handbrake }, car.u);
+    // Regolatore di velocità: si spegne col freno, il freno a mano o un urto;
+    // l'acceleratore premuto passa avanti, poi si torna alla velocità scelta.
+    if (cruiseKmh) {
+      if (merged.brake > 0.05 || merged.handbrake || merged.throttle < 0 || destroyed || onFoot.active || car.impactCount !== cruiseImpacts) {
+        cruiseKmh = null;
+        flashMessage("Regolatore spento");
+      } else if (merged.throttle < 0.05) {
+        const err = cruiseKmh - car.speedKmh;
+        merged.throttle = Math.max(0, Math.min(1, 0.25 + err * 0.12));
+        if (err < -4) merged.throttle = 0;
+      }
+    }
+    return merged;
   }
+  let cruiseKmh = null;
+  let cruiseImpacts = 0; // urti contati quando si è acceso il regolatore
 
   // Joystick, volante e comandi sullo schermo
   const extraControls = window.ExtraControls.create({
@@ -1495,6 +1523,7 @@
         C.addXp(driftTime * 15, "derapata");
         if (driftTime > STATS.bestDriftS) STATS.bestDriftS = driftTime;
         if (missions) missions.onDrift(driftTime);
+        comboEvent("Derapata", driftTime * 120);
       }
       driftTime = 0;
     }
@@ -1509,6 +1538,94 @@
     }
   }
   window.addEventListener("pagehide", () => window.GameSettings.saveStats());
+
+  // --- Sorpassi al pelo e combo ---------------------------------------------
+  // Passare accanto a un veicolo a meno di un metro, sopra i 60 km/h e senza
+  // toccarlo, vale punti; derapate e sorpassi entro 5 s l'uno dall'altro si
+  // sommano con un moltiplicatore (fino a ×5). Finita la serie si incassa;
+  // un urto la fa perdere.
+  const comboEl = document.createElement("div");
+  comboEl.id = "combo";
+  comboEl.hidden = true;
+  document.body.appendChild(comboEl);
+  const passTrack = new Map(); // veicolo → posizione avanti/indietro rispetto all'auto
+  let combo = null; // { points, mult, timer, last }
+  let comboImpacts = 0;
+  let stuntAge = 0;
+
+  function comboEvent(label, points) {
+    if (onFoot.active || destroyed) return;
+    if (!combo) combo = { points: 0, mult: 0, timer: 0, last: label };
+    combo.mult = Math.min(5, combo.mult + 1);
+    combo.points += points * combo.mult;
+    combo.timer = 5;
+    combo.last = label;
+    comboImpacts = car.impactCount;
+    showCombo();
+  }
+  function showCombo() {
+    comboEl.hidden = !combo;
+    if (!combo) return;
+    comboEl.textContent = `${combo.last}${combo.mult > 1 ? ` ×${combo.mult}` : ""} · ${Math.round(combo.points)}`;
+    comboEl.style.setProperty("--left", String(Math.max(0, combo.timer / 5)));
+    comboEl.classList.remove("pop");
+    void comboEl.offsetWidth; // riparte l'animazione
+    comboEl.classList.add("pop");
+  }
+  function endCombo(lost) {
+    if (!combo) return;
+    const pts = Math.round(combo.points);
+    if (lost) {
+      toast(`Combo persa nell'urto (${pts} punti)`);
+    } else {
+      const money = Math.max(1, Math.round(pts / 40));
+      C.addMoney(money, "combo");
+      C.addXp(pts / 25, "combo");
+      if (pts > (STATS.bestCombo || 0)) STATS.bestCombo = pts;
+      toast(`Combo ×${combo.mult}: ${pts} punti, +${money} €${pts >= (STATS.bestCombo || 0) && combo.mult > 1 ? " · record" : ""}`);
+    }
+    combo = null;
+    comboEl.hidden = true;
+  }
+
+  function updateStunts(dt) {
+    if (combo) {
+      combo.timer -= dt;
+      comboEl.style.setProperty("--left", String(Math.max(0, combo.timer / 5)));
+      if (car.impactCount !== comboImpacts && car.lastImpact > 2) endCombo(true);
+      else if (combo.timer <= 0) endCombo(false);
+    }
+    stuntAge += dt;
+    if (stuntAge < 1 / 30) return;
+    stuntAge = 0;
+    if (onFoot.active || destroyed) {
+      passTrack.clear();
+      return;
+    }
+    const s = car.getShape();
+    const fast = car.speedKmh > 60;
+    const seen = new Set();
+    for (const v of traffic.vehicles) {
+      if (v.ghost) continue;
+      const dx = v.x - car.x;
+      const dy = v.y - car.y;
+      if (Math.abs(dx) > 20 || Math.abs(dy) > 20) continue;
+      seen.add(v);
+      const fwd = dx * s.fwd[0] + dy * s.fwd[1];
+      const side = dx * s.right[0] + dy * s.right[1];
+      const prev = passTrack.get(v);
+      passTrack.set(v, fwd);
+      if (prev === undefined || !fast) continue;
+      // appena passato all'altezza dell'auto, di fianco e vicino
+      const gap = Math.abs(side) - car.halfWidth - 0.95;
+      if (prev > 0 && fwd <= 0 && gap > 0.05 && gap < 1.0 && car.impactCount === comboImpacts) {
+        STATS.nearMisses = (STATS.nearMisses || 0) + 1;
+        comboEvent("Al pelo", 60 + (1 - gap) * 90 + Math.max(0, car.speedKmh - 60));
+      }
+    }
+    for (const v of passTrack.keys()) if (!seen.has(v)) passTrack.delete(v);
+    if (!combo) comboImpacts = car.impactCount;
+  }
 
   const minimap = window.Minimap.create();
   let minimapOthers = () => [];
@@ -1545,11 +1662,29 @@
   // --- Messaggi grandi (soldi, livello, cartoline) -------------------------
   const toastEl = document.getElementById("toast");
   let toastTimer = null;
+  // I messaggi fanno la fila: ognuno resta almeno 1,6 s prima del successivo,
+  // così due avvisi ravvicinati non si cancellano a vicenda.
+  const toastQueue = [];
+  let toastShownAt = 0;
   function toast(text) {
-    toastEl.textContent = text;
+    if (toastQueue.length && toastQueue[toastQueue.length - 1] === text) return;
+    if (toastEl.textContent === text && toastEl.classList.contains("on")) return;
+    toastQueue.push(text);
+    if (toastQueue.length > 4) toastQueue.shift();
+    pumpToast();
+  }
+  function pumpToast() {
+    if (!toastQueue.length) return;
+    const since = performance.now() - toastShownAt;
+    if (toastEl.classList.contains("on") && since < 1600) {
+      setTimeout(pumpToast, 1600 - since + 20);
+      return;
+    }
+    toastEl.textContent = toastQueue.shift();
     toastEl.classList.add("on");
+    toastShownAt = performance.now();
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastEl.classList.remove("on"), 3200);
+    toastTimer = setTimeout(() => toastEl.classList.remove("on"), toastQueue.length ? 1600 : 3200);
   }
   C.on((ev) => {
     if (ev.type === "level") toast(`Livello ${ev.level}!${ev.unlock ? ` Sbloccato: ${ev.unlock.label} (Garage)` : ""}`);
@@ -2257,6 +2392,10 @@
       while (dustAcc >= 1) {
         dustAcc -= 1;
         const side = Math.random() < 0.5 ? -1 : 1;
+        if (world.surface === "sterrato" && fxs.dust) {
+          fxs.dust(car.x - s.fwd[0] * car.halfLength * 0.6 + s.right[0] * side * car.halfWidth, car.y - s.fwd[1] * car.halfLength * 0.6 + s.right[1] * side * car.halfWidth, Math.min(1, car.speedKmh / 80), 0, 0);
+          continue;
+        }
         fxs.puff(car.x - s.fwd[0] * car.halfLength * 0.6 + s.right[0] * side * car.halfWidth, car.y - s.fwd[1] * car.halfLength * 0.6 + s.right[1] * side * car.halfWidth, 0.5, 0, 0, world.surface === "prato" ? 0x7a6a4a : 0xb9a27a, 0.2);
       }
     }
@@ -2337,6 +2476,7 @@
   }, 500);
 
   // --- Game loop ------------------------------------------------------------
+  let fuelChimed = false;
   const FIXED_DT = 1 / 120;
   let accumulator = 0;
   let lastTime = performance.now();
@@ -2407,13 +2547,30 @@
     updateSkidMarks(dt);
     updateCarVisuals(dt, input);
     updateStats(dt);
+    updateStunts(dt);
     const fo = focus();
     const mmCenter = onFoot.active ? { x: fo.x, y: fo.y, theta: onFoot.pos.heading } : car;
     const dots = minimapOthers();
-    if (onFoot.active) dots.push({ x: car.x, y: car.y, color: "#c8161b", r: 5, square: true });
-    minimap.update(dt, mmCenter, buildingCache, world.data.roads, guide.route ? guide.route.pts : null, dots, world.night, SET.hud.newRoads ? freshRoads : null, { speedKmh: fo.speedKmh, onFoot: onFoot.active });
+    // a piedi la propria auto resta sul bordo della minimappa, come la meta del GPS
+    if (onFoot.active) dots.push({ x: car.x, y: car.y, color: "#c8161b", r: 5, square: true, edge: true });
+    if (guide.route && guide.route.pts.length) {
+      const end = guide.route.pts[guide.route.pts.length - 1];
+      dots.push({ x: end[0], y: end[1], color: "#1a73e8", r: 5, square: true, edge: true });
+    }
+    minimap.update(dt, mmCenter, buildingCache, world.data.roads, guide.route ? guide.route.pts : null, dots, world.night, SET.hud.newRoads ? freshRoads : null, { speedKmh: fo.speedKmh, onFoot: onFoot.active, wanted: traffic.wanted });
     updatePolish(dt);
-    hud.update(dt, car, SET, view === "alto" ? 0 : camHeading);
+    const model = window.CarModels.CAR_MODELS[look.modelId];
+    hud.update(dt, car, SET, view === "alto" ? 0 : camHeading, { vmaxKmh: model && model.measured ? model.measured.vmaxKmh : 240, limit: currentLimit, cruiseKmh });
+    // frecce col relè, cicalino di retromarcia del furgone, riserva
+    carAudio.setIndicator(indicator !== 0 && !onFoot.active && car.engineOn);
+    carAudio.setReverseBeeper(look.modelId === "furgone" && car.gear === 0 && car.u < -0.2 && !onFoot.active);
+    if (SET.world.fuel && C.fuel < 0.15 && !fuelChimed) {
+      fuelChimed = true;
+      carAudio.playChime();
+      toast("Riserva: cerca un distributore");
+    } else if (C.fuel > 0.2) {
+      fuelChimed = false;
+    }
     updateCareerHud(dt);
     updateScreenFx(dt);
     carAudio.update(dt, car, input);

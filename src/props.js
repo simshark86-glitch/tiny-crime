@@ -7,6 +7,11 @@
 //   carrozzerie, distributori e ospedali. Distributori e ospedali veri si
 //   usano se ci sono nei dati della mappa (poi_label); altrimenti li mette
 //   il gioco. Nessun dato di questi oggetti viene dalla realtà: sono del gioco.
+// 0.7: arredo secondo la zona (centro, residenziale, parco), lontano da
+//   incroci, passi carrai e strisce, niente sui ponti; oggetti che si urtano
+//   tra loro e si rovesciano secondo il peso; idranti, parchimetri e paletti
+//   che si piegano (l'idrante butta acqua); pozzanghere che crescono,
+//   schizzano e gelano.
 // ============================================================================
 
 (function () {
@@ -65,13 +70,97 @@
     }
 
     // --- Lettura delle strade vicine e creazione degli oggetti ---
+    // Incroci e passi carrai: dove finisce una strada (anche una via di
+    // servizio che entra in un cortile) non si mettono arredo, bidoni e
+    // coni, per non sbarrare l'uscita. Griglia di celle da 8 m.
+    let junctionRoads = null;
+    const junctions = new Map();
+    const zoneCache = new Map();
+    function buildJunctions(roads) {
+      junctions.clear();
+      zoneCache.clear();
+      for (const r of roads) {
+        if (!DRIVABLE.has(r.cls) || r.pts.length < 2) continue;
+        for (const p of [r.pts[0], r.pts[r.pts.length - 1]]) {
+          const k = `${Math.floor(p[0] / 8)},${Math.floor(p[1] / 8)}`;
+          let a = junctions.get(k);
+          if (!a) junctions.set(k, (a = []));
+          a.push(p);
+        }
+      }
+    }
+    function nearJunction(x, y, R) {
+      const cx = Math.floor(x / 8);
+      const cy = Math.floor(y / 8);
+      const n = Math.ceil(R / 8);
+      for (let i = -n; i <= n; i++) {
+        for (let j = -n; j <= n; j++) {
+          const a = junctions.get(`${cx + i},${cy + j}`);
+          if (!a) continue;
+          for (const p of a) if (Math.abs(p[0] - x) < R && Math.abs(p[1] - y) < R && Math.hypot(p[0] - x, p[1] - y) < R) return true;
+        }
+      }
+      return false;
+    }
+    function nearCrossing(x, y, R) {
+      for (const [cx, cy] of world.data.crossings) if (Math.abs(cx - x) < R && Math.abs(cy - y) < R) return true;
+      return false;
+    }
+
+    // Tipo di zona (celle da 60 m): "parco" vicino a prati e parchi,
+    // "centro" dove ci sono tanti negozi e locali, altrimenti "residenziale".
+    function zoneAt(x, y) {
+      const key = `${Math.floor(x / 60)},${Math.floor(y / 60)}`;
+      const z = zoneCache.get(key);
+      if (z) return z;
+      let out = "residenziale";
+      let poi = 0;
+      for (const p of world.data.pois || []) if (Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90) poi++;
+      if (poi >= 8) out = "centro";
+      else {
+        for (const gr of world.data.grass || []) {
+          const b = gr.bbox;
+          if (!b || x < b.minX - 25 || x > b.maxX + 25 || y < b.minY - 25 || y > b.maxY + 25) continue;
+          if (window.World.pointInPolygon(x, y, gr.ring) || gr.ring.some((v) => Math.abs(v[0] - x) < 30 && Math.abs(v[1] - y) < 30)) {
+            out = "parco";
+            break;
+          }
+        }
+      }
+      if (zoneCache.size > 2000) zoneCache.clear();
+      zoneCache.set(key, out);
+      return out;
+    }
+    // Quanto arredo e di che tipo, per zona (probabilità per punto ogni 12 m).
+    const FURNITURE = {
+      centro: [["panchina", 0.04], ["cestino", 0.08], ["fioriera", 0.05], ["idrante", 0.02], ["parchimetro", 0.05], ["rastrelliera", 0.04], ["pensilina", 0.025], ["campane", 0.01], ["edicola", 0.012]],
+      residenziale: [["panchina", 0.03], ["cestino", 0.05], ["fioriera", 0.03], ["idrante", 0.035], ["parchimetro", 0.015], ["rastrelliera", 0.015], ["pensilina", 0.025], ["campane", 0.03], ["edicola", 0.004]],
+      parco: [["panchina", 0.12], ["cestino", 0.07], ["fioriera", 0.01], ["idrante", 0.015], ["rastrelliera", 0.03], ["pensilina", 0.02], ["campane", 0.005], ["edicola", 0.008]],
+    };
+    function furnitureFor(zone, h) {
+      let acc = 0;
+      for (const [kind, p] of FURNITURE[zone] || FURNITURE.residenziale) {
+        acc += p;
+        if (h < acc) return kind;
+      }
+      return null;
+    }
+
     function scan() {
       const roads = world.data.roads;
+      if (roads !== junctionRoads) {
+        junctionRoads = roads;
+        buildJunctions(roads);
+      }
       const seen = new Set();
       const M = window.Meshes;
       for (const r of roads) {
         if (!DRIVABLE.has(r.cls) || r.structure === "tunnel") continue;
         const hw = HALF_WIDTH[r.cls];
+        // sui ponti niente arredo, bidoni, posti e autovelox (solo pali)
+        const bridge = r.structure === "bridge";
+        // marciapiedi più larghi lungo le strade importanti
+        const walk = ["primary", "secondary", "trunk"].includes(r.cls) ? 0.4 : 0;
         const pts = r.pts;
         let carry = 0;
         for (let i = 0; i < pts.length - 1; i++) {
@@ -118,7 +207,7 @@
             }
             // bidoni, cassonetti, coni
             const h2 = hash(gx, gy, 3);
-            if (h2 < 0.08 && r.cls !== "motorway" && r.cls !== "trunk") {
+            if (h2 < 0.08 && r.cls !== "motorway" && r.cls !== "trunk" && !bridge && !nearJunction(x, y, 9)) {
               const k = `o${gx},${gy}`;
               seen.add(k);
               if (!items.has(k)) {
@@ -138,42 +227,48 @@
             }
             // arredo del marciapiede: panchine, cestini, fioriere, idranti,
             // parchimetri, rastrelliere, pensiline, campane, edicole
-            if (r.cls !== "motorway" && r.cls !== "trunk") {
+            // Il tipo e la quantità dipendono dalla zona; niente arredo sui
+            // ponti, a meno di 9 m da incroci e passi carrai e a meno di 5 m
+            // dalle strisce (chi attraversa deve passare).
+            if (r.cls !== "motorway" && r.cls !== "trunk" && r.cls !== "motorway_link" && r.cls !== "trunk_link" && !bridge) {
               const h7 = hash(gx, gy, 13);
               const k7 = `a${gx},${gy}`;
-              const fx2 = (off) => [x - nx * (hw + off), y - ny * (hw + off)]; // lato opposto ai pali
+              const fx2 = (off) => [x - nx * (hw + walk + off), y - ny * (hw + walk + off)]; // lato opposto ai pali
               const face = Math.atan2(nx, ny); // guarda verso la strada
-              if (h7 < 0.3) seen.add(k7);
-              if (h7 < 0.3 && !items.has(k7)) {
-                if (h7 < 0.05) {
+              const kind7 = h7 < 0.4 ? furnitureFor(zoneAt(x, y), h7) : null;
+              const free = kind7 && (items.has(k7) || (!nearJunction(x, y, 9) && !nearCrossing(x, y, 5)));
+              if (free) seen.add(k7);
+              if (free && !items.has(k7)) {
+                const street = r.cls === "street" || r.cls === "street_limited" || r.cls === "tertiary";
+                if (kind7 === "panchina") {
                   const [bx2, by2] = fx2(1.8);
                   const o = add(k7, dyn("panchina", M.bench(), 110, bx2, by2, face));
                   o.bench = true;
-                } else if (h7 < 0.11) {
+                } else if (kind7 === "cestino") {
                   const [bx2, by2] = fx2(0.5);
                   add(k7, dyn("cestino", M.litterBin(), 15, bx2, by2, face));
-                } else if (h7 < 0.135) {
+                } else if (kind7 === "fioriera") {
                   const [bx2, by2] = fx2(1.2);
                   add(k7, dyn("fioriera", M.planter(), 450, bx2, by2, 0));
-                } else if (h7 < 0.165) {
+                } else if (kind7 === "idrante") {
                   const [bx2, by2] = fx2(0.4);
-                  add(k7, { type: "solido", x: bx2, y: by2, heading: face, radius: 0.15, solid: true, mesh: M.hydrant() });
-                } else if (h7 < 0.2 && (r.cls === "street" || r.cls === "street_limited" || r.cls === "tertiary")) {
+                  add(k7, { type: "solido", kind: "idrante", breakable: true, x: bx2, y: by2, heading: face, radius: 0.15, solid: true, fallen: false, fallDir: 0, mesh: M.hydrant() });
+                } else if (kind7 === "parchimetro" && street) {
                   const [bx2, by2] = fx2(0.4);
-                  add(k7, { type: "solido", x: bx2, y: by2, heading: face, radius: 0.12, solid: true, mesh: M.parkingMeter() });
-                } else if (h7 < 0.225) {
+                  add(k7, { type: "solido", kind: "parchimetro", breakable: true, x: bx2, y: by2, heading: face, radius: 0.12, solid: true, fallen: false, fallDir: 0, mesh: M.parkingMeter() });
+                } else if (kind7 === "rastrelliera") {
                   const [bx2, by2] = fx2(1.6);
                   add(k7, { type: "arredo", x: bx2, y: by2, heading: face + Math.PI / 2, mesh: M.bikeRack() });
-                } else if (h7 < 0.25 && ["primary", "secondary", "tertiary"].includes(r.cls)) {
+                } else if (kind7 === "pensilina" && ["primary", "secondary", "tertiary"].includes(r.cls)) {
                   const [bx2, by2] = fx2(2.3);
                   add(k7, { type: "arredo", x: bx2, y: by2, heading: face + Math.PI, mesh: M.busShelter() });
-                } else if (h7 < 0.265 && (r.cls === "street" || r.cls === "tertiary")) {
+                } else if (kind7 === "campane" && (r.cls === "street" || r.cls === "tertiary")) {
                   const [bx2, by2] = fx2(1.6);
                   add(k7, dyn("campane", M.recycling(), 600, bx2, by2, face + Math.PI / 2));
-                } else if (h7 < 0.272) {
+                } else if (kind7 === "edicola" && r.cls !== "service") {
                   const [bx2, by2] = fx2(3.2);
                   add(k7, { type: "solido", x: bx2, y: by2, heading: face, radius: 1.4, solid: true, mesh: M.kiosk() });
-                }
+                } else seen.delete(k7);
               }
             }
             // tombini in mezzo alla carreggiata
@@ -198,7 +293,7 @@
             }
             // autovelox sulle strade principali
             const h5 = hash(gx, gy, 10);
-            if (h5 < 0.02 && ["primary", "secondary", "trunk", "motorway", "tertiary"].includes(r.cls)) {
+            if (h5 < 0.02 && !bridge && ["primary", "secondary", "trunk", "motorway", "tertiary"].includes(r.cls) && !nearJunction(x, y, 15)) {
               const k = `v${gx},${gy}`;
               seen.add(k);
               if (!items.has(k)) {
@@ -208,7 +303,7 @@
             }
             // posti speciali (rari): nascondiglio, carrozzeria, distributore, ospedale
             const h6 = hash(gx, gy, 11);
-            if (h6 < 0.012) {
+            if (h6 < 0.012 && !bridge) {
               const kind = h6 < 0.004 ? "nascondiglio" : h6 < 0.007 ? "vernice" : h6 < 0.0105 ? "benzina" : "ospedale";
               const k = `s${gx},${gy}`;
               seen.add(k);
@@ -253,7 +348,7 @@
             if (items.has(k)) continue;
             const bx2 = cx + dir[1] * side * (hw + 0.5) + dir[0] * along;
             const by2 = cy - dir[0] * side * (hw + 0.5) + dir[1] * along;
-            add(k, { type: "solido", x: bx2, y: by2, heading: 0, radius: 0.1, solid: true, mesh: window.Meshes.bollard() });
+            add(k, { type: "solido", kind: "paletto", breakable: true, x: bx2, y: by2, heading: 0, radius: 0.1, solid: true, fallen: false, fallDir: 0, mesh: window.Meshes.bollard() });
           }
         }
       }
@@ -330,6 +425,9 @@
       }
     }
 
+    // Velocità (m/s) oltre la quale un oggetto si rovescia: dipende da
+    // quanto pesa e da quanto è alto rispetto alla base.
+    const TIP_SPEED = { cono: 1.5, cestino: 2.5, tavolino: 2.5, bidone: 3, panchina: 5.5, cassonetto: 9 };
     function dyn(kind, mesh, mass, x, y, heading) {
       const radius = mesh.radius || { tavolino: 0.5, campane: 1.9 }[kind] || 0.5;
       return { type: "mobile", kind, mesh, mass, x, y, heading, vx: 0, vy: 0, spin: 0, tipped: false, radius };
@@ -411,11 +509,30 @@
           o.vx += res.dv[0];
           o.vy += res.dv[1];
           const sp = Math.hypot(o.vx, o.vy);
-          o.spin += (Math.random() - 0.5) * sp * (o.kind === "cassonetto" ? 0.3 : 1.5);
-          if (o.kind === "cono" && sp > 1.5) o.tipped = true;
-          if ((o.kind === "bidone" || o.kind === "cestino" || o.kind === "tavolino") && sp > 3) o.tipped = true;
+          // i leggeri girano tanto, i pesanti quasi niente
+          o.spin += (Math.random() - 0.5) * sp * (0.2 + 1.3 * Math.min(1, 25 / o.mass));
+          const tip = TIP_SPEED[o.kind];
+          if (tip && sp > tip && !o.tipped) {
+            o.tipped = true;
+            o.tipDir = Math.atan2(o.vx, o.vy); // cade nel verso della spinta
+          }
           car.setImpactPoint(c.px, c.py);
           remember(o);
+        } else if (o.breakable) {
+          // idranti, parchimetri e paletti: presi forte si piegano a terra
+          const [vx, vy] = car.worldVelocity();
+          const vn = vx * c.nx + vy * c.ny;
+          const need = o.kind === "paletto" ? 6 : 5;
+          if (vn > need) {
+            car.applyImpact([-c.nx * c.pen, -c.ny * c.pen], { material: "palo", mass: o.kind === "idrante" ? 200 : 90, vel: [0, 0] });
+            o.fallen = true;
+            o.fallDir = Math.atan2(vx, vy);
+            if (o.kind === "idrante") o.waterT = 12; // getto d'acqua per qualche secondo
+            remember(o);
+            const fx = getCar3d() && getCar3d().effects();
+            if (fx) fx.sparks(c.px, c.py, 6, 0, 0);
+          } else car.applyImpact([-c.nx * c.pen, -c.ny * c.pen], { material: "palo" });
+          car.setImpactPoint(c.px, c.py);
         } else if (o.type === "palo") {
           const [vx, vy] = car.worldVelocity();
           const vn = vx * c.nx + vy * c.ny;
@@ -441,7 +558,9 @@
     }
 
     function remember(o) {
-      moved.set(o.key, { x: o.x, y: o.y, heading: o.heading, tipped: o.tipped, fallen: o.fallen, fallDir: o.fallDir, fallAngle: o.fallAngle, vx: 0, vy: 0 });
+      const st = { x: o.x, y: o.y, heading: o.heading, tipped: o.tipped, fallen: o.fallen, fallDir: o.fallDir, fallAngle: o.fallAngle, vx: 0, vy: 0 };
+      if (o.tipDir !== undefined) st.tipDir = o.tipDir;
+      moved.set(o.key, st);
     }
 
     // Oggetti che scivolano dopo l'urto: attrito, rotazione, palazzi.
@@ -470,6 +589,17 @@
             }
           }
         }
+        // anche muri, siepi, recinzioni e acqua fermano gli oggetti
+        if (!blocked) {
+          for (const ob of world.data.obstacles) {
+            const b = ob.bbox;
+            if (nx < b.minX || nx > b.maxX || ny < b.minY || ny > b.maxY) continue;
+            if (window.World.pointInPolygon(nx, ny, ob.ring)) {
+              blocked = true;
+              break;
+            }
+          }
+        }
         if (blocked) {
           o.vx *= -0.3;
           o.vy *= -0.3;
@@ -478,7 +608,75 @@
           o.y = ny;
         }
         o.heading += o.spin * dt;
+        if (!isFinite(o.x) || !isFinite(o.y) || !isFinite(o.heading)) {
+          // non deve succedere: si rimette fermo dov'era
+          const st = moved.get(o.key);
+          o.vx = o.vy = o.spin = 0;
+          o.heading = 0;
+          if (st && isFinite(st.x) && isFinite(st.y)) {
+            o.x = st.x;
+            o.y = st.y;
+          } else {
+            moved.delete(o.key);
+            remove(o.key);
+            continue;
+          }
+        }
+        hitOthers(o);
         if (sp < 0.05) remember(o);
+      }
+    }
+
+    // Un oggetto in corsa urta gli altri: si dividono la spinta secondo le
+    // masse (urto poco elastico); contro pali e oggetti fissi rimbalza.
+    function hitOthers(o) {
+      const sp = Math.hypot(o.vx, o.vy);
+      if (sp < 0.3) return;
+      for (const q of items.values()) {
+        if (q === o) continue;
+        const mobile = q.type === "mobile";
+        if (!mobile && !(q.solid && !q.fallen)) continue;
+        const dx = q.x - o.x;
+        const dy = q.y - o.y;
+        const R = (o.radius || 0.5) + (q.radius || 0.3);
+        if (Math.abs(dx) > R || Math.abs(dy) > R) continue;
+        const d = Math.hypot(dx, dy);
+        if (d >= R || d < 1e-4) continue;
+        const nx = dx / d;
+        const ny = dy / d;
+        const rel = (o.vx - (q.vx || 0)) * nx + (o.vy - (q.vy || 0)) * ny;
+        const pen = R - d;
+        if (mobile) {
+          const mo = o.mass;
+          const mq = q.mass;
+          const tot = mo + mq;
+          o.x -= nx * pen * (mq / tot);
+          o.y -= ny * pen * (mq / tot);
+          q.x += nx * pen * (mo / tot);
+          q.y += ny * pen * (mo / tot);
+          if (rel > 0) {
+            const j = (1.3 * rel) / (1 / mo + 1 / mq); // restituzione 0,3
+            o.vx -= (j / mo) * nx;
+            o.vy -= (j / mo) * ny;
+            q.vx += (j / mq) * nx;
+            q.vy += (j / mq) * ny;
+            q.spin += (Math.random() - 0.5) * (j / mq) * 1.2;
+            const tip = TIP_SPEED[q.kind];
+            const qs = Math.hypot(q.vx, q.vy);
+            if (tip && qs > tip && !q.tipped) {
+              q.tipped = true;
+              q.tipDir = Math.atan2(q.vx, q.vy);
+            }
+            remember(q);
+          }
+        } else {
+          o.x -= nx * pen;
+          o.y -= ny * pen;
+          if (rel > 0) {
+            o.vx -= 1.3 * rel * nx;
+            o.vy -= 1.3 * rel * ny;
+          }
+        }
       }
     }
 
@@ -598,8 +796,14 @@
         root.position.set(o.x - pose.x, 0, o.y - pose.y);
         root.rotation.set(0, o.heading || 0, 0);
         if (o.type === "mobile" && o.tipped) {
-          root.rotation.set(Math.PI / 2, o.heading || 0, 0, "YXZ");
-          root.position.y = o.mesh.radius * 0.8;
+          // a terra nel verso in cui è stato spinto
+          root.rotation.set(Math.PI / 2, o.tipDir !== undefined ? o.tipDir : o.heading || 0, 0, "YXZ");
+          root.position.y = (o.mesh.radius || o.radius || 0.4) * 0.8;
+        }
+        if (o.type === "solido" && o.fallen) {
+          // idrante, parchimetro o paletto piegato a terra
+          root.rotation.set(Math.PI / 2 - 0.15, o.fallDir || 0, 0, "YXZ");
+          root.position.y = 0.12;
         }
         if (o.type === "palo" && o.mesh.tilt) {
           root.rotation.set(0, o.fallen ? o.fallDir : o.heading, 0);
@@ -622,7 +826,17 @@
         if (o.type === "pozza") {
           root.visible = wetness > 0.15;
           o.mesh.mat.opacity = Math.min(0.75, wetness);
-          o.mesh.mat.emissive && o.mesh.mat.emissive.setHex(world.night ? 0x2a2418 : 0x000000);
+          // si allarga mentre piove e si restringe asciugando
+          const sc = puddleScale();
+          root.scale.set(sc, 1, sc);
+          // gelata: chiara e opaca, niente riflessi
+          const frozen = puddleFrozen();
+          if (o.frozen !== frozen && o.mesh.mat.color) {
+            o.frozen = frozen;
+            o.mesh.mat.color.setHex(frozen ? 0xbfd0dc : 0x23272e);
+            o.mesh.mat.shininess = frozen ? 40 : 200;
+          }
+          o.mesh.mat.emissive && o.mesh.mat.emissive.setHex(world.night && !frozen ? 0x2a2418 : 0x000000);
         }
       }
       for (const z of zones.values()) {
@@ -634,20 +848,81 @@
       }
     }
 
+    // Pozzanghere: più grandi col bagnato pieno; gelano con la neve a terra
+    // e il freddo (world.snowCover c'è dalla 0.7; senza, mai gelate).
+    function puddleScale() {
+      return 0.45 + 0.55 * Math.min(1, wetness);
+    }
+    function puddleFrozen() {
+      const snow = typeof world.snowCover === "number" ? world.snowCover : 0;
+      return snow > 0.3 && (world.night || world.preset === "dawn");
+    }
+    function puddleHit(o) {
+      const sc = puddleScale();
+      return Math.hypot(o.x - car.x, o.y - car.y) < o.w * sc + car.halfWidth * 0.6;
+    }
+
+    // Spruzzi: l'auto che passa forte su una pozzanghera alza l'acqua dai
+    // due lati; un idrante abbattuto butta acqua per qualche secondo.
+    let splashAcc = 0;
+    function splashes(dt) {
+      const fx = getCar3d() && getCar3d().effects && getCar3d().effects();
+      if (!fx || !fx.spray) return;
+      const speed = Math.abs(car.u);
+      if (wetness > 0.3 && speed > 6 && !puddleFrozen()) {
+        for (const o of items.values()) {
+          if (o.type !== "pozza") continue;
+          if (Math.abs(o.x - car.x) > 5 || Math.abs(o.y - car.y) > 5) continue;
+          if (!puddleHit(o)) continue;
+          splashAcc += dt * speed * 1.2;
+          const s = car.getShape();
+          const [vx, vy] = car.worldVelocity();
+          while (splashAcc > 1) {
+            splashAcc -= 1;
+            for (const side of [-1, 1]) {
+              const px = car.x + s.right[0] * side * car.halfWidth * 1.1;
+              const py = car.y + s.right[1] * side * car.halfWidth * 1.1;
+              fx.spray(px, py, speed * 1.4, s.right[0] * side * 3 + vx * 0.3, s.right[1] * side * 3 + vy * 0.3);
+            }
+          }
+          break;
+        }
+      }
+      for (const o of items.values()) {
+        if (!o.waterT || o.waterT <= 0) continue;
+        o.waterT -= dt;
+        if (Math.abs(o.x - car.x) > NEAR || Math.abs(o.y - car.y) > NEAR) continue;
+        const n = Math.random() < 0.6 ? 2 : 1;
+        for (let i = 0; i < n; i++) fx.spray(o.x, o.y, 30 * Math.max(0.2, Math.min(1, o.waterT / 6)), 0, 0);
+      }
+    }
+
     let clock = 0;
+    let scanPos = null;
+    let scanRoads = null;
     return {
       update(dt, info) {
         if (!ensureScene()) return;
+        if (!(dt > 0) || !isFinite(dt)) dt = 0;
         clock += dt;
-        // la strada si bagna in fretta con la pioggia e si asciuga in qualche minuto
+        // la strada si bagna in fretta con la pioggia e si asciuga in qualche
+        // minuto; la neve che si scioglie bagna anche lei
         const raining = world.weather === "pioggia";
-        wetness = raining ? Math.min(1, wetness + dt / 20) : Math.max(0, wetness - dt / 240);
+        const melting = typeof world.snowCover === "number" && world.snowCover > 0.05 && world.weather !== "neve" && !puddleFrozen();
+        wetness = raining ? Math.min(1, wetness + dt / 20) : melting ? Math.min(0.7, wetness + dt / 120) : Math.max(0, wetness - dt / 240);
         scanAge += dt;
-        if (scanAge > 1 && world.data.roads.length) {
+        // si rilegge solo se l'auto si è spostata di 10 m, se sono arrivati
+        // dati nuovi o comunque ogni 4 s
+        const roadsNow = world.data.roads;
+        const movedFar = !scanPos || Math.hypot(car.x - scanPos[0], car.y - scanPos[1]) > 10;
+        if (scanAge > 1 && roadsNow.length && (movedFar || roadsNow !== scanRoads || scanAge > 4)) {
           scanAge = 0;
+          scanPos = [car.x, car.y];
+          scanRoads = roadsNow;
           scan();
         }
         stepMobiles(dt);
+        splashes(dt);
         bumps(clock);
         speedCameras(dt, info && info.limit);
         speedZones(dt);
@@ -667,10 +942,11 @@
       },
       // Pozzanghera sotto le ruote? (aquaplaning)
       puddleUnderCar() {
-        if (wetness < 0.3) return false;
+        if (wetness < 0.3 || puddleFrozen()) return false;
         for (const o of items.values()) {
           if (o.type !== "pozza") continue;
-          if (Math.hypot(o.x - car.x, o.y - car.y) < o.w + car.halfWidth * 0.6) return true;
+          if (Math.abs(o.x - car.x) > 6 || Math.abs(o.y - car.y) > 6) continue;
+          if (puddleHit(o)) return true;
         }
         return false;
       },

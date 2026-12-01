@@ -17,6 +17,16 @@
     let visible = true;
     let age = 1;
     let range = RANGE_M;
+    let pulse = 0;
+
+    // Scala: la lunghezza "tonda" più vicina a 40 px.
+    function scaleBar(k) {
+      const want = 40 / k;
+      const nice = [10, 20, 25, 50, 100, 200, 250, 500];
+      let m = nice[0];
+      for (const n of nice) if (Math.abs(n - want) < Math.abs(m - want)) m = n;
+      return m;
+    }
 
     return {
       setVisible(v) {
@@ -26,10 +36,14 @@
       // buildings: [{ring}], roads: [{pts, cls}], route: [[x,y]] o null,
       // others: [{x, y, color, square}] (traffico, polizia, obiettivi, posti)
       // fresh: tratti di strada mai percorsi [[a, b]] (in giallo) o null
-      // opts: { speedKmh, onFoot } — zoom con la velocità, segno di chi va a piedi
+      // opts: { speedKmh, onFoot, wanted } — zoom con la velocità, segno di chi va
+      // a piedi, bordo lampeggiante se ricercati. Un puntino con edge: true fuori
+      // dal cerchio resta sul bordo come freccia (obiettivi, destinazione).
       update(dt, car, buildings, roads, route, others, night, fresh, opts) {
         const o2 = opts || {};
-        const wantRange = RANGE_M + Math.max(0, Math.min(1, ((o2.speedKmh || 0) - 50) / 100)) * 110;
+        // a piedi si vede più da vicino; in auto lo zoom si allarga con la velocità
+        const wantRange = o2.onFoot ? 75 : RANGE_M + Math.max(0, Math.min(1, ((o2.speedKmh || 0) - 50) / 100)) * 110;
+        pulse += dt;
         range += (wantRange - range) * Math.min(1, dt * 1.5);
         if (!visible) return;
         age += dt;
@@ -93,7 +107,29 @@
           stroke(route);
         }
         for (const o of others || []) {
-          const [px, py] = tx(o.x, o.y);
+          let [px, py] = tx(o.x, o.y);
+          const dx = px - c;
+          const dy = py - c;
+          const dist = Math.hypot(dx, dy);
+          if (dist > c - 9) {
+            // fuori dal cerchio: gli obiettivi restano sul bordo come freccia
+            if (!o.edge) continue;
+            const ux = dx / dist;
+            const uy = dy / dist;
+            px = c + ux * (c - 9);
+            py = c + uy * (c - 9);
+            g.fillStyle = o.color;
+            g.strokeStyle = "#111";
+            g.lineWidth = 1.2;
+            g.beginPath();
+            g.moveTo(px + ux * 7, py + uy * 7);
+            g.lineTo(px - uy * 5.5 - ux * 2, py + ux * 5.5 - uy * 2);
+            g.lineTo(px + uy * 5.5 - ux * 2, py - ux * 5.5 - uy * 2);
+            g.closePath();
+            g.fill();
+            g.stroke();
+            continue;
+          }
           g.fillStyle = o.color;
           g.beginPath();
           if (o.square) {
@@ -111,7 +147,32 @@
         const na = -h; // il nord ruota con la mappa
         const nx = c + Math.sin(na) * (c - 10);
         const ny = c - Math.cos(na) * (c - 10);
+        // barra della scala in basso
+        const sm = scaleBar(k);
+        const sw = sm * k;
+        g.strokeStyle = night ? "rgba(255,255,255,0.8)" : "rgba(20,20,20,0.75)";
+        g.fillStyle = g.strokeStyle;
+        g.lineWidth = 1.5;
+        g.beginPath();
+        g.moveTo(c - sw / 2, SIZE - 22);
+        g.lineTo(c - sw / 2, SIZE - 18);
+        g.lineTo(c + sw / 2, SIZE - 18);
+        g.lineTo(c + sw / 2, SIZE - 22);
+        g.stroke();
+        g.font = "600 9px -apple-system, Arial";
+        g.textAlign = "center";
+        g.textBaseline = "bottom";
+        g.fillText(`${sm} m`, c, SIZE - 23);
         g.restore();
+        // ricercato: il bordo lampeggia rosso e blu
+        if (o2.wanted > 0) {
+          const on = Math.floor(pulse * 3) % 2 === 0;
+          g.strokeStyle = on ? "rgba(255,40,40,0.9)" : "rgba(40,90,255,0.9)";
+          g.lineWidth = 2 + Math.min(4, o2.wanted);
+          g.beginPath();
+          g.arc(c, c, c - g.lineWidth / 2, 0, Math.PI * 2);
+          g.stroke();
+        }
         g.fillStyle = "rgba(0,0,0,0.55)";
         g.beginPath();
         g.arc(nx, ny, 8, 0, Math.PI * 2);

@@ -3,6 +3,11 @@
 //   linee di velocità oltre i 120 km/h, colore che segue l'ora (caldo al
 //   tramonto, freddo di notte), riflesso del sole basso davanti, abbagliamento
 //   all'uscita delle gallerie, dissolvenza (tasto R) e telemetria (tasto T).
+// 0.7: colore dall'altezza del sole e dal meteo, gocce sul parabrezza e
+//   brina ai bordi nelle viste da dentro, bordi scuri ad alta velocità e
+//   nella nebbia, occhi che si abituano al buio della galleria, riflesso del
+//   sole che compare e sparisce piano, telemetria con il cerchio
+//   dell'aderenza (g laterali e longitudinali) e i picchi.
 // ============================================================================
 
 (function () {
@@ -30,8 +35,18 @@
     for (let i = 0; i < 70; i++) streaks.push(newStreak(true));
     let glareLevel = 0;
     let darkLevel = 0;
+    let tunnelTime = 0; // da quanto si è in galleria (gli occhi si abituano)
     let wasTunnel = false;
+    let sunK = 0; // riflesso del sole, che entra ed esce piano
+    let lastTint = "";
+    let vignette = 0;
+    let frost = 0;
+    const drops = []; // gocce sul parabrezza {x, y, r, life, max, vy, snow}
+    let dropAcc = 0;
+    let lastInfo = null; // per la telemetria
     const history = []; // telemetria: ultimi 6 s
+    const gTrail = []; // punti del cerchio dell'aderenza
+    const peaks = { lat: 0, lon: 0, brake: 0, kmh: 0 };
 
     function newStreak(anywhere) {
       const a = Math.random() * Math.PI * 2;
@@ -47,9 +62,25 @@
       }
     }
 
-    // Colore dell'ora: alba rosata, giorno neutro, tramonto arancio, notte blu.
-    function tintFor(hour) {
+    function num(v, d) {
+      return typeof v === "number" && isFinite(v) ? v : d;
+    }
+
+    // Colore dell'ora: alba rosata, giorno neutro, tramonto arancio, notte
+    // blu. Con l'altezza del sole (se c'è) segue le stagioni; col brutto
+    // tempo di giorno la luce è grigia (pioggia, nebbia) o fredda (neve).
+    function tintFor(hour, el, weather) {
       const k = (a, b, x) => Math.max(0, Math.min(1, (x - a) / (b - a)));
+      if (typeof el === "number" && isFinite(el)) {
+        const deg = (el * 180) / Math.PI;
+        const nightK = 1 - k(-9, -3, deg); // pieno sotto i -9°, niente sopra i -3°
+        if (nightK > 0.05) return `rgba(40, 70, 150, ${(0.26 * nightK).toFixed(3)})`;
+        if (weather === "neve") return "rgba(190, 210, 240, 0.2)";
+        if (weather === "pioggia" || weather === "nebbia") return "rgba(110, 122, 140, 0.2)";
+        const lowK = 1 - k(0, 12, deg); // sole basso: entro 12° dall'orizzonte
+        if (lowK > 0.05) return hour < 12 ? `rgba(255, 160, 140, ${(0.16 * lowK).toFixed(3)})` : `rgba(255, 130, 50, ${(0.22 * lowK).toFixed(3)})`;
+        return "rgba(0,0,0,0)";
+      }
       const dawn = hour >= 5 && hour < 9 ? 1 - Math.abs(hour - 6.8) / 1.8 : 0;
       const dusk = hour >= 16.5 && hour < 21 ? 1 - Math.abs(hour - 19) / 2 : 0;
       const night = hour < 5.5 ? 1 : hour > 20.5 ? k(20.5, 21.5, hour) : hour < 6.5 ? 1 - k(5.5, 6.5, hour) : 0;
@@ -59,17 +90,106 @@
       return "rgba(0,0,0,0)";
     }
 
+    // Gocce di pioggia (e fiocchi) sul vetro, solo nelle viste da dentro:
+    // da ferme scendono piano, in velocità l'aria le spinge in su e ai lati.
+    function windshield(info, dt, w, h) {
+      const inside = info.view === "prima" || info.view === "muso";
+      const wet = (info.weather === "pioggia" || info.weather === "neve") && !info.inTunnel && inside;
+      const speed = Math.max(0, num(info.speedKmh, 0));
+      if (wet) {
+        dropAcc += dt * (info.weather === "pioggia" ? 26 : 10);
+        while (dropAcc > 1 && drops.length < 140) {
+          dropAcc -= 1;
+          const max = 1.8 + Math.random() * 2.5;
+          drops.push({ x: Math.random(), y: Math.random() * 0.85, r: 2 + Math.random() * 5, life: max, max, vy: 0, snow: info.weather === "neve" });
+        }
+        if (dropAcc > 1) dropAcc = 0;
+      }
+      if (!inside) {
+        drops.length = 0;
+        return;
+      }
+      const air = Math.max(0, (speed - 45) / 60); // spinta dell'aria
+      for (let i = drops.length - 1; i >= 0; i--) {
+        const d = drops[i];
+        d.life -= dt * (d.snow ? 1.2 : 1) * (info.inTunnel ? 0.5 : 1);
+        if (air > 0) {
+          d.y -= dt * air * 0.35 * (0.5 + d.r / 7);
+          d.x += dt * air * 0.25 * (d.x - 0.5);
+        } else if (!d.snow && d.r > 4.5) {
+          d.vy = Math.min(0.08, d.vy + dt * 0.02); // le gocce grosse colano
+          d.y += d.vy * dt;
+        }
+        if (d.life <= 0 || d.y < -0.05 || d.y > 1.05 || d.x < -0.05 || d.x > 1.05) {
+          drops.splice(i, 1);
+          continue;
+        }
+        const a = Math.min(1, d.life / 0.6) * Math.min(1, (d.max - d.life) / 0.15 + 0.3);
+        const px = d.x * w;
+        const py = d.y * h;
+        if (d.snow) {
+          g.fillStyle = `rgba(245,250,255,${0.55 * a})`;
+          g.beginPath();
+          g.arc(px, py, d.r * 0.6, 0, Math.PI * 2);
+          g.fill();
+        } else {
+          // corpo trasparente, bordo scuro sotto e punto di luce sopra
+          g.fillStyle = `rgba(210,225,240,${0.1 * a})`;
+          g.beginPath();
+          g.ellipse(px, py, d.r, d.r * (1 + d.vy * 6), 0, 0, Math.PI * 2);
+          g.fill();
+          g.strokeStyle = `rgba(30,40,55,${0.22 * a})`;
+          g.lineWidth = 1;
+          g.beginPath();
+          g.arc(px, py, d.r, 0.2 * Math.PI, 0.8 * Math.PI);
+          g.stroke();
+          g.fillStyle = `rgba(255,255,255,${0.45 * a})`;
+          g.beginPath();
+          g.arc(px - d.r * 0.3, py - d.r * 0.35, Math.max(0.6, d.r * 0.22), 0, Math.PI * 2);
+          g.fill();
+        }
+      }
+    }
+
+    // Bordi dello schermo: scuri ad alta velocità e nella nebbia, chiari di
+    // brina con la neve nelle viste da dentro.
+    function edges(info, dt, w, h, fast) {
+      const fog = info.weather === "nebbia" ? 0.5 : info.weather === "pioggia" ? 0.25 : 0;
+      vignette += (Math.max(fast * 0.7, fog) - vignette) * Math.min(1, dt * 1.5);
+      const inside = info.view === "prima" || info.view === "muso";
+      frost += ((info.weather === "neve" && inside && !info.inTunnel ? 1 : 0) - frost) * Math.min(1, dt * 0.25);
+      const R = Math.hypot(w, h) / 2;
+      if (vignette > 0.02) {
+        const grd = g.createRadialGradient(w / 2, h * 0.48, R * (0.62 - 0.12 * vignette), w / 2, h * 0.48, R);
+        const col = info.weather === "nebbia" && !info.night ? "200,205,212" : "0,0,0";
+        grd.addColorStop(0, `rgba(${col},0)`);
+        grd.addColorStop(1, `rgba(${col},${(0.5 * vignette).toFixed(3)})`);
+        g.fillStyle = grd;
+        g.fillRect(0, 0, w, h);
+      }
+      if (frost > 0.02) {
+        const grd = g.createRadialGradient(w / 2, h / 2, R * 0.7, w / 2, h / 2, R * 1.05);
+        grd.addColorStop(0, "rgba(225,238,250,0)");
+        grd.addColorStop(1, `rgba(225,238,250,${(0.55 * frost).toFixed(3)})`);
+        g.fillStyle = grd;
+        g.fillRect(0, 0, w, h);
+      }
+    }
+
     return {
-      // info: { speedKmh, view, hour, inTunnel, sun:{az,el}, sunScreen:[x,y]|null, weather, dt }
+      // info: { speedKmh, view, hour, inTunnel, night, sun:{az,el}, sunScreen:[x,y]|null, weather, dt }
       update(info) {
+        if (!info) return;
         resize();
         const w = canvas.width;
         const h = canvas.height;
         g.clearRect(0, 0, w, h);
-        const dt = info.dt;
+        const dt = Math.max(0, Math.min(0.1, num(info.dt, 0)));
+        const speedKmh = num(info.speedKmh, 0);
+        lastInfo = info;
 
         // --- Linee di velocità ---
-        const fast = info.view !== "alto" && info.view !== "elicottero" ? Math.max(0, Math.min(1, (info.speedKmh - 120) / 120)) : 0;
+        const fast = info.view !== "alto" && info.view !== "elicottero" ? Math.max(0, Math.min(1, (speedKmh - 120) / 120)) : 0;
         if (fast > 0) {
           const cx = w / 2;
           const cy = h * 0.46;
@@ -91,40 +211,63 @@
         }
 
         // --- Riflesso del sole (sole basso, cielo sereno, davanti) ---
-        if (info.sunScreen && info.weather === "sereno") {
-          const [sx, sy] = info.sunScreen;
-          const low = Math.max(0, 1 - info.sun.el / 0.45);
+        // Entra ed esce in mezzo secondo, niente lampi a ogni curva.
+        let sunTarget = 0;
+        let sx = 0;
+        let sy = 0;
+        const el = info.sun ? num(info.sun.el, 1) : 1;
+        if (info.sunScreen && info.weather === "sereno" && !info.inTunnel) {
+          sx = num(info.sunScreen[0], -1e4);
+          sy = num(info.sunScreen[1], -1e4);
+          const low = Math.max(0, 1 - el / 0.45);
           const inView = sx > -w * 0.1 && sx < w * 1.1 && sy > -h * 0.2 && sy < h * 0.8;
-          if (inView && low > 0) {
-            const k = low * Math.max(0, 1 - Math.abs(sx - w / 2) / (w * 0.75));
-            const grd = g.createRadialGradient(sx, sy, 0, sx, sy, 180);
-            grd.addColorStop(0, `rgba(255,250,225,${0.75 * k})`);
-            grd.addColorStop(0.2, `rgba(255,225,160,${0.35 * k})`);
-            grd.addColorStop(1, "rgba(255,200,120,0)");
-            g.fillStyle = grd;
-            g.fillRect(sx - 200, sy - 200, 400, 400);
-            // riflessi nell'obiettivo lungo la linea sole → centro
-            const ghosts = [[0.35, 26, "255,220,160"], [0.6, 14, "180,220,255"], [0.85, 40, "255,190,140"], [1.25, 20, "200,255,220"]];
-            for (const [t, r, col] of ghosts) {
-              const gx = sx + (w / 2 - sx) * t * 2 * 0.7;
-              const gy = sy + (h / 2 - sy) * t * 2 * 0.7;
-              g.fillStyle = `rgba(${col},${0.12 * k})`;
-              g.beginPath();
-              g.arc(gx, gy, r, 0, Math.PI * 2);
-              g.fill();
-            }
+          if (inView && low > 0 && el > -0.02) sunTarget = low * Math.max(0, 1 - Math.abs(sx - w / 2) / (w * 0.75));
+        }
+        sunK += (sunTarget - sunK) * Math.min(1, dt * (sunTarget > sunK ? 2 : 4));
+        if (sunK > 0.01 && info.sunScreen) {
+          const k = sunK;
+          const grd = g.createRadialGradient(sx, sy, 0, sx, sy, 180);
+          grd.addColorStop(0, `rgba(255,250,225,${0.75 * k})`);
+          grd.addColorStop(0.2, `rgba(255,225,160,${0.35 * k})`);
+          grd.addColorStop(1, "rgba(255,200,120,0)");
+          g.fillStyle = grd;
+          g.fillRect(sx - 200, sy - 200, 400, 400);
+          // riflessi nell'obiettivo lungo la linea sole → centro
+          const ghosts = [[0.35, 26, "255,220,160"], [0.6, 14, "180,220,255"], [0.85, 40, "255,190,140"], [1.25, 20, "200,255,220"]];
+          for (const [t, r, col] of ghosts) {
+            const gx = sx + (w / 2 - sx) * t * 2 * 0.7;
+            const gy = sy + (h / 2 - sy) * t * 2 * 0.7;
+            g.fillStyle = `rgba(${col},${0.12 * k})`;
+            g.beginPath();
+            g.arc(gx, gy, r, 0, Math.PI * 2);
+            g.fill();
           }
         }
 
-        // --- Colore dell'ora ---
-        tint.style.background = tintFor(info.hour);
+        // --- Gocce, bordi scuri e brina ---
+        windshield(info, dt, w, h);
+        edges(info, dt, w, h, fast);
 
-        // --- Galleria: dentro un po' più buio, uscendo abbaglia ---
-        if (wasTunnel && !info.inTunnel && !info.night) glareLevel = 0.85;
+        // --- Colore dell'ora (la transizione di 2 s la fa il CSS) ---
+        const tintNow = tintFor(num(info.hour, 12), info.sun ? info.sun.el : undefined, info.weather);
+        if (tintNow !== lastTint) {
+          lastTint = tintNow;
+          tint.style.background = tintNow;
+        }
+
+        // --- Galleria: entrando buio forte, poi gli occhi si abituano;
+        // uscendo abbaglia (meno col sole basso o col brutto tempo) ---
+        if (wasTunnel && !info.inTunnel && !info.night) {
+          const sunny = info.weather === "sereno" ? 1 : 0.6;
+          const high = Math.max(0.4, Math.min(1, el / 0.35));
+          glareLevel = 0.85 * sunny * high * Math.min(1, 0.4 + tunnelTime / 4);
+        }
+        tunnelTime = info.inTunnel ? tunnelTime + dt : 0;
         wasTunnel = info.inTunnel;
         glareLevel = Math.max(0, glareLevel - dt * 0.8);
-        darkLevel += ((info.inTunnel ? 0.35 : 0) - darkLevel) * Math.min(1, dt * 3);
-        glare.style.background = glareLevel > darkLevel ? `rgba(255,252,240,${glareLevel})` : `rgba(0,0,0,${darkLevel})`;
+        const tunnelDark = info.inTunnel ? (info.night ? 0.15 : 0.25 + 0.3 * Math.max(0, 1 - tunnelTime / 2.5)) : 0;
+        darkLevel += (tunnelDark - darkLevel) * Math.min(1, dt * 3);
+        glare.style.background = glareLevel > darkLevel ? `rgba(255,252,240,${glareLevel.toFixed(3)})` : `rgba(0,0,0,${darkLevel.toFixed(3)})`;
       },
 
       // Dissolvenza al nero, fn al buio, poi si torna a vedere.
@@ -142,19 +285,26 @@
 
       toggleTelemetry() {
         tele.hidden = !tele.hidden;
+        if (!tele.hidden) {
+          peaks.lat = peaks.lon = peaks.brake = peaks.kmh = 0;
+          gTrail.length = 0;
+        }
         return !tele.hidden;
       },
 
-      // Telemetria: carico sulle ruote, aderenza usata, deriva, pattinamento.
+      // Telemetria: carico sulle ruote, aderenza usata, deriva, pattinamento,
+      // cerchio dell'aderenza (g) e picchi da quando è aperta.
       telemetry(car, dt) {
-        if (tele.hidden) return;
+        if (tele.hidden || !car) return;
+        dt = Math.max(0, Math.min(0.1, num(dt, 0)));
         const W = 320;
-        const H = 210;
-        if (tele.width !== W) {
+        const H = 300;
+        if (tele.width !== W || tele.height !== H) {
           tele.width = W;
           tele.height = H;
         }
-        history.push({ grip: Math.min(1.5, car.gripUse), slip: Math.min(40, Math.abs(car.slipAngleDeg)), spin: car.wheelSpin, kmh: Math.min(300, car.speedKmh), dt });
+        const kmh = num(car.speedKmh, 0);
+        history.push({ grip: Math.min(1.5, num(car.gripUse, 0)), slip: Math.min(40, Math.abs(num(car.slipAngleDeg, 0))), spin: num(car.wheelSpin, 0), kmh: Math.min(300, kmh), dt });
         let tot = 0;
         for (let i = history.length - 1; i >= 0; i--) {
           tot += history[i].dt;
@@ -163,6 +313,15 @@
             break;
           }
         }
+        const latG = num(car.tireLatAcc, 0) / 9.81;
+        const lonG = num(car.ax, 0) / 9.81;
+        gTrail.push([latG, lonG]);
+        if (gTrail.length > 90) gTrail.shift();
+        peaks.lat = Math.max(peaks.lat, Math.abs(latG));
+        if (lonG > peaks.lon) peaks.lon = lonG;
+        if (-lonG > peaks.brake) peaks.brake = -lonG;
+        peaks.kmh = Math.max(peaks.kmh, kmh);
+
         tg.clearRect(0, 0, W, H);
         tg.fillStyle = "rgba(12,14,18,0.82)";
         tg.fillRect(0, 0, W, H);
@@ -183,7 +342,7 @@
           let t = 0;
           for (let i = history.length - 1; i >= 0; i--) {
             const x = gx + gw - (t / 6) * gw;
-            const y = gy + gh - (history[i][key] / max) * gh;
+            const y = gy + gh - (num(history[i][key], 0) / max) * gh;
             if (i === history.length - 1) tg.moveTo(x, y);
             else tg.lineTo(x, y);
             t += history[i].dt;
@@ -201,34 +360,79 @@
         tg.fillStyle = "#ef5350";
         tg.fillText("pattina", gx + 140, gy + gh + 14);
         tg.fillStyle = "#e0e0e0";
-        tg.fillText(`${Math.round(car.speedKmh)} km/h`, gx + 140, gy + 12);
+        tg.fillText(`${Math.round(kmh)} km/h`, gx + 140, gy + 12);
         // carico sulle ruote: vista dall'alto
         const bx = 222;
         const by = 30;
-        const maxL = (car.mass * 9.81) / 2;
+        const maxL = (num(car.mass, 1200) * 9.81) / 2;
         tg.fillStyle = "#cfd2d6";
         tg.fillText("carico ruote", bx, by - 6);
         const pos = [[0, 0], [52, 0], [0, 64], [52, 64]];
-        car.loads.forEach((L, i) => {
-          const frac = Math.min(1, L / maxL);
+        (car.loads || []).forEach((L, i) => {
+          if (i > 3) return;
+          const frac = Math.max(0, Math.min(1, num(L, 0) / maxL));
           const x = bx + pos[i][0];
           const y = by + pos[i][1];
+          const lifted = car.lifted && car.lifted[i];
           tg.strokeStyle = "#555b66";
           tg.strokeRect(x, y, 38, 50);
-          tg.fillStyle = car.lifted[i] ? "#ef5350" : car.punctured[i] ? "#ffb74d" : "#66bb6a";
+          tg.fillStyle = lifted ? "#ef5350" : car.punctured && car.punctured[i] ? "#ffb74d" : "#66bb6a";
           tg.fillRect(x + 1, y + 49 - frac * 48, 36, frac * 48);
           tg.fillStyle = "#fff";
-          tg.fillText(car.lifted[i] ? "su" : String(Math.round(L / 9.81)), x + 4, y + 62);
+          tg.fillText(lifted ? "su" : String(Math.round(num(L, 0) / 9.81)), x + 4, y + 62);
         });
         // numeri
+        const setup = car.setup || {};
         const rows = [
-          `laterale ${(car.tireLatAcc / 9.81).toFixed(2)} g · longitudinale ${(car.ax / 9.81).toFixed(2)} g`,
-          `trazione ${car.drivetrain === "awd" ? "integrale" : car.isBike ? "moto" : "posteriore"} · autobloccante ${Math.round(car.setup.lsd * 100)}%`,
-          `pendenza ${(car.grade * 100).toFixed(1)}% · scia ${Math.round(car.draft * 100)}% · acqua ${Math.round(car.aquaplane * 100)}%`,
-          `superficie ${car.surfaceName} · aderenza ${Math.round(car.surfaceGrip * 100)}%`,
+          `laterale ${latG.toFixed(2)} g · longitudinale ${lonG.toFixed(2)} g`,
+          `trazione ${car.drivetrain === "awd" ? "integrale" : car.isBike ? "moto" : "posteriore"} · autobloccante ${Math.round(num(setup.lsd, 0) * 100)}%`,
+          `pendenza ${(num(car.grade, 0) * 100).toFixed(1)}% · scia ${Math.round(num(car.draft, 0) * 100)}% · acqua ${Math.round(num(car.aquaplane, 0) * 100)}%`,
+          `superficie ${car.surfaceName || "asfalto"} · aderenza ${Math.round(num(car.surfaceGrip, 1) * 100)}%`,
         ];
         tg.fillStyle = "#cfd2d6";
         rows.forEach((r, i) => tg.fillText(r, 10, 150 + i * 15));
+
+        // cerchio dell'aderenza: dove sta la gomma tra curva (x) e
+        // accelerazione/frenata (y); i cerchi sono 0,5 g e 1 g
+        const cx = 60;
+        const cy = 250;
+        const R = 38; // 1 g
+        tg.strokeStyle = "#3a3f48";
+        tg.beginPath();
+        tg.arc(cx, cy, R, 0, Math.PI * 2);
+        tg.moveTo(cx + R / 2, cy);
+        tg.arc(cx, cy, R / 2, 0, Math.PI * 2);
+        tg.moveTo(cx - R - 4, cy);
+        tg.lineTo(cx + R + 4, cy);
+        tg.moveTo(cx, cy - R - 4);
+        tg.lineTo(cx, cy + R + 4);
+        tg.stroke();
+        const clampG = (v) => Math.max(-1.4, Math.min(1.4, v));
+        for (let i = 0; i < gTrail.length; i++) {
+          const [a, b] = gTrail[i];
+          tg.fillStyle = `rgba(79,195,247,${(0.15 + (0.6 * i) / gTrail.length).toFixed(3)})`;
+          tg.fillRect(cx + clampG(a) * R - 1, cy - clampG(b) * R - 1, 2, 2);
+        }
+        tg.fillStyle = "#ffffff";
+        tg.beginPath();
+        tg.arc(cx + clampG(latG) * R, cy - clampG(lonG) * R, 3, 0, Math.PI * 2);
+        tg.fill();
+        tg.fillStyle = "#8a9099";
+        tg.fillText("g", cx + R + 6, cy + 4);
+        // picchi e condizioni
+        const info = lastInfo || {};
+        const hr = num(info.hour, 0);
+        const hh = String(Math.floor(hr)).padStart(2, "0");
+        const mm = String(Math.floor((hr % 1) * 60)).padStart(2, "0");
+        const peakRows = [
+          `picco laterale ${peaks.lat.toFixed(2)} g`,
+          `picco accelerazione ${peaks.lon.toFixed(2)} g`,
+          `picco frenata ${peaks.brake.toFixed(2)} g`,
+          `velocità massima ${Math.round(peaks.kmh)} km/h`,
+          `${hh}:${mm} · ${info.weather || "sereno"}${info.inTunnel ? " · galleria" : ""}`,
+        ];
+        tg.fillStyle = "#cfd2d6";
+        peakRows.forEach((r, i) => tg.fillText(r, 118, 222 + i * 15));
       },
     };
   }

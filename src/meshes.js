@@ -2,22 +2,85 @@
 // MODELLI 3D DEGLI ALTRI — autobus, tram, persone, biciclette, motorini dei
 // fattorini, polizia, ambulanza, vigile, piccioni, transenne, semafori.
 // Forme semplici, coerenti con l'auto. Assi: x destra, y alto, z avanti.
+// Geometrie e materiali sono condivisi (cache) e le parti ferme si fondono
+// per materiale: tante persone e oggetti in scena costano poco.
 // Ogni funzione restituisce { root, anim(dt, speed) } (anim facoltativa).
 // ============================================================================
 
 (function () {
-  const mat = (color, extra) => new THREE.MeshPhongMaterial(Object.assign({ color, shininess: 30 }, extra || {}));
-  const box = (w, h, l, m) => new THREE.Mesh(new THREE.BoxGeometry(w, h, l), m);
+  // Materiali e geometrie condivisi: con decine di pedoni, bici e oggetti in
+  // scena, rifarli ogni volta costava memoria e cambi di stato sulla GPU.
+  // Chi deve cambiare un materiale da solo (luci, lampeggianti, lampioni)
+  // ne crea uno suo con new THREE.MeshPhongMaterial, mai con mat().
+  const MAT_CACHE = new Map();
+  const mat = (color, extra) => {
+    const key = color + "|" + (extra ? JSON.stringify(extra) : "");
+    let m = MAT_CACHE.get(key);
+    if (!m) {
+      m = new THREE.MeshPhongMaterial(Object.assign({ color, shininess: 30 }, extra || {}));
+      MAT_CACHE.set(key, m);
+    }
+    return m;
+  };
+  const GEO_CACHE = new Map();
+  const r3 = (v) => Math.round(v * 1000) / 1000;
+  function boxGeo(w, h, l) {
+    const key = "b" + r3(w) + "|" + r3(h) + "|" + r3(l);
+    let g = GEO_CACHE.get(key);
+    if (!g) {
+      g = new THREE.BoxGeometry(w, h, l);
+      GEO_CACHE.set(key, g);
+    }
+    return g;
+  }
+  // Sfera (o calotta) condivisa: gli angoli si arrotondano per riusarla di più.
+  function sphereGeo(r, ws, hs, thetaLen) {
+    const tl = thetaLen === undefined ? Math.PI : Math.round(thetaLen * 20) / 20;
+    const key = "s" + r3(r) + "|" + ws + "|" + hs + "|" + tl;
+    let g = GEO_CACHE.get(key);
+    if (!g) {
+      g = new THREE.SphereGeometry(r, ws, hs, 0, Math.PI * 2, 0, tl);
+      GEO_CACHE.set(key, g);
+    }
+    return g;
+  }
+  function cachedGeo(key, make) {
+    let g = GEO_CACHE.get(key);
+    if (!g) {
+      g = make();
+      GEO_CACHE.set(key, g);
+    }
+    return g;
+  }
+  const box = (w, h, l, m) => new THREE.Mesh(boxGeo(w, h, l), m);
+  // Parti ferme fuse in una mesh per materiale (vedi Car3D.mergeStatic).
+  const fuse = (g, keep) => (window.Car3D && window.Car3D.mergeStatic ? window.Car3D.mergeStatic(g, keep) : g);
 
+  // Ombra sotto gli oggetti: macchia sfumata (non più un rettangolo netto),
+  // con al centro un velo più scuro dove l'oggetto tocca terra.
+  let shadowMat = null;
   function shadow(w, l) {
-    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, l), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.25, depthWrite: false }));
+    if (!shadowMat) {
+      const c = document.createElement("canvas");
+      c.width = c.height = 64;
+      const g = c.getContext("2d");
+      const grd = g.createRadialGradient(32, 32, 4, 32, 32, 32);
+      grd.addColorStop(0, "rgba(0,0,0,0.5)");
+      grd.addColorStop(0.55, "rgba(0,0,0,0.32)");
+      grd.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = grd;
+      g.fillRect(0, 0, 64, 64);
+      shadowMat = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false });
+    }
+    const m = new THREE.Mesh(cachedGeo("plane1", () => new THREE.PlaneGeometry(1, 1)), shadowMat);
     m.rotation.x = -Math.PI / 2;
+    m.scale.set(w * 1.15, l * 1.15, 1);
     m.position.y = 0.02;
     return m;
   }
 
   function wheelsAt(root, positions, r, w) {
-    const geo = new THREE.CylinderGeometry(r, r, w, 14);
+    const geo = cachedGeo("w" + r3(r) + "|" + r3(w), () => new THREE.CylinderGeometry(r, r, w, 14));
     const m = mat(0x141414);
     const list = [];
     for (const [x, z] of positions) {
@@ -59,6 +122,16 @@
       t.position.set(sx * (W / 2 - 0.2), y + 0.3, -L / 2 - 0.02);
       root.add(h, t);
     }
+    // frecce arancioni ai quattro angoli: lampeggiano in svolta e in emergenza
+    const indL = new THREE.MeshPhongMaterial({ color: 0xc87a12, emissive: 0xff9a1a, emissiveIntensity: 0 });
+    const indR = new THREE.MeshPhongMaterial({ color: 0xc87a12, emissive: 0xff9a1a, emissiveIntensity: 0 });
+    for (const sx of [1, -1]) {
+      for (const sz of [1, -1]) {
+        const ind = box(0.05, 0.12, 0.16, sx > 0 ? indR : indL);
+        ind.position.set(sx * (W / 2 + 0.02), y + 0.05, sz * (L / 2 - 0.12));
+        root.add(ind);
+      }
+    }
     const glow = groundGlow(W * 1.6, 9);
     glow.position.set(0, 0.03, L / 2 + 4.5);
     root.add(glow);
@@ -67,6 +140,10 @@
       head.emissiveIntensity = night ? 2.5 : 0.4;
       tail.emissiveIntensity = opts && opts.braking ? 2.2 : night ? 0.9 : 0.4;
       glow.visible = !!night;
+      const o = opts || {};
+      const blink = Math.floor(performance.now() / 380) % 2 === 0;
+      indL.emissiveIntensity = blink && (o.hazard || o.indicator === -1) ? 2.5 : 0;
+      indR.emissiveIntensity = blink && (o.hazard || o.indicator === 1) ? 2.5 : 0;
     };
   }
 
@@ -142,6 +219,32 @@
     return new THREE.CanvasTexture(c);
   }
 
+  // Manifesto retroilluminato delle pensiline (uno solo, condiviso).
+  let adMat = null;
+  function adMaterial() {
+    if (adMat) return adMat;
+    const c = document.createElement("canvas");
+    c.width = 128;
+    c.height = 216;
+    const g = c.getContext("2d");
+    const grd = g.createLinearGradient(0, 0, 0, 216);
+    grd.addColorStop(0, "#1f6f8f");
+    grd.addColorStop(1, "#f2c200");
+    g.fillStyle = grd;
+    g.fillRect(0, 0, 128, 216);
+    g.fillStyle = "rgba(255,255,255,0.85)";
+    g.beginPath();
+    g.arc(64, 92, 34, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#111111";
+    g.font = "bold 22px Arial";
+    g.textAlign = "center";
+    g.fillText("TINY", 64, 170);
+    g.fillText("CRIME", 64, 196);
+    adMat = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c) });
+    return adMat;
+  }
+
   function sidePanels(root, text, bg, fg, W, y, z, len, hgt) {
     const m = new THREE.MeshBasicMaterial({ map: textTex(text, bg, fg) });
     for (const sx of [1, -1]) {
@@ -156,7 +259,8 @@
   // frenata e in curva, frecce nelle svolte, stop quando rallenta,
   // ammaccature dopo gli urti, fari a terra col buio.
   function car(modelId, color, plate, extra) {
-    const c = window.Car3D.buildCarMesh(modelId, color, plate, extra);
+    // automobilisti diversi l'uno dall'altro (maglia, pelle, capelli)
+    const c = window.Car3D.buildCarMesh(modelId, color, plate, Object.assign({ driverVariety: true }, extra || {}));
     const b = window.CarModels.CAR_MODELS[modelId].body;
     const wheelR = b.wheelR;
     const L = b.L;
@@ -191,6 +295,14 @@
         const right = o.hazard || o.indicator === 1;
         c.lights.indL.emissiveIntensity = blink && left ? 2.5 : 0;
         c.lights.indR.emissiveIntensity = blink && right ? 2.5 : 0;
+        if (c.lights.stop) c.lights.stop.emissiveIntensity = o.braking && !o.crashed ? 2.4 : 0;
+        if (c.sheen) c.sheen.opacity = o.night ? 0.05 : 0.2;
+        // chi guida guarda verso la curva; dopo un urto si guarda intorno
+        const nk = c.driver && c.driver.userData.neck;
+        if (nk) {
+          const want = o.crashed ? Math.sin(performance.now() / 900) * 0.8 : steer * 1.4;
+          nk.rotation.y += (want - nk.rotation.y) * Math.min(1, 4 * dt);
+        }
       },
     };
   }
@@ -241,11 +353,47 @@
     }
     // numero di linea
     const line = String(1 + Math.floor(Math.random() * 99));
-    const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 0.32), new THREE.MeshBasicMaterial({ map: textTex(`${line}  CENTRO`, "#111111", "#ffb000", 512, 96) }));
+    const signMat = new THREE.MeshBasicMaterial({ map: textTex(`${line}  CENTRO`, "#111111", "#ffb000", 512, 96) });
+    const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 0.32), signMat);
     sign.position.set(0, 2.78, L / 2 + 0.03);
     root.add(sign);
+    // numero di linea anche dietro
+    const signB = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 0.26), new THREE.MeshBasicMaterial({ map: textTex(line, "#111111", "#ffb000", 256, 64) }));
+    signB.position.set(0, 2.78, -L / 2 - 0.03);
+    signB.rotation.y = Math.PI;
+    root.add(signB);
+    // montanti tra i finestrini, in tinta
+    for (let i = 0; i < 9; i++) {
+      const z = -L / 2 + 1.0 + i * 1.25;
+      for (const sx of [1, -1]) {
+        // a destra niente montanti sopra le porte
+        if (sx > 0 && [L / 2 - 1.2, 0.2, -L / 2 + 2].some((dz) => Math.abs(dz - z) < 0.7)) continue;
+        const post = box(0.03, 0.9, 0.1, paint);
+        post.position.set(sx * (W / 2 + 0.02), 2.1, z);
+        root.add(post);
+      }
+    }
+    // specchi «a orecchio» davanti, passaruota scuri, griglia del motore dietro
+    for (const sx of [1, -1]) {
+      const arm = box(0.04, 0.04, 0.5, mat(0x1d1d1d));
+      arm.position.set(sx * (W / 2 + 0.05), 2.6, L / 2 + 0.2);
+      const mir = box(0.08, 0.42, 0.18, mat(0x1d1d1d));
+      mir.position.set(sx * (W / 2 + 0.08), 2.35, L / 2 + 0.42);
+      root.add(arm, mir);
+      for (const z of [3.8, -3.6]) {
+        const arch = box(0.04, 0.12, 1.3, mat(0x1d1d1d));
+        arch.position.set(sx * (W / 2 + 0.01), 1.08, z);
+        root.add(arch);
+      }
+    }
+    for (let i = 0; i < 4; i++) {
+      const slat = box(1.6, 0.05, 0.03, mat(0x2a2a2a));
+      slat.position.set(0, 0.95 + i * 0.12, -L / 2 - 0.015);
+      root.add(slat);
+    }
     const wheels = wheelsAt(root, [[W / 2 - 0.15, 3.8], [-W / 2 + 0.15, 3.8], [W / 2 - 0.15, -3.6], [-W / 2 + 0.15, -3.6]], 0.5, 0.35);
     const lights = vehicleLights(root, W, L, 0.75);
+    fuse(root, new Set(wheels));
     return {
       root, length: L, width: W,
       anim(dt, speed, opts) {
@@ -274,18 +422,44 @@
     joint.position.y = 1.7;
     const pBase = box(0.6, 0.15, 0.8, mat(0x333333));
     pBase.position.set(0, 3.1, 4);
-    const panto = box(0.06, 1.2, 0.06, mat(0x333333));
-    panto.position.set(0, 3.7, 4);
-    panto.rotation.x = 0.6;
-    const shoe = box(1.4, 0.05, 0.1, mat(0x333333));
+    // pantografo a braccio singolo: braccio basso indietro, braccio alto in
+    // avanti fino allo strisciante sul filo
+    const iron = mat(0x333333);
+    const seg = (y1, z1, y2, z2, t) => {
+      const l = Math.hypot(y2 - y1, z2 - z1);
+      const m = box(t, l, t, iron);
+      m.position.set(0, (y1 + y2) / 2, (z1 + z2) / 2);
+      m.rotation.x = Math.atan2(z2 - z1, y2 - y1);
+      root.add(m);
+    };
+    seg(3.18, 4.3, 3.75, 3.35, 0.07);
+    seg(3.75, 3.35, 4.2, 4.35, 0.05);
+    seg(3.18, 4.1, 3.6, 3.5, 0.03); // tirante
+    const shoe = box(1.4, 0.05, 0.1, iron);
     shoe.position.set(0, 4.2, 4.35);
-    root.add(joint, pBase, panto, shoe, shadow(W + 0.3, L + 0.4));
+    const horns = box(1.6, 0.03, 0.03, iron);
+    horns.position.set(0, 4.17, 4.35);
+    root.add(joint, pBase, shoe, horns, shadow(W + 0.3, L + 0.4));
+    // porte sul lato destro, con il vetro
+    for (const z of [L / 2 - 2.5, L / 4 - 2, -L / 4 + 2, -L / 2 + 2.5]) {
+      const door = box(0.04, 2.1, 1.3, mat(0x2a2f36, { shininess: 90 }));
+      door.position.set(W / 2 + 0.01, 1.55, z);
+      const split = box(0.05, 2.1, 0.03, mat(0x111111));
+      split.position.set(W / 2 + 0.015, 1.55, z);
+      root.add(door, split);
+    }
     const line = String(1 + Math.floor(Math.random() * 33));
     const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 0.3), new THREE.MeshBasicMaterial({ map: textTex(line, "#111111", "#ffb000", 256, 64) }));
-    sign.position.set(0, 2.85, L / 2 - 0.15);
+    sign.position.set(0, 2.85, L / 2 + 0.02); // sulla faccia davanti, non dentro la cassa
     root.add(sign);
+    // il numero si legge anche da dietro
+    const signB = new THREE.Mesh(sign.geometry, sign.material);
+    signB.position.set(0, 2.85, -L / 2 - 0.02);
+    signB.rotation.y = Math.PI;
+    root.add(signB);
     const wheels = wheelsAt(root, [[W / 2 - 0.2, 9], [-W / 2 + 0.2, 9], [W / 2 - 0.2, -9], [-W / 2 + 0.2, -9], [W / 2 - 0.2, 0.9], [-W / 2 + 0.2, 0.9]], 0.35, 0.2);
     const lights = vehicleLights(root, W, L, 0.9);
+    fuse(root, new Set(wheels));
     return {
       root, length: L, width: W,
       anim(dt, speed, opts) {
@@ -299,61 +473,131 @@
   const PANTS = [0x2b2f3a, 0x3a4b6b, 0x1d1d1d, 0x5a4a3a, 0x7a7d82, 0x23324f];
   const SKIN = [0xf1c9a5, 0xe0ac86, 0xc58c63, 0x8d5a3b];
   const HAIR = [0x2a1d14, 0x5a3b22, 0x111111, 0xb8945a, 0x8a8a8a, 0x7a2e1a];
+  const GREY_HAIR = [0x9a9a9a, 0xc4c4c4, 0xe6e6e2];
   const SHOES = [0x1a1a1a, 0xf2f2f2, 0x5a3b22, 0x2f5d9f, 0xb03030];
+  const JACKETS = [0x2b2b2b, 0x5a4a3a, 0x23324f, 0x6b2f2f, 0x3f5a3a, 0x8a7a62, 0x1d1d1d, 0x9a948a];
+  const SKIRTS = [0x23324f, 0x1d1d1d, 0x7a2e3a, 0x5a4a3a, 0x2f5d9f, 0x3f5a3a];
+  const CAPS = [0x1d1d1d, 0x9f2f3a, 0x2f5d9f, 0xe8e8e8, 0x2f8f5a];
 
-  // Persona: altezza e corporatura diverse, capelli, scarpe, a volte borsa o
-  // zaino. Si muove con anche, ginocchia e gomiti; corre a busto in avanti;
-  // gira la testa verso ciò che guarda; cade e si rialza; si siede; esulta;
-  // con la pioggia apre l'ombrello.
+  // Persona: altezza e corporatura diverse, capelli (corti, lunghi, coda,
+  // calvi, berretto), barba, giacca aperta o maniche lunghe, gonna, scarpe,
+  // a volte borsa o zaino; qualche anziano curvo col bastone. Si muove con
+  // anche, ginocchia e gomiti, ognuno col suo passo e il suo modo di
+  // muovere le braccia; il busto si piega in avanti attorno alle anche
+  // quando corre e gira in senso opposto alle gambe, la testa resta ferma e
+  // guarda ciò che le interessa (da fermo si guarda intorno). Cade e si
+  // rialza; si siede; esulta; con la pioggia apre l'ombrello.
+  // o.rider (o o.height dato): chi sta in sella, senza bastone, gonna e borsa.
   function person(opts) {
     const o = opts || {};
     const pick = (l) => l[Math.floor(Math.random() * l.length)];
+    const rider = !!o.rider || o.height !== undefined;
+    const elder = !rider && !o.helmet && !o.shirt && Math.random() < 0.12;
     const root = new THREE.Group();
     const scaleG = new THREE.Group(); // altezza e corporatura
     root.add(scaleG);
-    const h = o.height || 0.92 + Math.random() * 0.16;
+    const h = o.height || (elder ? 0.9 + Math.random() * 0.08 : 0.92 + Math.random() * 0.16);
     const wide = o.wide || 0.9 + Math.random() * 0.25;
     scaleG.scale.set(wide, h, Math.min(1.1, wide));
     const hips = new THREE.Group(); // anche: oscillano a ogni passo
     hips.position.y = 0.88;
     scaleG.add(hips);
-    const bodyG = new THREE.Group(); // busto, testa e braccia
-    bodyG.position.y = -0.88;
+    // busto: perno sulle anche, così si piega e si torce dal punto giusto
+    const bodyG = new THREE.Group();
     hips.add(bodyG);
+    const inner = new THREE.Group(); // busto, testa e braccia
+    inner.position.y = -0.88;
+    bodyG.add(inner);
+
+    const skinC = pick(SKIN);
+    const hairC = elder ? pick(GREY_HAIR) : pick(HAIR);
+    const r = Math.random();
+    const style = o.helmet ? "casco" : elder ? (r < 0.45 ? "calvo" : "corti") : r < 0.36 ? "corti" : r < 0.56 ? "lunghi" : r < 0.7 ? "coda" : r < 0.8 ? "calvo" : "berretto";
+    const longish = style === "lunghi" || style === "coda";
+    const skirt = !rider && !o.pants && longish && Math.random() < 0.4;
+    const jacket = !o.shirt && Math.random() < 0.28;
+    const sleeves = jacket || o.gloves || Math.random() < 0.3;
+
     const shirt = mat(o.shirt || pick(SHIRTS));
+    const jacketM = jacket ? mat(pick(JACKETS)) : shirt;
     const pants = mat(o.pants || pick(PANTS));
-    const skin = mat(pick(SKIN));
+    const skin = mat(skinC);
     const shoes = mat(pick(SHOES));
-    const torso = box(0.42, 0.62, 0.24, shirt);
+    const hairM = mat(hairC);
+    const torso = box(0.42, 0.62, 0.24, jacketM);
     torso.position.y = 1.18;
+    inner.add(torso);
+    if (jacket) {
+      // giacca aperta: si vede la maglia davanti
+      const front = box(0.13, 0.6, 0.012, shirt);
+      front.position.set(0, 1.18, 0.124);
+      inner.add(front);
+    }
     const neck = new THREE.Group();
     neck.position.y = 1.5;
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 10), skin);
+    const head = new THREE.Mesh(sphereGeo(0.13, 12, 10), skin);
     head.position.y = 0.12;
     neck.add(head);
-    if (!o.helmet) {
-      const hair = new THREE.Mesh(new THREE.SphereGeometry(0.135, 12, 10, 0, Math.PI * 2, 0, Math.PI * (0.45 + Math.random() * 0.15)), mat(pick(HAIR)));
+    if (style === "corti" || style === "lunghi" || style === "coda") {
+      const hair = new THREE.Mesh(sphereGeo(0.135, 12, 10, Math.PI * (0.45 + Math.random() * 0.15)), hairM);
       hair.position.y = 0.13;
       hair.rotation.x = -0.25;
       neck.add(hair);
+      if (style === "lunghi") {
+        const back = box(0.25, 0.3, 0.09, hairM);
+        back.position.set(0, 0.0, -0.08);
+        neck.add(back);
+      } else if (style === "coda") {
+        const tail = box(0.07, 0.22, 0.07, hairM);
+        tail.position.set(0, 0.06, -0.15);
+        tail.rotation.x = 0.45;
+        neck.add(tail);
+      }
+    } else if (style === "calvo") {
+      // corona di capelli dietro e ai lati
+      const crown = box(0.25, 0.07, 0.12, hairM);
+      crown.position.set(0, 0.1, -0.07);
+      neck.add(crown);
+    } else if (style === "berretto") {
+      const capM = mat(pick(CAPS));
+      const cap = new THREE.Mesh(sphereGeo(0.138, 12, 8, Math.PI * 0.5), capM);
+      cap.position.y = 0.13;
+      const visor = box(0.18, 0.02, 0.12, capM);
+      visor.position.set(0, 0.15, 0.15);
+      neck.add(cap, visor);
     }
-    bodyG.add(torso, neck);
+    if (!longish && Math.random() < 0.18) {
+      const beard = box(0.2, 0.09, 0.08, hairM);
+      beard.position.set(0, 0.04, 0.075);
+      neck.add(beard);
+    }
+    inner.add(neck);
     // borsa o zaino
-    const extra = Math.random();
-    if (extra < 0.2) {
+    const extra = rider ? 1 : Math.random();
+    if (extra < 0.2 && !elder) {
       const pack = box(0.32, 0.38, 0.14, mat(pick([0x2b2f3a, 0x9f2f3a, 0x2f5d9f, 0x3a3a3a])));
       pack.position.set(0, 1.2, -0.19);
-      bodyG.add(pack);
+      inner.add(pack);
+    }
+    // gonna: sulle anche, ondeggia con loro; gambe con le calze o nude
+    const legM = skirt ? (Math.random() < 0.5 ? mat(0x26262a) : skin) : pants;
+    if (skirt) {
+      const sk = new THREE.Mesh(
+        cachedGeo("gonna", () => new THREE.CylinderGeometry(0.2, 0.27, 0.36, 10, 1, true)),
+        mat(pick(SKIRTS), { side: THREE.DoubleSide })
+      );
+      sk.position.y = -0.13;
+      hips.add(sk);
     }
     const legs = [];
     for (const x of [-0.11, 0.11]) {
       const hip = new THREE.Group();
       hip.position.set(x, 0, 0);
-      const thigh = box(0.15, 0.44, 0.17, pants);
+      const thigh = box(0.15, 0.44, 0.17, legM);
       thigh.position.y = -0.22;
       const knee = new THREE.Group();
       knee.position.y = -0.44;
-      const shin = box(0.13, 0.42, 0.15, pants);
+      const shin = box(0.13, 0.42, 0.15, legM);
       shin.position.y = -0.21;
       const foot = box(0.12, 0.07, 0.25, shoes);
       foot.position.set(0, -0.41, 0.05);
@@ -364,48 +608,67 @@
     }
     const arms = [];
     const elbows = [];
+    const handM = o.gloves ? mat(0xffffff) : skin;
     for (const x of [-0.28, 0.28]) {
       const g = new THREE.Group();
       g.position.set(x, 1.46, 0);
-      const upper = box(0.11, 0.3, 0.12, shirt);
+      const upper = box(0.11, 0.3, 0.12, jacketM);
       upper.position.y = -0.15;
       const elbow = new THREE.Group();
       elbow.position.y = -0.3;
-      const fore = box(0.1, 0.28, 0.11, o.gloves ? mat(0xffffff) : skin);
-      fore.position.y = -0.14;
-      elbow.add(fore);
+      const fore = box(0.1, 0.27, 0.11, sleeves ? jacketM : skin);
+      fore.position.y = -0.135;
+      const hand = box(0.08, 0.09, 0.075, handM);
+      hand.position.y = -0.31;
+      elbow.add(fore, hand);
       g.add(upper, elbow);
-      bodyG.add(g);
+      inner.add(g);
       arms.push(g);
       elbows.push(elbow);
     }
     // borsa a mano (braccio sinistro)
-    if (extra >= 0.2 && extra < 0.35) {
+    if (extra >= 0.2 && extra < 0.35 && !elder) {
       const bag = box(0.08, 0.26, 0.3, mat(pick([0x5a3b22, 0x111111, 0x8a2a3a])));
-      bag.position.set(0, -0.36, 0);
+      bag.position.set(0, -0.42, 0);
       elbows[0].add(bag);
+    }
+    // anziano: bastone nella mano sinistra
+    if (elder) {
+      const stick = box(0.025, 0.86, 0.025, mat(0x5a3b22));
+      stick.position.set(0, -0.74, 0.02);
+      elbows[0].add(stick);
     }
     root.add(shadow(0.6, 0.5));
     if (o.helmet) {
-      const hm = new THREE.Mesh(new THREE.SphereGeometry(0.16, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.6), mat(o.helmetColor || 0xffffff, { shininess: 80 }));
+      const hm = new THREE.Mesh(sphereGeo(0.16, 14, 10, Math.PI * 0.6), mat(o.helmetColor || 0xffffff, { shininess: 80 }));
       hm.position.y = 0.14;
       neck.add(hm);
     }
     // ombrello (si apre con la pioggia)
     const umbrella = new THREE.Group();
-    const canopy = new THREE.Mesh(new THREE.ConeGeometry(0.55, 0.25, 10, 1, true), mat(pick([0x1d1d1d, 0x9f2f3a, 0x2f5d9f, 0x2f8f5a]), { side: THREE.DoubleSide }));
+    const canopy = new THREE.Mesh(
+      cachedGeo("ombrello", () => new THREE.ConeGeometry(0.55, 0.25, 10, 1, true)),
+      mat(pick([0x1d1d1d, 0x9f2f3a, 0x2f5d9f, 0x2f8f5a]), { side: THREE.DoubleSide })
+    );
     canopy.position.y = 0.62;
-    const stick = box(0.02, 0.62, 0.02, mat(0x222222));
-    stick.position.y = 0.31;
-    umbrella.add(canopy, stick);
+    const stickU = box(0.02, 0.62, 0.02, mat(0x222222));
+    stickU.position.y = 0.31;
+    umbrella.add(canopy, stickU);
     umbrella.position.set(0, -0.3, 0.05);
     umbrella.visible = false;
     elbows[1].add(umbrella);
 
+    // modo di camminare personale
+    const gait = elder ? 0.74 : 0.9 + Math.random() * 0.22; // lunghezza del passo
+    const armSwing = elder ? 0.45 : 0.7 + Math.random() * 0.5;
+    const bounce = elder ? 0.4 : 0.6 + Math.random() * 0.8;
+    const slouch = elder ? 0.24 : (Math.random() - 0.3) * 0.06; // busto in avanti
     let phase = Math.random() * 6;
     let speedS = 0; // velocità smorzata: passaggi dolci tra fermo e cammino
     let idleT = Math.random() * 10;
     let look = 0;
+    let idleLook = 0; // dove guarda da fermo, senza niente di speciale
+    let idleLookT = 1 + Math.random() * 3;
     let fallT = -1;
     let state = {};
     return {
@@ -414,6 +677,9 @@
       elbows,
       legs,
       neck,
+      hips,
+      upper: bodyG,
+      height: h,
       // st: { look: angolo testa (rad), run, sit, cheer, rain, wait, fall }
       anim(dt, speed, st) {
         state = st || {};
@@ -431,6 +697,7 @@
           const k = fallT < 1.2 ? 1 : Math.max(0, 1 - (fallT - 1.2) / 1.5);
           hips.rotation.x = -k * 1.4;
           hips.position.y = 0.88 - k * 0.62;
+          bodyG.rotation.set(0, 0, 0);
           for (const l of legs) {
             l.hip.rotation.x = k * 1.2;
             l.knee.rotation.x = k * 0.3;
@@ -441,34 +708,37 @@
         }
         hips.rotation.x = 0;
         hips.position.y = 0.88;
+        hips.position.x = 0;
         if (state.sit) {
           for (const l of legs) {
             l.hip.rotation.x = -1.5;
             l.knee.rotation.x = 1.5;
           }
           hips.position.y = 0.48;
-          arms[0].rotation.x = -0.4;
-          arms[1].rotation.x = -0.4;
+          arms[0].rotation.set(-0.4, 0, 0);
+          arms[1].rotation.set(-0.4, 0, 0);
           elbows[0].rotation.x = -0.6;
           elbows[1].rotation.x = -0.6;
-          bodyG.rotation.y = 0;
+          bodyG.rotation.set(-0.06 + slouch * 0.5, 0, 0);
+          neck.rotation.x = 0;
           neck.rotation.y += ((state.look || 0) - neck.rotation.y) * Math.min(1, dt * 3);
           return;
         }
         // passo proporzionale alla velocità (niente piedi che scivolano)
-        const stride = state.run ? 1.6 : 1.05;
+        const stride = (state.run ? 1.6 : 1.05) * gait;
         phase += (dt * sp * Math.PI) / stride;
-        const amp = Math.min(state.run ? 0.95 : 0.6, sp * (state.run ? 0.28 : 0.38));
+        const amp = Math.min(state.run ? 0.95 : 0.6, sp * (state.run ? 0.28 : 0.38)) * (elder ? 0.75 : 1);
         const sw = amp * Math.sin(phase);
         legs[0].hip.rotation.x = sw;
         legs[1].hip.rotation.x = -sw;
         legs[0].knee.rotation.x = amp * (state.run ? 1.6 : 1.1) * Math.max(0, Math.sin(phase - 1.2));
         legs[1].knee.rotation.x = amp * (state.run ? 1.6 : 1.1) * Math.max(0, -Math.sin(phase - 1.2));
-        // anche che ondeggiano, busto che sale e scende
+        // anche che ondeggiano, busto che sale e scende e si torce al
+        // contrario delle gambe; in corsa si piega in avanti dalle anche
         hips.rotation.z = Math.sin(phase) * amp * 0.08;
-        hips.position.y = 0.88 + amp * 0.05 * Math.abs(Math.cos(phase));
-        bodyG.rotation.y = sw * 0.12;
-        bodyG.rotation.x = state.run ? -0.25 : -0.03 * sp;
+        hips.position.y = 0.88 + amp * 0.05 * bounce * Math.abs(Math.cos(phase));
+        bodyG.rotation.y = -sw * 0.14;
+        bodyG.rotation.x = slouch + (state.run ? 0.28 : 0.03 * Math.min(2, sp));
         if (state.cheer) {
           // braccia alzate che si agitano
           const w = Math.sin(performance.now() / 120) * 0.3;
@@ -477,25 +747,42 @@
           elbows[0].rotation.x = 0;
           elbows[1].rotation.x = 0;
         } else if (!state.phone) {
-          arms[0].rotation.set(-sw * (state.run ? 1.2 : 0.8), 0, 0);
-          arms[1].rotation.set(umbrella.visible ? -0.6 : sw * (state.run ? 1.2 : 0.8), 0, 0);
-          elbows[0].rotation.x = state.run ? -1.6 : -0.25 - amp * 0.4 * Math.max(0, -Math.sin(phase));
+          const k = state.run ? 1.2 : 0.8 * armSwing;
+          // braccia un filo staccate dal corpo, oscillano al contrario delle gambe
+          if (elder) arms[0].rotation.set(-0.18 - sw * 0.25, 0, -0.06); // bastone avanti
+          else arms[0].rotation.set(-sw * k, 0, -0.05);
+          arms[1].rotation.set(umbrella.visible ? -0.6 : sw * k, 0, 0.05);
+          elbows[0].rotation.x = state.run ? -1.6 : elder ? -0.15 : -0.25 - amp * 0.4 * Math.max(0, -Math.sin(phase));
           elbows[1].rotation.x = umbrella.visible ? -1.3 : state.run ? -1.6 : -0.25 - amp * 0.4 * Math.max(0, Math.sin(phase));
         }
-        // fermo: respira e sposta il peso; ogni tanto guarda l'orologio
+        // fermo: respira, sposta il peso da un piede all'altro; ogni tanto
+        // guarda l'orologio o si guarda intorno
+        let want = state.look || 0;
         if (sp < 0.15) {
           idleT += dt;
           hips.rotation.z = Math.sin(idleT * 0.5) * 0.04;
+          hips.position.x = Math.sin(idleT * 0.5) * 0.02;
           torso.scale.y = 1 + Math.sin(idleT * 1.8) * 0.012;
-          if (state.wait && !state.phone && !umbrella.visible && Math.sin(idleT * 0.3) > 0.85) {
+          if (state.wait && !state.phone && !umbrella.visible && !elder && Math.sin(idleT * 0.3) > 0.85) {
             arms[0].rotation.x = -1.2;
             elbows[0].rotation.x = -1.4;
           }
+          idleLookT -= dt;
+          if (idleLookT <= 0) {
+            idleLook = Math.random() < 0.45 ? 0 : (Math.random() - 0.5) * 1.6;
+            idleLookT = 1.5 + Math.random() * 3;
+          }
+          if (!state.look) want = idleLook;
+        } else {
+          torso.scale.y = 1;
         }
-        // la testa si gira verso ciò che guarda (auto vicina, clacson)
-        const want = Math.max(-1.1, Math.min(1.1, state.look || 0));
+        // la testa si gira verso ciò che guarda (auto vicina, clacson) e
+        // compensa la torsione del busto: resta ferma mentre cammina
+        want = Math.max(-1.1, Math.min(1.1, want));
         look += (want - look) * Math.min(1, dt * 4);
-        neck.rotation.y = look;
+        neck.rotation.y = look - bodyG.rotation.y * 0.8;
+        // piccolo cenno a ogni passo; chi è curvo alza la testa
+        neck.rotation.x = -bodyG.rotation.x * 0.7 + Math.sin(phase * 2) * amp * 0.03;
       },
       // al telefono (testimone che chiama)
       phone(on) {
@@ -507,8 +794,34 @@
     };
   }
 
-  // Bicicletta (telaio a diamante, manubrio, sella, pedali e corona) o
-  // motorino del fattorino. Chi pedala spinge davvero i pedali, si alza in
+  // Gamba o braccio a due segmenti (lunghezze a, b) che raggiunge un punto:
+  // dy, dz dal giunto, nel suo riferimento (giù = −y, avanti = +z).
+  // Restituisce [angolo del giunto alto, piega del giunto basso]; bend = +1
+  // per il ginocchio (avanti) e −1 per il gomito (indietro).
+  function reach2(dy, dz, a, b, bend) {
+    const d = Math.max(Math.abs(a - b) + 0.01, Math.min(a + b - 0.001, Math.hypot(dy, dz)));
+    const alpha = Math.atan2(-dz, -dy); // direzione del bersaglio
+    const beta = Math.acos(Math.max(-1, Math.min(1, (a * a + d * d - b * b) / (2 * a * d))));
+    const k = Math.acos(Math.max(-1, Math.min(1, (a * a + b * b - d * d) / (2 * a * b))));
+    return [alpha - bend * beta, bend * (Math.PI - k)];
+  }
+
+  // Luci di bici e motorini: materiali condivisi, accesi col buio.
+  let bikeLights = null;
+  function bikeLightMats() {
+    if (!bikeLights) {
+      bikeLights = {
+        front: new THREE.MeshPhongMaterial({ color: 0xfff6d8, emissive: 0xfff0b0, emissiveIntensity: 0.2 }),
+        rear: new THREE.MeshPhongMaterial({ color: 0xb01010, emissive: 0xff1a10, emissiveIntensity: 0.2 }),
+      };
+    }
+    return bikeLights;
+  }
+
+  // Bicicletta (telaio a diamante, manubrio, sella, pedali e corona,
+  // parafanghi, catena, luci) o motorino del fattorino (parabrezza,
+  // specchietti, faro). Chi pedala ha i piedi sui pedali (che restano
+  // orizzontali) e le mani sul manubrio, calcolati a ogni passo; si alza in
   // partenza, mette un piede a terra da fermo; la bici si piega in curva e
   // ondeggia piano; il manubrio sterza; se urtata cade.
   function bike(rider, delivery) {
@@ -518,8 +831,9 @@
     const frameMat = mat(delivery ? 0x222222 : [0x2f6fb0, 0xb03030, 0x2f8f5a, 0x222222, 0xd9a400][Math.floor(Math.random() * 5)], { shininess: 60 });
     const tire = mat(0x111111);
     const R = delivery ? 0.26 : 0.34;
-    const wGeo = new THREE.TorusGeometry(R, delivery ? 0.06 : 0.035, 6, 20);
+    const wGeo = cachedGeo("ruotaBici" + R, () => new THREE.TorusGeometry(R, delivery ? 0.06 : 0.035, 6, 20));
     const spokeMat = mat(0xb8bcc2);
+    const lm = bikeLightMats();
     function wheel(z) {
       const g = new THREE.Group();
       g.position.set(0, R + 0.02, z);
@@ -531,7 +845,7 @@
         sp.rotation.x = (i * Math.PI) / (delivery ? 3 : 6);
         g.add(sp);
       }
-      return g;
+      return fuse(g, new Set([t]));
     }
     const wF = wheel(0.55);
     const wR = wheel(-0.55);
@@ -539,15 +853,32 @@
     fork.position.set(0, 0, 0.5);
     wF.position.z = 0.05;
     fork.add(wF);
+    const barsZ = delivery ? -0.12 : 0; // manubrio del motorino più arretrato
     const bars = box(0.55, 0.03, 0.03, mat(0x222222));
-    bars.position.set(0, 1.02, 0);
+    bars.position.set(0, 1.02, barsZ);
     const stem = box(0.03, 0.62, 0.03, frameMat);
     stem.position.set(0, 0.7, 0.02);
     stem.rotation.x = 0.2;
-    fork.add(bars, stem);
-    leanG.add(fork, wR);
+    // faro sul manubrio
+    const lamp = box(0.07, 0.06, 0.05, lm.front);
+    lamp.position.set(0, 0.96, barsZ + 0.06);
+    fork.add(bars, stem, lamp);
+    // parafanghi: mezzo anello sopra le ruote
+    const guardGeo = cachedGeo("parafango" + R, () => new THREE.TorusGeometry(R + 0.05, 0.02, 4, 10, Math.PI * 0.7));
+    const guardMat = mat(delivery ? 0x2a2a2a : 0x3a3d42, { shininess: 60 });
+    const gF = new THREE.Mesh(guardGeo, guardMat);
+    gF.rotation.set(0, Math.PI / 2, Math.PI * 0.15);
+    gF.position.set(0, R + 0.02, 0.05);
+    fork.add(gF);
+    const gR = new THREE.Mesh(guardGeo, guardMat);
+    gR.rotation.set(0, Math.PI / 2, Math.PI * 0.15);
+    gR.position.set(0, R + 0.02, -0.55);
+    leanG.add(fork, wR, gR);
+    // fanale dietro (catarifrangente rosso, acceso col buio)
+    const rear = box(0.08, 0.05, 0.03, lm.rear);
+    leanG.add(rear);
     if (delivery) {
-      // motorino: scocca, pedana, bauletto
+      // motorino: scocca, pedana, bauletto, parabrezza e specchietti
       const bodyM = box(0.4, 0.4, 1.0, mat(0x2a2a2a, { shininess: 60 }));
       bodyM.position.set(0, 0.5, -0.05);
       const board = box(0.36, 0.05, 0.5, mat(0x222222));
@@ -556,30 +887,52 @@
       crate.position.set(0, 1.25, -0.5);
       const seat = box(0.28, 0.08, 0.55, mat(0x111111));
       seat.position.set(0, 0.78, -0.25);
-      leanG.add(bodyM, board, crate, seat);
+      const shield = box(0.38, 0.55, 0.05, mat(0x2a2a2a, { shininess: 60 }));
+      shield.position.set(0, 0.62, 0.42);
+      shield.rotation.x = -0.25;
+      leanG.add(bodyM, board, crate, seat, shield);
+      const screen = box(0.36, 0.3, 0.015, mat(0xbfd6e6, { transparent: true, opacity: 0.45, shininess: 120 }));
+      screen.position.set(0, 1.2, barsZ + 0.08);
+      screen.rotation.x = -0.35;
+      fork.add(screen);
+      for (const sx of [1, -1]) {
+        const mir = box(0.08, 0.05, 0.02, mat(0x111111));
+        mir.position.set(sx * 0.3, 1.16, barsZ - 0.02);
+        const st = box(0.012, 0.13, 0.012, mat(0x111111));
+        st.position.set(sx * 0.27, 1.09, barsZ - 0.01);
+        fork.add(mir, st);
+      }
+      rear.position.set(0, 1.02, -0.74);
     } else {
       // telaio a diamante
-      const tube = (x1, y1, z1, x2, y2, z2) => {
+      const tube = (x1, y1, z1, x2, y2, z2, t) => {
         const l = Math.hypot(x2 - x1, y2 - y1, z2 - z1);
-        const m = box(0.035, l, 0.035, frameMat);
+        const m = box(t || 0.035, l, t || 0.035, frameMat);
         m.position.set((x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2);
         m.rotation.x = Math.atan2(z2 - z1, y2 - y1);
         leanG.add(m);
+        return m;
       };
       tube(0, 0.42, 0, 0, 0.86, -0.12); // tubo sella
       tube(0, 0.86, -0.12, 0, 0.88, 0.45); // tubo orizzontale
       tube(0, 0.42, 0, 0, 0.85, 0.45); // tubo obliquo
       tube(0, 0.42, 0, 0, 0.36, -0.55); // foderi bassi
       tube(0, 0.86, -0.12, 0, 0.36, -0.55); // foderi alti
+      // catena sul lato destro, dalla corona al pignone
+      const chain = box(0.012, 0.02, 0.56, mat(0x2a2a2a));
+      chain.position.set(0.06, 0.39, -0.275);
+      chain.rotation.x = Math.atan2(-0.06, 0.55);
+      leanG.add(chain);
       const seat = box(0.14, 0.05, 0.26, mat(0x111111));
       seat.position.set(0, 0.95, -0.15);
       leanG.add(seat);
+      rear.position.set(0, 0.84, -0.3);
     }
-    // pedivelle e corona
+    // pedivelle e corona; i pedali girano al contrario e restano piatti
     const crank = new THREE.Group();
     crank.position.set(0, 0.42, 0);
     if (!delivery) {
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.012, 5, 16), mat(0x888888));
+      const ring = new THREE.Mesh(cachedGeo("corona", () => new THREE.TorusGeometry(0.1, 0.012, 5, 16)), mat(0x888888));
       ring.rotation.y = Math.PI / 2;
       crank.add(ring);
     }
@@ -587,29 +940,51 @@
     for (const s of [1, -1]) {
       const arm = box(0.02, 0.17, 0.02, mat(0x555555));
       arm.position.set(s * 0.09, s * -0.085, 0);
-      const ped = box(0.1, 0.02, 0.06, mat(0x222222));
-      ped.position.set(s * 0.13, s * -0.17, 0);
-      crank.add(arm, ped);
-      pedals.push(s);
+      const holder = new THREE.Group();
+      holder.position.set(s * 0.13, s * -0.17, 0);
+      const ped = box(0.1, 0.02, 0.08, mat(0x222222));
+      holder.add(ped);
+      crank.add(arm, holder);
+      pedals.push(holder);
     }
     leanG.add(crank);
+    fuse(leanG);
+    fuse(fork);
     root.add(shadow(0.5, 1.6));
 
     // chi guida
-    const p = person({ shirt: delivery ? 0x19a974 : undefined, helmet: delivery || Math.random() < 0.4, helmetColor: delivery ? 0x19a974 : [0xffffff, 0xd01818, 0x222222][Math.floor(Math.random() * 3)], height: 1 });
-    p.root.position.set(0, delivery ? -0.1 : 0.04, delivery ? -0.2 : -0.18);
+    const p = person({ shirt: delivery ? 0x19a974 : undefined, helmet: delivery || Math.random() < 0.4, helmetColor: delivery ? 0x19a974 : [0xffffff, 0xd01818, 0x222222][Math.floor(Math.random() * 3)], height: 1, rider: true });
     leanG.add(p.root);
-    // busto chino in avanti, braccia al manubrio
-    const torsoTilt = delivery ? 0.15 : 0.45;
+    // busto chino in avanti (perno ai piedi del corpo), anche sulla sella
+    const torsoTilt = delivery ? 0.3 : 0.45;
+    const sz = p.root.children[0] ? p.root.children[0].scale : { x: 1, y: 1, z: 1 };
     let phase = 0;
     let lean = 0;
     let wob = Math.random() * 6;
     let fallen = 0;
+    let steerS = 0;
+    // Porta un punto della bici (leanG) nel riferimento di chi guida, a partire
+    // da un giunto che nel corpo sta a (jy, jz) sopra i piedi; restituisce
+    // lo scarto [dy, dz] del punto dal giunto, già diviso per le proporzioni.
+    function toBody(ty, tz, jy, jz, tilt, rootY, rootZ) {
+      const c = Math.cos(tilt);
+      const s = Math.sin(tilt);
+      // giunto nel riferimento della bici
+      const wy = rootY + jy * c - jz * s;
+      const wz = rootZ + jy * s + jz * c;
+      const dy = ty - wy;
+      const dz = tz - wz;
+      // ruota al contrario dell'inclinazione del corpo
+      return [(dy * c + dz * s) / sz.y, (-dy * s + dz * c) / sz.z];
+    }
     return {
       root,
-      // st: { lean (rad, + destra), steer (rad), fallen }
+      // st: { lean (rad, + destra), steer (rad), fallen, accel, night, look }
       anim(dt, speed, st) {
         const s = st || {};
+        const lit = s.night ? 2.2 : 0.2;
+        lm.front.emissiveIntensity = lit;
+        lm.rear.emissiveIntensity = lit;
         if (s.fallen) {
           fallen = Math.min(1, fallen + dt * 3);
           leanG.rotation.z = fallen * 1.45;
@@ -623,38 +998,56 @@
         const wobble = speed > 0.3 && speed < 3.5 ? Math.sin(wob) * 0.05 * (3.5 - speed) / 3.5 : 0;
         lean += ((s.lean || 0) - lean) * Math.min(1, dt * 4);
         const footDown = speed < 0.25;
-        leanG.rotation.z = -(lean + wobble) + (footDown ? 0.12 : 0);
-        fork.rotation.y = (s.steer || 0) + wobble * 0.6;
+        leanG.rotation.z = -(lean + wobble) - (footDown ? 0.12 : 0); // da fermo pende sul piede a terra (destro)
+        steerS += ((s.steer || 0) + wobble * 0.6 - steerS) * Math.min(1, dt * 8);
+        fork.rotation.y = steerS;
         wF.rotation.x += (speed / R) * dt;
         wR.rotation.x += (speed / R) * dt;
         // pedalata (bici) o piedi sulla pedana (motorino)
         if (!delivery) phase += (speed / 2.2) * dt * Math.PI * 2;
         crank.rotation.x = phase;
-        // legs: angolo dell'anca e del ginocchio dalla posizione del pedale
+        for (const h of pedals) h.rotation.x = -phase;
         const standing = !delivery && speed > 0.3 && speed < 2.5 && s.accel; // in piedi sui pedali in partenza
-        p.root.position.y = standing ? 0.2 : delivery ? -0.1 : 0.04;
-        p.root.rotation.x = standing ? torsoTilt * 0.6 : torsoTilt;
+        const tilt = standing ? torsoTilt * 1.15 : torsoTilt; // in piedi si sporge sul manubrio
+        // anche appoggiate sulla sella (in piedi: un po' sopra e avanti)
+        const hipY = standing ? 1.06 : delivery ? 0.84 : 0.98;
+        const hipZ = standing ? -0.02 : delivery ? -0.25 : -0.15;
+        const rootY = hipY - 0.88 * Math.cos(tilt);
+        const rootZ = hipZ - 0.88 * Math.sin(tilt);
+        p.root.position.z = rootZ;
+        p.root.position.y = rootY;
+        p.root.rotation.x = tilt;
+        // gambe: il piede segue il pedale (anca 0,88 m sopra i piedi)
         p.legs.forEach((l, i) => {
+          let py;
+          let pz;
           if (delivery) {
-            l.hip.rotation.x = -1.3;
-            l.knee.rotation.x = 1.4;
-            return;
+            py = 0.33; // piedi sulla pedana
+            pz = 0.12;
+          } else if (footDown && i === 1) {
+            py = 0.02; // piede destro a terra
+            pz = -0.05;
+          } else {
+            const a = phase + (i ? Math.PI : 0);
+            py = 0.42 + 0.17 * Math.cos(a); // pedale: y e z nella bici
+            pz = 0.17 * Math.sin(a);
           }
-          if (footDown && i === 1) {
-            // piede destro a terra
-            l.hip.rotation.x = -0.35;
-            l.knee.rotation.x = 0.2;
-            return;
-          }
-          const a = phase + (i ? Math.PI : 0);
-          const up = (1 - Math.cos(a)) / 2; // 0 pedale in alto … 1 in basso
-          l.hip.rotation.x = -1.35 + up * 0.85 + (standing ? 0.4 : 0);
-          l.knee.rotation.x = 1.55 - up * 1.0;
+          const [dy, dz] = toBody(py + 0.04, pz - 0.05, 0.88, 0, tilt, rootY, rootZ);
+          const [hip, knee] = reach2(dy, dz, 0.44, 0.42, 1);
+          l.hip.rotation.x = hip;
+          l.knee.rotation.x = knee;
         });
-        for (const arm of p.arms) arm.rotation.set(-1.15 - torsoTilt * 0.3, 0, 0);
-        for (const e of p.elbows) e.rotation.x = -0.3;
-        p.neck.rotation.y = (s.look || 0) * 0.5;
-        p.neck.rotation.x = -torsoTilt * 0.7; // guarda avanti, non per terra
+        // braccia: le mani sul manubrio, che sterza (spalle 1,46 m sopra i piedi)
+        p.arms.forEach((arm, i) => {
+          const side = i ? 1 : -1;
+          const hz = 0.5 + barsZ * Math.cos(steerS) + Math.sin(steerS) * side * -0.26;
+          const [dy, dz] = toBody(1.02, hz, 1.46, 0, tilt, rootY, rootZ);
+          const [up, el] = reach2(dy, dz, 0.3, 0.33, -1);
+          arm.rotation.set(up, 0, 0);
+          p.elbows[i].rotation.x = el;
+        });
+        p.neck.rotation.y = (s.look || 0) * 0.5 + steerS * 0.6;
+        p.neck.rotation.x = -tilt * 0.8; // guarda avanti, non per terra
       },
     };
   }
@@ -1075,9 +1468,15 @@
     for (const x of [-0.8, 0.8]) {
       const leg = box(0.06, 0.45, 0.45, iron);
       leg.position.set(x, 0.22, -0.02);
-      root.add(leg);
+      // braccioli in ghisa
+      const arm = box(0.06, 0.04, 0.42, iron);
+      arm.position.set(x, 0.66, -0.02);
+      const post = box(0.04, 0.2, 0.04, iron);
+      post.position.set(x, 0.56, 0.16);
+      root.add(leg, arm, post);
     }
     root.add(shadow(1.9, 0.6));
+    fuse(root);
     return { root, radius: 0.5, seat: [0, 0.05] };
   }
 
@@ -1104,6 +1503,17 @@
     const signPole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 2.6, 8), frame);
     signPole.position.set(1.85, 1.3, 0.4);
     root.add(seat, sign, signPole, shadow(3.4, 1.7));
+    // pannello pubblicitario illuminato sul lato e tabella degli orari
+    const ad = new THREE.Mesh(cachedGeo("pubbl", () => new THREE.PlaneGeometry(1.0, 1.7)), adMaterial());
+    ad.position.set(1.47, 1.2, -0.1);
+    ad.rotation.y = Math.PI / 2;
+    const adBack = ad.clone();
+    adBack.position.x = 1.53;
+    adBack.rotation.y = -Math.PI / 2;
+    const table = box(0.4, 0.55, 0.02, mat(0xf4f4f0));
+    table.position.set(-0.9, 1.4, -0.62);
+    root.add(ad, adBack, table);
+    fuse(root);
     return { root, radius: 0.0 };
   }
 
@@ -1114,7 +1524,15 @@
     const p = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.9, 8), mat(IRON));
     p.position.y = 0.45;
     p.position.z = -0.22;
-    root.add(b, p);
+    // bordo e sacco scuro dentro
+    const rim = new THREE.Mesh(cachedGeo("bordoCestino", () => new THREE.TorusGeometry(0.2, 0.018, 5, 14)), mat(IRON));
+    rim.rotation.x = Math.PI / 2;
+    rim.position.y = 0.9;
+    const liner = new THREE.Mesh(cachedGeo("saccoCestino", () => new THREE.CircleGeometry(0.19, 12)), mat(0x111111));
+    liner.rotation.x = -Math.PI / 2;
+    liner.position.y = 0.8;
+    root.add(b, p, rim, liner);
+    fuse(root);
     return { root, radius: 0.22 };
   }
 
@@ -1184,7 +1602,19 @@
     const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.36, 8), red);
     nozzle.rotation.z = Math.PI / 2;
     nozzle.position.y = 0.5;
-    root.add(b, top, nozzle);
+    // tappi delle bocchette, dado in cima, collare alla base
+    for (const sx of [1, -1]) {
+      const capH = box(0.04, 0.11, 0.11, mat(0x8a8f96, { shininess: 60 }));
+      capH.position.set(sx * 0.19, 0.5, 0);
+      root.add(capH);
+    }
+    const nut = box(0.06, 0.06, 0.06, mat(0x8a8f96, { shininess: 60 }));
+    nut.position.y = 0.84;
+    nut.rotation.y = Math.PI / 4;
+    const collar = new THREE.Mesh(cachedGeo("collareIdr", () => new THREE.CylinderGeometry(0.18, 0.18, 0.06, 12)), red);
+    collar.position.y = 0.03;
+    root.add(b, top, nozzle, nut, collar);
+    fuse(root);
     return { root, radius: 0.15 };
   }
 
@@ -1244,6 +1674,7 @@
       root.add(bell, cap);
     });
     root.add(shadow(4.2, 1.5));
+    fuse(root);
     return { root, radius: 0.0 };
   }
 
@@ -1281,6 +1712,7 @@
       mag.position.set(-0.9 + i * 0.36, 1.3, 0.96);
       root.add(mag);
     }
+    fuse(root);
     return { root, radius: 0.0 };
   }
 

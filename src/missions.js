@@ -703,7 +703,7 @@
         return start(id);
       },
       dots() {
-        const out = beaconAt ? [{ x: beaconAt[0], y: beaconAt[1], color: "#ffc400", r: 5 }] : [];
+        const out = beaconAt ? [{ x: beaconAt[0], y: beaconAt[1], color: "#ffc400", r: 5, edge: true }] : [];
         if (m && m.id === "circuito") m.pts.forEach((p, i) => i !== m.next && out.push({ x: p[0], y: p[1], color: "#22c3ff", r: 3 }));
         return out;
       },

@@ -34,12 +34,17 @@
         wheelbase: 2.6,
         cgHeight: 0.55,
         yawInertia: 1,
+        // 0.7.0: gomme, cambio e sterzo per mezzo
+        tireMu: 1.05,
+        shiftTime: 0.2,
+        steerSpeed: 3.2,
+        maxSteerDeg: 33,
       },
       color: "#c8161b",
     },
     sportiva: {
       name: "Sportiva",
-      measured: { vmaxKmh: 269, zeroTo100S: 5.8 },
+      measured: { vmaxKmh: 268, zeroTo100S: 5.4 },
       body: {
         style: "coupe",
         L: 4.4,
@@ -65,13 +70,17 @@
         wheelbase: 2.84,
         cgHeight: 0.46,
         yawInertia: 0.75, // nervosa
+        tireMu: 1.09, // gomme sportive più larghe
+        shiftTime: 0.12, // cambio robotizzato
+        steerSpeed: 3.6, // sterzo diretto
+        maxSteerDeg: 31,
         downforce: 1, // alettone: più aderenza in velocità
       },
       color: "#f2b705",
     },
     furgone: {
       name: "Furgone",
-      measured: { vmaxKmh: 175, zeroTo100S: 10.7 },
+      measured: { vmaxKmh: 174, zeroTo100S: 11.1 },
       body: {
         style: "furgone",
         L: 4.9,
@@ -97,13 +106,17 @@
         wheelbase: 3.3,
         cgHeight: 0.8,
         yawInertia: 1.6, // pigro
+        tireMu: 0.98, // gomme da carico, più dure
+        shiftTime: 0.32,
+        steerSpeed: 2.8,
+        maxSteerDeg: 36, // sterza stretto per le manovre
         sideArea: 1.9, // fiancate alte: il vento lo sposta di più
       },
       color: "#f4f4f2",
     },
     fuoristrada: {
       name: "Fuoristrada 4x4",
-      measured: { vmaxKmh: 185, zeroTo100S: 9.4 }, // misurati nel gioco
+      measured: { vmaxKmh: 185, zeroTo100S: 9.5 }, // misurati nel gioco
       body: {
         style: "suv",
         L: 4.5,
@@ -129,6 +142,10 @@
         wheelbase: 2.8,
         cgHeight: 0.72,
         yawInertia: 1.3,
+        tireMu: 1.0, // gomme tassellate: sull'asfalto tengono meno
+        shiftTime: 0.24,
+        steerSpeed: 3.0,
+        maxSteerDeg: 35,
         sideArea: 1.5,
         drivetrain: "awd",
         offroad: 1, // su prato e sterrato perde molto meno
@@ -137,7 +154,7 @@
     },
     moto: {
       name: "Moto",
-      measured: { vmaxKmh: 235, zeroTo100S: 3.9 },
+      measured: { vmaxKmh: 235, zeroTo100S: 3.5 },
       body: {
         style: "moto",
         L: 2.1,
@@ -163,6 +180,10 @@
         wheelbase: 1.45,
         cgHeight: 0.6,
         yawInertia: 0.7,
+        tireMu: 1.06,
+        shiftTime: 0.1, // cambio a pedale con quickshifter
+        steerSpeed: 3.4,
+        maxSteerDeg: 30,
         sideArea: 0.6,
         isBike: true,
       },
@@ -198,6 +219,11 @@
     car.wheelbase = p.wheelbase;
     car.a = p.a;
     car.b = p.wheelbase - p.a;
+    // gomme, cambio e sterzo del mezzo (se mancano: i valori di serie)
+    car.tireMu = p.tireMu || 1.05;
+    car.shiftTime = p.shiftTime || 0.2;
+    car.steerSpeed = p.steerSpeed || 3.2;
+    car.maxSteerAngle = ((p.maxSteerDeg || 33) * Math.PI) / 180;
     car.maxBrakeForce = 0.95 * car.tireMu * car.mass * g;
     car.rollingResistance = 0.013 * car.mass * g;
     car.engineBraking = 0.06 * car.mass * g;
@@ -211,6 +237,8 @@
     if (!car.isBike) {
       car.fallen = false;
       car.lean = 0;
+      car.wheelie = 0;
+      car.wheelieRate = 0;
     }
     if (car.gear > car.gearTopKmh.length) car.gear = car.gearTopKmh.length;
   }

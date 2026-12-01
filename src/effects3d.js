@@ -1,7 +1,7 @@
 // ============================================================================
 // EFFETTI 3D — fumo delle gomme e del motore rotto, scintille, spruzzi
-// d'acqua, foglie e fogli che volano, detriti degli incidenti, nella stessa
-// scena dell'auto.
+// d'acqua, foglie e fogli che volano, detriti degli incidenti, polvere, nella
+// stessa scena dell'auto.
 // Le particelle stanno ferme nel mondo: la scena è centrata sull'auto, quindi
 // ogni particella si ridisegna a (posizione nel mondo − posizione dell'auto).
 // Assi della scena: x = est, y = alto, z = nord (metri).
@@ -16,8 +16,11 @@
   const LEAF_MAX = 60;
   const DEBRIS_MAX = 160;
   const LEAF_COLORS = [0xc8792a, 0xa3561c, 0xd9a431, 0x7d8a2e, 0xf2f0e6, 0xe8e4d8];
+  const DUST_COLOR = 0xb09a78;
 
   function create(scene) {
+    // --- Fumo: compare piano, si allarga sempre più lento, gira su se
+    // stesso, sale frenando, schiarisce e si dissolve ---
     const smokeGeo = new THREE.IcosahedronGeometry(0.5, 1);
     const smoke = [];
     for (let i = 0; i < SMOKE_MAX; i++) {
@@ -25,45 +28,59 @@
       const m = new THREE.Mesh(smokeGeo, mat);
       m.visible = false;
       scene.add(m);
-      smoke.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0, size: 1 });
+      smoke.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0, size: 1, alpha: 0, spin: 0, base: new THREE.Color(), fadeTo: new THREE.Color(), dust: false });
     }
-    const sparkGeo = new THREE.BoxGeometry(0.05, 0.05, 0.05);
-    const sparkMat = new THREE.MeshBasicMaterial({ color: 0xffc04a });
+    const SMOKE_LIGHT = new THREE.Color(0xf2f2f2);
+    // --- Scintille: strisce allungate nel verso del moto, da bianche a
+    // rosse mentre si raffreddano, rimbalzano sull'asfalto ---
+    const sparkGeo = new THREE.BoxGeometry(0.025, 0.025, 0.2);
+    const sparkMats = [
+      new THREE.MeshBasicMaterial({ color: 0xfff6d0 }), // appena nate
+      new THREE.MeshBasicMaterial({ color: 0xffc04a }),
+      new THREE.MeshBasicMaterial({ color: 0xff7a1a }),
+      new THREE.MeshBasicMaterial({ color: 0xc0300a }), // quasi spente
+    ];
     const sparks = [];
     for (let i = 0; i < SPARK_MAX; i++) {
-      const m = new THREE.Mesh(sparkGeo, sparkMat);
+      const m = new THREE.Mesh(sparkGeo, sparkMats[0]);
       m.visible = false;
       scene.add(m);
       sparks.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0 });
     }
-    // spruzzi d'acqua dalle ruote
+    const zAxis = new THREE.Vector3(0, 0, 1);
+    const tmpV = new THREE.Vector3();
+    // --- Spruzzi d'acqua dalle ruote: gocce che ricadono e si spiaccicano ---
     const sprayGeo = new THREE.IcosahedronGeometry(0.18, 0);
     const spray = [];
     for (let i = 0; i < SPRAY_MAX; i++) {
       const m = new THREE.Mesh(sprayGeo, new THREE.MeshLambertMaterial({ color: 0xdfe8f2, transparent: true, opacity: 0, depthWrite: false }));
       m.visible = false;
       scene.add(m);
-      spray.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0 });
+      spray.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0, splat: 0 });
     }
-    // foglie e fogli di carta
+    // --- Foglie e fogli di carta: planano ondeggiando come un pendolo ---
     const leafGeo = new THREE.PlaneGeometry(0.14, 0.1);
     const leaves = [];
     for (let i = 0; i < LEAF_MAX; i++) {
       const m = new THREE.Mesh(leafGeo, new THREE.MeshLambertMaterial({ color: LEAF_COLORS[i % LEAF_COLORS.length], side: THREE.DoubleSide }));
       m.visible = false;
       scene.add(m);
-      leaves.push({ mesh: m, life: 0, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0, spin: 0 });
+      leaves.push({ mesh: m, life: 0, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0, spin: 0, sway: 0, swayF: 2 });
     }
-    // detriti: vetri e plastica che restano a terra
-    const shardGeo = new THREE.BoxGeometry(0.08, 0.01, 0.06);
+    // --- Detriti: schegge di vetro, pezzi di plastica e di fanale che
+    // girano in aria, rimbalzano e restano a terra (i più vecchi spariscono
+    // affondando piano, non di colpo) ---
+    const shardGeos = [new THREE.BoxGeometry(0.08, 0.01, 0.06), new THREE.BoxGeometry(0.13, 0.025, 0.08), new THREE.BoxGeometry(0.05, 0.008, 0.12)];
     const glassMat = new THREE.MeshPhongMaterial({ color: 0xbfe0f0, shininess: 140, specular: 0xffffff, transparent: true, opacity: 0.8 });
     const plasticMat = new THREE.MeshPhongMaterial({ color: 0x1a1a1a, shininess: 20 });
+    const lampMat = new THREE.MeshPhongMaterial({ color: 0xc02018, shininess: 90, specular: 0x666666, transparent: true, opacity: 0.85 });
     const debris = [];
     for (let i = 0; i < DEBRIS_MAX; i++) {
-      const m = new THREE.Mesh(shardGeo, i % 3 === 0 ? plasticMat : glassMat);
+      const kind = i % 3;
+      const m = new THREE.Mesh(shardGeos[kind], kind === 1 ? plasticMat : i % 7 === 0 ? lampMat : glassMat);
       m.visible = false;
       scene.add(m);
-      debris.push({ mesh: m, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0, moving: false, age: 0, used: false });
+      debris.push({ mesh: m, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0, moving: false, age: 0, used: false, rx: 0, rz: 0, bounces: 0 });
     }
     let smokeNext = 0;
     let sparkNext = 0;
@@ -71,22 +88,44 @@
     let leafNext = 0;
     let debrisNext = 0;
 
+    function smokeAt(x, y, amount, driftX, driftY, color, height) {
+      const p = smoke[smokeNext];
+      smokeNext = (smokeNext + 1) % SMOKE_MAX;
+      p.base.setHex(color || 0xe4e4e4);
+      // il fumo scuro schiarisce poco, quello chiaro va verso il bianco
+      p.fadeTo.copy(p.base).lerp(SMOKE_LIGHT, 0.35);
+      p.mesh.material.color.copy(p.base);
+      p.life = p.max = 1.2 + Math.random() * 0.9;
+      p.wx = x + (Math.random() - 0.5) * 0.3;
+      p.wy = y + (Math.random() - 0.5) * 0.3;
+      p.h = height || 0.25;
+      p.vx = (driftX || 0) * 0.25 + (Math.random() - 0.5) * 0.6;
+      p.vy = (driftY || 0) * 0.25 + (Math.random() - 0.5) * 0.6;
+      p.vh = 0.4 + Math.random() * 0.4;
+      p.size = 0.4 + amount * 0.5;
+      p.alpha = 0.18 + amount * 0.3;
+      p.spin = (Math.random() - 0.5) * 1.6;
+      p.dust = false;
+      p.mesh.rotation.set(Math.random() * 6, Math.random() * 6, 0);
+      p.mesh.material.opacity = 0;
+      p.mesh.visible = true;
+      return p;
+    }
+
     return {
       // Sbuffo di fumo nel punto (x, y) del mondo; amount 0..1
       puff(x, y, amount, driftX, driftY, color, height) {
-        const p = smoke[smokeNext];
-        p.mesh.material.color.setHex(color || 0xe4e4e4);
-        smokeNext = (smokeNext + 1) % SMOKE_MAX;
-        p.life = p.max = 1.2 + Math.random() * 0.9;
-        p.wx = x + (Math.random() - 0.5) * 0.3;
-        p.wy = y + (Math.random() - 0.5) * 0.3;
-        p.h = height || 0.25;
-        p.vx = (driftX || 0) * 0.25 + (Math.random() - 0.5) * 0.6;
-        p.vy = (driftY || 0) * 0.25 + (Math.random() - 0.5) * 0.6;
-        p.vh = 0.4 + Math.random() * 0.4;
-        p.size = 0.4 + amount * 0.5;
-        p.alpha = 0.18 + amount * 0.3;
-        p.mesh.visible = true;
+        smokeAt(x, y, amount, driftX, driftY, color, height);
+      },
+      // Polvere sollevata sullo sterrato o sull'erba: bassa, larga, color
+      // terra, ricade presto. amount 0..1
+      dust(x, y, amount, driftX, driftY) {
+        const p = smokeAt(x, y, amount, driftX, driftY, DUST_COLOR, 0.12);
+        p.fadeTo.setHex(0xcbbb9c);
+        p.life = p.max = 0.9 + Math.random() * 0.6;
+        p.vh = 0.15 + Math.random() * 0.2;
+        p.alpha = 0.12 + amount * 0.22;
+        p.dust = true;
       },
       // Spruzzo di scintille dal punto (x, y) a mezza altezza
       sparks(x, y, count, dirX, dirY) {
@@ -102,6 +141,7 @@
           p.vx = Math.cos(a) * sp + (dirX || 0);
           p.vy = Math.sin(a) * sp + (dirY || 0);
           p.vh = 1 + Math.random() * 3;
+          p.mesh.material = sparkMats[0];
           p.mesh.visible = true;
         }
       },
@@ -117,6 +157,7 @@
         p.vy = (driftY || 0) * 0.5 + (Math.random() - 0.5) * 1.5;
         p.vh = 0.8 + Math.min(4, speed * 0.12) * Math.random();
         p.size = 0.6 + Math.min(1.5, speed / 15);
+        p.splat = 0;
         p.mesh.visible = true;
       },
       // Foglia o foglio di carta che si solleva dal bordo strada
@@ -131,6 +172,8 @@
         p.vy = windY + (Math.random() - 0.5) * 2;
         p.vh = 1.5 + Math.random() * 2.5;
         p.spin = (Math.random() - 0.5) * 10;
+        p.sway = Math.random() * 6;
+        p.swayF = 1.8 + Math.random() * 1.6;
         p.mesh.visible = true;
       },
       // Detriti di un urto: restano a terra (i più vecchi spariscono)
@@ -149,7 +192,10 @@
           p.moving = true;
           p.used = true;
           p.age = 0;
-          p.mesh.rotation.set(0, Math.random() * 6.28, 0);
+          p.bounces = 0;
+          p.rx = (Math.random() - 0.5) * 24;
+          p.rz = (Math.random() - 0.5) * 24;
+          p.mesh.rotation.set(Math.random() * 6.28, Math.random() * 6.28, Math.random() * 6.28);
           p.mesh.scale.setScalar(0.6 + Math.random() * 1.2);
           p.mesh.visible = true;
         }
@@ -163,14 +209,25 @@
             continue;
           }
           const age = 1 - p.life / p.max;
-          p.wx += p.vx * dt;
-          p.wy += p.vy * dt;
-          p.vh -= 6 * dt;
-          p.h = Math.max(0.02, p.h + p.vh * dt);
-          const s = p.size * (0.6 + age * 1.6);
-          p.mesh.scale.set(s, s * 0.7, s);
+          if (p.splat <= 0) {
+            p.wx += p.vx * dt;
+            p.wy += p.vy * dt;
+            p.vh -= 6 * dt;
+            p.h += p.vh * dt;
+            if (p.h <= 0.02 && p.vh < 0) {
+              p.h = 0.02;
+              p.splat = 0.001; // tocca terra: si spiaccica
+            }
+            const s = p.size * (0.6 + age * 1.6);
+            p.mesh.scale.set(s, s * 0.7, s);
+          } else {
+            // goccia spiaccicata: si allarga piatta e sparisce in fretta
+            p.splat += dt;
+            const s = p.size * (1 + p.splat * 6);
+            p.mesh.scale.set(s, 0.12, s);
+          }
           p.mesh.position.set(p.wx - pose.x, p.h, p.wy - pose.y);
-          p.mesh.material.opacity = 0.45 * (1 - age);
+          p.mesh.material.opacity = 0.45 * (1 - age) * (p.splat > 0 ? Math.max(0, 1 - p.splat * 4) : 1);
         }
         for (const p of leaves) {
           if (p.life <= 0) continue;
@@ -182,15 +239,19 @@
           if (p.h > 0.02) {
             p.vh -= 2.2 * dt; // cade piano, planando
             p.vh = Math.max(p.vh, -0.8);
-            p.wx += p.vx * dt;
-            p.wy += p.vy * dt;
+            p.sway += dt * p.swayF;
+            // oscilla di lato mentre scende, come un pendolo
+            const swing = p.vh < 0 ? Math.cos(p.sway) * 0.9 : 0;
+            p.wx += (p.vx + swing * 0.7) * dt;
+            p.wy += (p.vy - swing * 0.7) * dt;
             p.vx *= 1 - 0.8 * dt;
             p.vy *= 1 - 0.8 * dt;
-            p.h = Math.max(0.01, p.h + p.vh * dt);
+            p.h = Math.max(0.01, p.h + (p.vh + (p.vh < 0 ? Math.abs(Math.sin(p.sway)) * 0.3 : 0)) * dt);
             p.mesh.rotation.x += p.spin * dt;
             p.mesh.rotation.y += p.spin * 0.7 * dt;
+            p.mesh.rotation.z = Math.sin(p.sway) * 0.6;
           } else {
-            p.mesh.rotation.x = -Math.PI / 2;
+            p.mesh.rotation.set(-Math.PI / 2, 0, p.mesh.rotation.z);
           }
           p.mesh.position.set(p.wx - pose.x, p.h, p.wy - pose.y);
         }
@@ -202,12 +263,24 @@
             p.h += p.vh * dt;
             p.wx += p.vx * dt;
             p.wy += p.vy * dt;
+            // gira in aria
+            p.mesh.rotation.x += p.rx * dt;
+            p.mesh.rotation.z += p.rz * dt;
             if (p.h <= 0.015) {
               p.h = 0.015;
-              p.vh = 0;
               p.vx *= 0.5;
               p.vy *= 0.5;
-              if (Math.hypot(p.vx, p.vy) < 0.3) p.moving = false;
+              p.rx *= 0.4;
+              p.rz *= 0.4;
+              // un rimbalzo, se arriva veloce
+              p.vh = p.bounces < 1 && p.vh < -2 ? -p.vh * 0.3 : 0;
+              p.bounces++;
+              if (p.vh === 0 && Math.hypot(p.vx, p.vy) < 0.3) {
+                p.moving = false;
+                // a terra: piatto
+                p.mesh.rotation.x = 0;
+                p.mesh.rotation.z = 0;
+              }
             }
           }
           if (p.age > 300) {
@@ -215,7 +288,9 @@
             p.mesh.visible = false;
             continue;
           }
-          p.mesh.position.set(p.wx - pose.x, p.h, p.wy - pose.y);
+          // negli ultimi secondi affonda piano nell'asfalto
+          const sink = p.age > 296 ? (p.age - 296) * 0.01 : 0;
+          p.mesh.position.set(p.wx - pose.x, p.h - sink, p.wy - pose.y);
         }
         for (const p of smoke) {
           if (p.life <= 0) continue;
@@ -230,10 +305,19 @@
           p.h += p.vh * dt;
           p.vx *= 1 - 1.5 * dt;
           p.vy *= 1 - 1.5 * dt;
-          const s = p.size * (1 + age * 3);
-          p.mesh.scale.set(s, s * 0.8, s);
+          // sale frenando (la polvere ricade)
+          p.vh = p.dust ? p.vh - 0.5 * dt : p.vh * (1 - 0.6 * dt);
+          if (p.dust && p.h < 0.05) p.h = 0.05;
+          // crescita veloce all'inizio, poi sempre più lenta
+          const grow = 1 - (1 - age) * (1 - age);
+          const s = p.size * (1 + grow * (p.dust ? 3.6 : 3));
+          p.mesh.scale.set(s, s * (p.dust ? 0.55 : 0.8), s);
+          p.mesh.rotation.y += p.spin * dt;
           p.mesh.position.set(p.wx - pose.x, p.h, p.wy - pose.y);
-          p.mesh.material.opacity = p.alpha * (1 - age);
+          p.mesh.material.color.copy(p.base).lerp(p.fadeTo, age);
+          // compare in un attimo, poi svanisce morbido
+          const fadeIn = Math.min(1, age / 0.12);
+          p.mesh.material.opacity = p.alpha * fadeIn * Math.pow(1 - age, 1.5);
         }
         for (const p of sparks) {
           if (p.life <= 0) continue;
@@ -245,9 +329,22 @@
           p.wx += p.vx * dt;
           p.wy += p.vy * dt;
           p.vh -= 9.81 * dt;
-          p.h = Math.max(0.02, p.h + p.vh * dt);
-          const k = p.life / p.max;
-          p.mesh.scale.setScalar(0.4 + k);
+          p.h += p.vh * dt;
+          if (p.h <= 0.02 && p.vh < 0) {
+            // rimbalza sull'asfalto perdendo forza
+            p.h = 0.02;
+            p.vh = -p.vh * 0.35;
+            p.vx *= 0.7;
+            p.vy *= 0.7;
+          }
+          const k = p.life / p.max; // 1 → 0
+          p.mesh.material = sparkMats[k > 0.75 ? 0 : k > 0.5 ? 1 : k > 0.25 ? 2 : 3];
+          // striscia lungo la velocità, più lunga quando va forte
+          tmpV.set(p.vx, p.vh, p.vy);
+          const v = tmpV.length();
+          if (v > 0.01) p.mesh.quaternion.setFromUnitVectors(zAxis, tmpV.multiplyScalar(1 / v));
+          const w = 0.5 + k;
+          p.mesh.scale.set(w, w, Math.max(0.3, Math.min(2.2, v * 0.25)) * (0.4 + k * 0.6));
           p.mesh.position.set(p.wx - pose.x, p.h, p.wy - pose.y);
         }
       },

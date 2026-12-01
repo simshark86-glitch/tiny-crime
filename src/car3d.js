@@ -2,11 +2,17 @@
 // AUTO 3D — modello Three.js dentro la scena di Mapbox (layer custom che
 // condivide il contesto WebGL), così ha profondità vera rispetto ai palazzi.
 // Auto del garage (cars.js) e moto, ruote che girano e sterzano, carrozzeria
-// sulle sospensioni, luci (fari, stop, retromarcia, frecce), targa, ombra,
-// ammaccature e pezzi che si staccano negli urti, pilota a bordo, livree,
+// sulle sospensioni, luci (fari a proiettore con luce diurna, fanali che
+// girano sulla fiancata, terzo stop, retromarcia, frecce), targa, ombra
+// morbida e ombre a contatto sotto le ruote, passaruota, riflesso finto del
+// cielo su cofano, tetto e parabrezza, dettagli per tipo (diffusore e doppio
+// scarico, paraspruzzi e gancio traino, porte a due ante del furgone),
+// ammaccature e pezzi che si staccano negli urti, pilota a bordo che guarda
+// verso la curva, livree,
 // cerchi e vernici a scelta, sporco, tergicristalli, gomme a terra e
 // ribaltamento. Fumo e scintille sono in effects3d.js, l'abitacolo della
-// prima persona in cockpit.js.
+// prima persona in cockpit.js. Le parti ferme si fondono in una mesh per
+// materiale (mergeStatic): meno disegni con tante auto in strada.
 // Assi del modello: x = destra dell'auto, y = alto, z = avanti (metri).
 // ============================================================================
 
@@ -44,8 +50,10 @@
     return t;
   }
 
-  // Ombra morbida a terra.
+  // Ombra morbida a terra (una sola texture per tutte le auto).
+  let shadowTex = null;
   function shadowTexture() {
+    if (shadowTex) return shadowTex;
     const c = document.createElement("canvas");
     c.width = c.height = 128;
     const g = c.getContext("2d");
@@ -55,7 +63,77 @@
     grd.addColorStop(1, "rgba(0,0,0,0)");
     g.fillStyle = grd;
     g.fillRect(0, 0, 128, 128);
-    return new THREE.CanvasTexture(c);
+    shadowTex = new THREE.CanvasTexture(c);
+    return shadowTex;
+  }
+
+  // Ombra a contatto: macchia scura e stretta dove la gomma tocca l'asfalto.
+  // Geometria e materiale condivisi da tutte le ruote.
+  let contactMat = null;
+  const contactGeo = new THREE.PlaneGeometry(1, 1);
+  function contactShadow(w, l) {
+    if (!contactMat) {
+      const c = document.createElement("canvas");
+      c.width = c.height = 64;
+      const g = c.getContext("2d");
+      const grd = g.createRadialGradient(32, 32, 2, 32, 32, 32);
+      grd.addColorStop(0, "rgba(0,0,0,0.85)");
+      grd.addColorStop(0.45, "rgba(0,0,0,0.55)");
+      grd.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = grd;
+      g.fillRect(0, 0, 64, 64);
+      contactMat = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false });
+    }
+    const m = new THREE.Mesh(contactGeo, contactMat);
+    m.rotation.x = -Math.PI / 2;
+    m.scale.set(w, l, 1);
+    m.renderOrder = 1;
+    return m;
+  }
+  function addContact(root, x, z, w, l) {
+    const m = contactShadow(w, l);
+    m.position.set(x, 0.025, z);
+    root.add(m);
+    return m;
+  }
+
+  // Riflesso finto del cielo: striscia chiara e sfumata in diagonale, sommata
+  // alla vernice e ai vetri (niente mappe d'ambiente: costano e con il
+  // contesto condiviso di Mapbox sarebbero rischiose).
+  let sheenTex = null;
+  function sheenTexture() {
+    if (sheenTex) return sheenTex;
+    const c = document.createElement("canvas");
+    c.width = c.height = 128;
+    const g = c.getContext("2d");
+    const grd = g.createLinearGradient(0, 0, 128, 128);
+    grd.addColorStop(0, "rgba(255,255,255,0)");
+    grd.addColorStop(0.38, "rgba(255,255,255,0)");
+    grd.addColorStop(0.47, "rgba(255,255,255,0.9)");
+    grd.addColorStop(0.53, "rgba(255,255,255,0.6)");
+    grd.addColorStop(0.62, "rgba(255,255,255,0)");
+    grd.addColorStop(0.72, "rgba(255,255,255,0)");
+    grd.addColorStop(0.76, "rgba(255,255,255,0.35)");
+    grd.addColorStop(0.8, "rgba(255,255,255,0)");
+    g.fillStyle = grd;
+    g.fillRect(0, 0, 128, 128);
+    sheenTex = new THREE.CanvasTexture(c);
+    return sheenTex;
+  }
+
+  // Mezzo tubo aperto sopra la ruota: il passaruota scuro (interno del
+  // parafango), così le ruote non sembrano appiccicate alla scocca.
+  const archCache = new Map();
+  function archGeo(r, w) {
+    const key = r.toFixed(3) + "|" + w.toFixed(3);
+    let g = archCache.get(key);
+    if (!g) {
+      // theta 0..π = x positivi, che dopo la rotazione diventano la metà alta
+      g = new THREE.CylinderGeometry(r, r, w, 12, 1, true, 0, Math.PI);
+      g.rotateZ(Math.PI / 2);
+      archCache.set(key, g);
+    }
+    return g;
   }
 
   // Numero di gara in un cerchio bianco.
@@ -107,32 +185,112 @@
     return geo;
   }
 
+  // Fonde le parti ferme di un gruppo in una sola mesh per materiale: meno
+  // disegni per auto (contano, con decine di auto nel traffico). Restano a
+  // parte le mesh in keep (ammaccature, pezzi che si staccano, ruote che
+  // girano, cose che si nascondono) e tutto ciò che ha figli. Le luci si
+  // accendono sul materiale, quindi si possono fondere.
+  function mergeStatic(group, keep) {
+    const byMat = new Map();
+    for (const ch of group.children) {
+      if (!ch.isMesh || !ch.visible || ch.children.length || (keep && keep.has(ch)) || Array.isArray(ch.material)) continue;
+      const a = ch.geometry.attributes;
+      if (!a.position || !a.normal || !a.uv) continue;
+      let list = byMat.get(ch.material);
+      if (!list) byMat.set(ch.material, (list = []));
+      list.push(ch);
+    }
+    for (const [material, list] of byMat) {
+      if (list.length < 2) continue;
+      const parts = [];
+      let n = 0;
+      for (const ch of list) {
+        ch.updateMatrix();
+        const g = ch.geometry.index ? ch.geometry.toNonIndexed() : ch.geometry.clone();
+        g.applyMatrix4(ch.matrix);
+        parts.push(g);
+        n += g.attributes.position.count;
+      }
+      const pos = new Float32Array(n * 3);
+      const nor = new Float32Array(n * 3);
+      const uv = new Float32Array(n * 2);
+      let o = 0;
+      for (const g of parts) {
+        pos.set(g.attributes.position.array, o * 3);
+        nor.set(g.attributes.normal.array, o * 3);
+        uv.set(g.attributes.uv.array, o * 2);
+        o += g.attributes.position.count;
+        g.dispose();
+      }
+      const merged = new THREE.BufferGeometry();
+      merged.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      merged.setAttribute("normal", new THREE.BufferAttribute(nor, 3));
+      merged.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+      merged.computeBoundingSphere();
+      const m = new THREE.Mesh(merged, material);
+      m.renderOrder = list[0].renderOrder;
+      for (const ch of list) group.remove(ch);
+      group.add(m);
+    }
+    return group;
+  }
+
   // Colore a contrasto per strisce e decorazioni.
   function contrastOf(hex) {
     const c = new THREE.Color(hex);
     return c.r * 0.3 + c.g * 0.59 + c.b * 0.11 > 0.55 ? 0x161616 : 0xf4f4f4;
   }
 
-  // Pilota seduto: busto, testa, braccia verso il volante.
-  function driverFigure() {
+  // Pilota seduto: busto, testa (su un collo che gira verso la curva),
+  // braccia e mani sul volante. Con variety maglia, pelle e capelli
+  // cambiano (automobilisti del traffico); senza, è sempre lo stesso pilota,
+  // con le maniche uguali a quelle dell'abitacolo.
+  const DRIVER_SHIRTS = [0x2b3f66, 0x9f2f3a, 0x2f8f5a, 0x444444, 0xe8e8e8, 0x7a4fa0, 0xc05a2a, 0x1f6f8f];
+  const DRIVER_SKIN = [0xf1c9a5, 0xe0ac86, 0xc58c63, 0x8d5a3b];
+  const DRIVER_HAIR = [0x2a1d14, 0x5a3b22, 0x111111, 0xb8945a, 0x8a8a8a];
+  function driverFigure(variety) {
+    const pick = (l) => l[Math.floor(Math.random() * l.length)];
     const g = new THREE.Group();
-    const shirt = phong(0x2b3f66);
-    const skin = phong(0xe0ac86);
+    const shirt = phong(variety ? pick(DRIVER_SHIRTS) : 0x2b3f66);
+    const skin = phong(variety ? pick(DRIVER_SKIN) : 0xe0ac86);
     const torso = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.52, 0.24), shirt);
     torso.position.set(0, 0.26, -0.05);
     torso.rotation.x = -0.18;
+    const neck = new THREE.Group();
+    neck.position.set(0, 0.54, -0.02);
     const head = new THREE.Mesh(new THREE.SphereGeometry(0.12, 12, 10), skin);
-    head.position.set(0, 0.66, -0.02);
-    const hair = new THREE.Mesh(new THREE.SphereGeometry(0.125, 12, 10, 0, Math.PI * 2, 0, Math.PI / 2), phong(0x2a1d14));
-    hair.position.copy(head.position);
-    g.add(torso, head, hair);
+    head.position.y = 0.12;
+    neck.add(head);
+    const style = variety ? Math.random() : 0;
+    if (style < 0.8) {
+      // capelli corti (o, ogni tanto, un berretto con la visiera)
+      const cap = style > 0.62;
+      const hair = new THREE.Mesh(new THREE.SphereGeometry(0.125, 12, 10, 0, Math.PI * 2, 0, Math.PI / 2), phong(cap ? pick([0x1d1d1d, 0x9f2f3a, 0x2f5d9f]) : variety ? pick(DRIVER_HAIR) : 0x2a1d14));
+      hair.position.y = 0.12;
+      neck.add(hair);
+      if (cap) {
+        const visor = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.015, 0.1), hair.material);
+        visor.position.set(0, 0.13, 0.14);
+        neck.add(visor);
+      }
+    }
+    g.add(torso, neck);
+    // volante: visibile dai vetri
+    const wheel = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.018, 6, 18), phong(0x1a1a1a));
+    wheel.position.set(0, 0.44, 0.44);
+    wheel.rotation.x = -0.45;
+    g.add(wheel);
     for (const sx of [-1, 1]) {
       const arm = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.09, 0.42), shirt);
-      arm.position.set(sx * 0.17, 0.4, 0.2);
-      arm.rotation.x = 0.5;
-      g.add(arm);
+      // dalla spalla alla mano sulla corona del volante
+      arm.position.set(sx * 0.17, 0.46, 0.21);
+      arm.rotation.x = 0.12;
+      const hand = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.08, 0.06), skin);
+      hand.position.set(sx * 0.15, 0.44, 0.42);
+      g.add(arm, hand);
     }
-    return g;
+    g.userData.neck = neck;
+    return mergeStatic(g);
   }
 
   // Cerchio di una ruota secondo il disegno scelto.
@@ -145,7 +303,7 @@
       const cap = new THREE.Mesh(new THREE.CylinderGeometry(wheelR * 0.16, wheelR * 0.16, wheelW + 0.02, 12), trim);
       cap.rotation.z = Math.PI / 2;
       g.add(cap);
-      return g;
+      return mergeStatic(g);
     }
     const rim = new THREE.Mesh(new THREE.CylinderGeometry(wheelR * 0.62, wheelR * 0.62, wheelW + 0.01, 18), design === "multirazze" ? trim : chrome);
     rim.rotation.z = Math.PI / 2;
@@ -164,7 +322,7 @@
       }
       g.add(spoke);
     }
-    return g;
+    return mergeStatic(g);
   }
 
   function buildCarMesh(modelId, colorHex, plateText, options) {
@@ -190,6 +348,28 @@
     const glass = phong(0x1c2833, { shininess: 140, specular: 0xaaccee, transparent: true, opacity: 0.72 });
     const chrome = phong(0xb8bcc2, { shininess: 90 });
     const detachable = [];
+    const contact = []; // ombre a contatto (si nascondono se l'auto si ribalta)
+    // passaruota: lati aperti, si vede l'interno
+    const archMat = phong(0x0b0b0c, { shininess: 5, side: THREE.DoubleSide });
+    // luci: i materiali servono già per il terzo stop in alto
+    const lights = {
+      head: new THREE.MeshPhongMaterial({ color: 0xfff6d8, emissive: 0xfff0b0, emissiveIntensity: 0.6 }),
+      tail: new THREE.MeshPhongMaterial({ color: 0xd01010, emissive: 0x900000, emissiveIntensity: 0.5 }),
+      reverse: new THREE.MeshPhongMaterial({ color: 0xdddddd, emissive: 0xffffff, emissiveIntensity: 0 }),
+      indL: new THREE.MeshPhongMaterial({ color: 0xc87a12, emissive: 0xff9a1a, emissiveIntensity: 0 }),
+      indR: new THREE.MeshPhongMaterial({ color: 0xc87a12, emissive: 0xff9a1a, emissiveIntensity: 0 }),
+      // terzo stop: acceso solo in frenata
+      stop: new THREE.MeshPhongMaterial({ color: 0x8a0c0c, emissive: 0xff1a10, emissiveIntensity: 0 }),
+    };
+    // riflesso del cielo su cofano, tetto e vetri (si spegne col buio)
+    const sheen = new THREE.MeshBasicMaterial({ map: sheenTexture(), transparent: true, opacity: 0.22, depthWrite: false, blending: THREE.AdditiveBlending });
+    function sheenPlane(w, l, x, y, z, tiltX) {
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(w, l), sheen);
+      m.rotation.x = -Math.PI / 2 + (tiltX || 0);
+      m.position.set(x, y, z);
+      body.add(m);
+      return m;
+    }
 
     // --- Scocca bassa, con tanti vertici per le ammaccature ---
     const lowerGeo = new THREE.BoxGeometry(W, beltY - sillY, L, 6, 3, 16);
@@ -210,6 +390,27 @@
       ws.position.set(0, beltY + cabinH * 0.46 + 0.01, L / 2 - L * 0.13 - 0.12);
       body.add(ws);
       windZ = L / 2 - 0.42;
+      // porte posteriori a due ante con le maniglie, gradino, binario della
+      // porta scorrevole sul lato destro
+      const rearZ = b.cabinShift - (L * b.cabinLen) / 2 - 0.006;
+      const split = new THREE.Mesh(new THREE.BoxGeometry(0.012, cabinH - 0.1, 0.012), dark);
+      split.position.set(0, beltY + cabinH / 2, rearZ);
+      body.add(split);
+      for (const sx of [1, -1]) {
+        const h = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.12, 0.02), chrome);
+        h.position.set(sx * 0.08, beltY + cabinH * 0.4, rearZ - 0.008);
+        body.add(h);
+      }
+      const step = new THREE.Mesh(new THREE.BoxGeometry(W * 0.55, 0.05, 0.16), trim);
+      step.position.set(0, sillY - 0.02, -L / 2 - 0.1);
+      body.add(step);
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.025, L * 0.42), dark);
+      rail.position.set(W * 0.485 + 0.012, beltY + cabinH * 0.72, -L * 0.08);
+      body.add(rail);
+      // terzo stop in alto sul retro
+      const st3 = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.04, 0.03), lights.stop);
+      st3.position.set(0, roofY - 0.1, rearZ - 0.008);
+      body.add(st3);
     } else {
       const coupe = b.style === "coupe";
       const suv = b.style === "suv";
@@ -228,8 +429,50 @@
         const post = new THREE.Mesh(new THREE.BoxGeometry(0.05, cabinH * 0.95, 0.07), paint);
         post.position.set(sx * W * 0.405, beltY + cabinH / 2, b.cabinShift - L * b.cabinLen * 0.05);
         body.add(post);
+        // modanatura cromata alla base dei finestrini
+        const belt = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.018, L * b.cabinLen * 0.84), chrome);
+        belt.position.set(sx * (W * 0.45 + 0.004), beltY + 0.012, b.cabinShift);
+        body.add(belt);
       }
+      const roofZ = b.cabinShift + (coupe ? -0.2 : suv ? -0.06 : -0.12);
+      // terzo stop sul bordo del tetto, antenna a stilo
+      const st3 = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.03, 0.03), lights.stop);
+      st3.position.set(0, roofY - 0.04, roofZ - roofLen / 2 - 0.01);
+      body.add(st3);
+      const antenna = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.3, 0.008), dark);
+      antenna.position.set(W * 0.22, roofY + 0.13, roofZ - roofLen / 2 + 0.1);
+      antenna.rotation.x = -0.35;
+      body.add(antenna);
+      // riflessi: tetto e parabrezza (sulla sua inclinazione)
+      sheenPlane(W * 0.62, roofLen * 0.9, 0, roofY + 0.002, roofZ);
+      const Lc = L * b.cabinLen;
+      const topZ = coupe ? 0.5 : suv ? 0.8 : 0.62;
+      const zb = b.cabinShift + Lc / 2;
+      const zt = b.cabinShift + (Lc / 2) * topZ + (coupe ? -0.2 : suv ? -0.06 : -0.12);
+      const slope = Math.atan2(zb - zt, cabinH);
+      const wsSheen = new THREE.Mesh(new THREE.PlaneGeometry(W * 0.62, Math.hypot(zb - zt, cabinH) * 0.85), sheen);
+      wsSheen.rotation.x = -slope;
+      wsSheen.position.set(0, beltY + cabinH / 2 + Math.sin(slope) * 0.006, (zb + zt) / 2 + Math.cos(slope) * 0.006);
+      body.add(wsSheen);
       if (coupe) {
+        // diffusore, doppio scarico e prese d'aria sulle fiancate
+        const diff = new THREE.Mesh(new THREE.BoxGeometry(W * 0.62, 0.06, 0.26), dark);
+        diff.position.set(0, sillY - 0.01, -L / 2 + 0.1);
+        body.add(diff);
+        for (let k = -2; k <= 2; k++) {
+          const fin2 = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.07, 0.24), trim);
+          fin2.position.set(k * W * 0.11, sillY - 0.01, -L / 2 + 0.1);
+          body.add(fin2);
+        }
+        const ex2 = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.14, 10), chrome);
+        ex2.rotation.x = Math.PI / 2;
+        ex2.position.set(W * 0.3, sillY + 0.02, -L / 2 - 0.05);
+        body.add(ex2);
+        for (const sx of [1, -1]) {
+          const intake = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.13, 0.34), dark);
+          intake.position.set(sx * (W / 2 + 0.004), (sillY + beltY) / 2 + 0.02, -L * 0.17);
+          body.add(intake);
+        }
         // alettone
         const wing = new THREE.Mesh(new THREE.BoxGeometry(W * 0.86, 0.04, 0.26), trim);
         wing.position.set(0, beltY + 0.16, -L / 2 + 0.18);
@@ -257,11 +500,24 @@
             const arch = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.08, wheelR * 2.3), trim);
             arch.position.set(sx * (W / 2 + 0.02), sillY + wheelR * 0.9, z);
             body.add(arch);
+            // paraspruzzi dietro ogni ruota
+            const flap = new THREE.Mesh(new THREE.BoxGeometry(wheelW * 0.95, 0.24, 0.015), dark);
+            flap.position.set(sx * (W / 2 - wheelW / 2 + 0.02), sillY - 0.12, z - wheelR - 0.08);
+            body.add(flap);
           }
         }
+        // gancio traino e paracolpi sotto il muso
+        const hook = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.16), chrome);
+        hook.position.set(0, sillY - 0.04, -L / 2 - 0.12);
+        const skid = new THREE.Mesh(new THREE.BoxGeometry(W * 0.6, 0.04, 0.4), chrome);
+        skid.position.set(0, sillY - 0.03, L / 2 - 0.12);
+        skid.rotation.x = 0.18;
+        body.add(hook, skid);
       }
       windZ = b.cabinShift + L * b.cabinLen * 0.5 - 0.02;
     }
+    // riflesso sul cofano (il furgone ha il muso corto, sotto il parabrezza)
+    if (b.style !== "furgone") sheenPlane(W * 0.8, Math.max(0.2, L / 2 - windZ - 0.14), 0, beltY + 0.004, (windZ + L / 2) / 2 - 0.03);
 
     // --- Dettagli (paraurti, specchietti e targhe possono staccarsi) ---
     const bumperGeo = new THREE.BoxGeometry(W * 0.98, 0.16, 0.12);
@@ -397,24 +653,39 @@
       emergency = [blueA, blueB];
     }
 
-    // --- Luci ---
-    const lights = {
-      head: new THREE.MeshPhongMaterial({ color: 0xfff6d8, emissive: 0xfff0b0, emissiveIntensity: 0.6 }),
-      tail: new THREE.MeshPhongMaterial({ color: 0xd01010, emissive: 0x900000, emissiveIntensity: 0.5 }),
-      reverse: new THREE.MeshPhongMaterial({ color: 0xdddddd, emissive: 0xffffff, emissiveIntensity: 0 }),
-      indL: new THREE.MeshPhongMaterial({ color: 0xc87a12, emissive: 0xff9a1a, emissiveIntensity: 0 }),
-      indR: new THREE.MeshPhongMaterial({ color: 0xc87a12, emissive: 0xff9a1a, emissiveIntensity: 0 }),
-    };
+    // --- Luci (materiali definiti in alto) ---
     const lampY = beltY - 0.12;
     const headGeo = new THREE.BoxGeometry(0.34, 0.1, 0.04);
     const smallGeo = new THREE.BoxGeometry(0.12, 0.08, 0.04);
+    // fari a proiettore: cornice scura, lente, lenticchia cromata e
+    // striscia di luce diurna sotto (stesso materiale dei fari)
+    const bezelGeo = new THREE.BoxGeometry(0.4, 0.15, 0.03);
+    const projGeo = new THREE.CylinderGeometry(0.035, 0.035, 0.02, 10);
+    projGeo.rotateX(Math.PI / 2);
+    const drlGeo = new THREE.BoxGeometry(0.3, 0.018, 0.02);
+    // fanale posteriore che gira sulla fiancata
+    const wrapGeo = new THREE.BoxGeometry(0.02, 0.1, 0.16);
     for (const sx of [1, -1]) {
+      const bezel = new THREE.Mesh(bezelGeo, dark);
+      bezel.position.set(sx * (W / 2 - 0.26), lampY - 0.005, L / 2 + 0.002);
+      body.add(bezel);
       const hl = new THREE.Mesh(headGeo, lights.head);
       hl.position.set(sx * (W / 2 - 0.26), lampY, L / 2 + 0.01);
       body.add(hl);
+      for (const dx of [-0.07, 0.07]) {
+        const proj = new THREE.Mesh(projGeo, chrome);
+        proj.position.set(sx * (W / 2 - 0.26) + dx, lampY + 0.005, L / 2 + 0.032);
+        body.add(proj);
+      }
+      const drl = new THREE.Mesh(drlGeo, lights.head);
+      drl.position.set(sx * (W / 2 - 0.26), lampY - 0.072, L / 2 + 0.012);
+      body.add(drl);
       const tl = new THREE.Mesh(headGeo, lights.tail);
       tl.position.set(sx * (W / 2 - 0.26), lampY + 0.02, -L / 2 - 0.01);
       body.add(tl);
+      const wrap = new THREE.Mesh(wrapGeo, lights.tail);
+      wrap.position.set(sx * (W / 2 + 0.004), lampY + 0.02, -L / 2 + 0.07);
+      body.add(wrap);
       const rv = new THREE.Mesh(smallGeo, lights.reverse);
       rv.position.set(sx * (W / 2 - 0.55), lampY + 0.02, -L / 2 - 0.012);
       body.add(rv);
@@ -429,10 +700,23 @@
     // --- Pilota ---
     let driver = null;
     if (opts.driver) {
-      driver = driverFigure();
+      driver = driverFigure(!!opts.driverVariety);
       const seatZ = b.style === "furgone" ? L / 2 - 1.25 : b.cabinShift + L * b.cabinLen * 0.08;
       driver.position.set(-W * 0.22, beltY - 0.3, seatZ);
       body.add(driver);
+    }
+
+    // --- Passaruota scuri sopra le ruote (seguono la cassa) ---
+    {
+      const aGeo = archGeo(wheelR * 1.12, wheelW + 0.06);
+      const az = L / 2 - b.axleFromEnd;
+      for (const z of [az, -az]) {
+        for (const sx of [-1, 1]) {
+          const a = new THREE.Mesh(aGeo, archMat);
+          a.position.set(sx * (W / 2 - wheelW / 2 + 0.02), wheelR, z);
+          body.add(a);
+        }
+      }
     }
 
     // --- Ruote: perno di sterzo → rotolamento (gomma, cerchio, razze) ---
@@ -452,6 +736,7 @@
         spin.add(rimFor(opts.rims, wheelR, wheelW, chrome, trim));
         tilt.add(pivot);
         wheels.push({ pivot, spin, front: z > 0, baseY: wheelR });
+        contact.push(addContact(root, sx * (W / 2 - wheelW / 2 + 0.02), z, wheelW * 1.7, wheelR * 1.5));
       }
     }
 
@@ -463,14 +748,17 @@
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.02;
     root.add(shadow);
+    // ombra più scura sotto il pianale, tra le ruote
+    contact.push(addContact(root, 0, 0, W * 0.9, L * 0.75));
 
     for (const d of detachable) {
       d.parent = d.mesh.parent;
       d.position = d.mesh.position.clone();
       d.rotation = d.mesh.rotation.clone();
     }
+    mergeStatic(body, new Set([lower, ...detachable.map((d) => d.mesh)]));
 
-    return { root, tilt, body, wheels, wipers, driver, lights, paint, plateMat, lower, lowerOriginal, model, detachable, shadow, emergency };
+    return { root, tilt, body, wheels, wipers, driver, lights, paint, plateMat, lower, lowerOriginal, model, detachable, shadow, emergency, contact, sheen };
   }
 
   // Moto: telaio, serbatoio, sella, due ruote, manubrio e chi guida.
@@ -515,6 +803,32 @@
     pipe.rotation.x = Math.PI / 2 - 0.15;
     pipe.position.set(0.18, 0.45, -0.6);
     body.add(pipe);
+    // forcellone fino al mozzo dietro, catena, pedane
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.06, half - 0.05), chrome);
+    arm.position.set(-0.12, (0.42 + r) / 2, -(half + 0.05) / 2);
+    arm.rotation.x = -Math.atan2(0.42 - r, half - 0.05); // davanti più alto
+    const chain = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.1, half - 0.1), dark);
+    chain.position.set(-0.17, (0.42 + r) / 2, -(half + 0.05) / 2);
+    chain.rotation.x = arm.rotation.x;
+    body.add(arm, chain);
+    for (const sx of [1, -1]) {
+      const peg = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.025, 0.04), dark);
+      peg.position.set(sx * 0.2, 0.36, -0.2);
+      body.add(peg);
+    }
+    // cupolino trasparente sopra il faro
+    const screen = new THREE.Mesh(
+      taperedBox(0.32, 0.22, 0.03, 0.8, 1, 0),
+      phong(0x9fb8c8, { shininess: 140, specular: 0xffffff, transparent: true, opacity: 0.45 })
+    );
+    screen.position.set(0, 1.14, 0.74);
+    screen.rotation.x = -0.55;
+    body.add(screen);
+    // parafango dietro con il portatarga
+    const hugger = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.02, 0.36), paint);
+    hugger.position.set(0, 0.78, -0.98);
+    hugger.rotation.x = -0.35; // scende verso il retro
+    body.add(hugger);
 
     const lights = {
       head: new THREE.MeshPhongMaterial({ color: 0xfff6d8, emissive: 0xfff0b0, emissiveIntensity: 0.6 }),
@@ -563,19 +877,48 @@
         bars = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.04, 0.04), dark);
         bars.position.set(0, 0.72, -0.25);
         pivot.add(bars);
+        // specchietti sulle estremità del manubrio
+        for (const sx of [1, -1]) {
+          const stalk = new THREE.Mesh(new THREE.BoxGeometry(0.015, 0.16, 0.015), dark);
+          stalk.position.set(sx * 0.28, 0.8, -0.25);
+          stalk.rotation.z = -sx * 0.25;
+          const mir = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.06, 0.025), dark);
+          mir.position.set(sx * 0.31, 0.88, -0.25);
+          pivot.add(stalk, mir);
+        }
+        // parafango davanti: sterza con la ruota ma non gira
+        const guard = new THREE.Mesh(archGeo(r * 1.12, 0.13), paint);
+        guard.scale.z = 0.75;
+        pivot.add(guard);
+        mergeStatic(pivot);
       }
       tilt.add(pivot);
       wheels.push({ pivot, spin, front: z > 0, baseY: r });
     }
 
+    // Motociclista: anche sulla sella, busto chino, mani sul manubrio e
+    // piedi sulle pedane (angoli calcolati per queste misure).
     let driver = null;
     if (opts.driver && window.Meshes) {
-      const p = window.Meshes.person({ shirt: 0x222222, pants: 0x222222, helmet: true });
-      p.root.position.set(0, -0.05, -0.25);
-      p.root.rotation.x = 0.55; // chino sul serbatoio
+      const p = window.Meshes.person({ shirt: 0x222222, pants: 0x222222, helmet: true, height: 1, rider: true });
       p.root.scale.setScalar(0.95);
-      p.arms[0].rotation.x = -1.2;
-      p.arms[1].rotation.x = -1.2;
+      if (p.hips) {
+        p.root.position.set(0, 0.98 - 0.88 * 0.95, -0.3);
+        const lean = 0.6;
+        p.hips.rotation.x = lean;
+        for (const l of p.legs) {
+          l.hip.rotation.x = -0.854 - lean;
+          l.knee.rotation.x = 1.44;
+        }
+        for (const a of p.arms) a.rotation.x = -0.858 - lean;
+        for (const e of p.elbows) e.rotation.x = -0.2;
+        p.neck.rotation.x = -0.45; // guarda la strada, non il serbatoio
+      } else {
+        p.root.position.set(0, -0.05, -0.25);
+        p.root.rotation.x = 0.55; // chino sul serbatoio
+        p.arms[0].rotation.x = -1.2;
+        p.arms[1].rotation.x = -1.2;
+      }
       body.add(p.root);
       driver = p.root;
     }
@@ -587,10 +930,12 @@
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.02;
     root.add(shadow);
+    mergeStatic(body, new Set([tank]));
+    const contact = [addContact(root, 0, half, b.wheelW * 1.8, r * 1.4), addContact(root, 0, -half, b.wheelW * 1.8, r * 1.4)];
 
     return {
       root, tilt, body, wheels, wipers: [], driver, lights, paint, plateMat,
-      lower: tank, lowerOriginal: tankGeo.attributes.position.array.slice(), model, detachable: [], shadow, bike: true,
+      lower: tank, lowerOriginal: tankGeo.attributes.position.array.slice(), model, detachable: [], shadow, bike: true, contact,
     };
   }
 
@@ -788,6 +1133,19 @@
         c.lights.tail.emissiveIntensity = state.brake ? 2.2 : state.night ? 0.9 : 0.4;
         c.lights.head.emissiveIntensity = state.night ? 2.5 : 0.6;
         c.lights.reverse.emissiveIntensity = state.reverse ? 1.8 : 0;
+        if (c.lights.stop) c.lights.stop.emissiveIntensity = state.brake ? 2.4 : 0;
+        // riflesso del cielo: col buio quasi sparisce, lo sporco lo spegne
+        if (c.sheen) c.sheen.opacity = (state.night ? 0.05 : 0.22) * (1 - 0.8 * state.dirt);
+        // ombre a contatto: solo con le ruote a terra
+        if (c.contact) {
+          const grounded = Math.abs(state.tilt) < (c.bike ? 0.9 : 0.12);
+          for (const m of c.contact) m.visible = grounded && pose.visible;
+        }
+        // chi guida gira la testa verso la curva
+        if (c.driver && c.driver.userData.neck) {
+          const nk = c.driver.userData.neck;
+          nk.rotation.y += (state.steer * 0.9 - nk.rotation.y) * Math.min(1, 4 * dt);
+        }
         const ind = state.indicator;
         c.lights.indL.emissiveIntensity = blink && (ind === -1 || ind === 2) ? 2.5 : 0;
         c.lights.indR.emissiveIntensity = blink && (ind === 1 || ind === 2) ? 2.5 : 0;
@@ -840,6 +1198,7 @@
   window.Car3D = {
     buildCarMesh,
     dentMesh: dent,
+    mergeStatic,
     FINISHES,
     RIMS: ["3 razze", "5 razze", "multirazze", "pieni"],
     attach(map, originLng, originLat) {
