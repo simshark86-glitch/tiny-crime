@@ -1,18 +1,35 @@
 // ============================================================================
 // MISSIONI — partono dal punto in cui si trova l'auto, sulle strade vere:
-//   consegna (ritiro e consegna a tempo), taxi (carica e porta un cliente),
-//   fuga (semina la polizia), inseguimento (ferma un'auto in fuga),
-//   parcheggio (tra due auto, senza toccarle). F abbandona.
-// Gli obiettivi sono colonne di luce; il GPS porta all'obiettivo.
+//   consegna (ritiro e consegna a tempo), taxi (clienti con carattere: di
+//   fretta, con paura o tranquilli), fuga (semina la polizia), inseguimento
+//   (ferma un'auto in fuga), parcheggio (tra due auto, senza toccarle),
+//   scorta (segui un'auto senza perderla né superarla), pedinamento (seguila
+//   a distanza senza farti vedere), ambulanza (porta un ferito all'ospedale),
+//   gara (contro tre auto, fino allo stesso arrivo), circuito (giri a tempo
+//   tra i punti di controllo del quartiere). F abbandona.
+// Gli obiettivi sono colonne di luce; il GPS porta all'obiettivo. Ogni
+// missione riuscita dà soldi del gioco ed esperienza; di notte o col brutto
+// tempo una volta e mezza.
 // ============================================================================
 
 (function () {
   const LIST = [
     { id: "consegna", name: "Consegna", description: "Ritira un pacco e consegnalo prima che scada il tempo." },
-    { id: "taxi", name: "Taxi", description: "Carica un cliente e portalo a destinazione: più veloce e pulito, più incassi." },
+    { id: "taxi", name: "Taxi", description: "Carica un cliente e portalo a destinazione. C'è chi ha fretta e chi ha paura." },
     { id: "fuga", name: "Fuga", description: "Parti con tre stelle: semina la polizia senza farti fermare." },
     { id: "inseguimento", name: "Inseguimento", description: "Un'auto arancione scappa: urtala 4 volte entro 3 minuti per fermarla." },
     { id: "parcheggio", name: "Parcheggio", description: "Parcheggia tra due auto senza toccarle: conta il tempo." },
+    { id: "scorta", name: "Scorta", description: "Segui l'auto nera fino all'arrivo: non perderla e non superarla." },
+    { id: "pedinamento", name: "Pedinamento", description: "Segui un'auto a distanza: troppo vicino ti scopre, troppo lontano la perdi." },
+    { id: "ambulanza", name: "Ambulanza", description: "Guida l'ambulanza: carica il ferito e portalo all'ospedale in tempo." },
+    { id: "gara", name: "Gara", description: "Tre avversari, un arrivo: chi arriva prima vince." },
+    { id: "circuito", name: "Circuito", description: "Due giri tra i punti di controllo del quartiere, a tempo." },
+  ];
+
+  const PASSENGERS = [
+    { id: "fretta", name: "di fretta", text: "Ho un treno, vada veloce!" },
+    { id: "paura", name: "con paura", text: "Piano, per favore: ho paura in macchina." },
+    { id: "normale", name: "tranquillo", text: "Faccia con calma." },
   ];
 
   function rnd(a, b) {
@@ -20,8 +37,9 @@
   }
 
   function create(ctx) {
-    const { car, traffic, getCar3d, message, origin } = ctx;
+    const { car, traffic, getCar3d, message } = ctx;
     const STATS = window.GameSettings.stats;
+    const C = window.Career;
     const panel = document.getElementById("mission");
     const titleEl = document.getElementById("mission-title");
     const textEl = document.getElementById("mission-text");
@@ -86,22 +104,45 @@
       return [car.x + Math.sin(a) * d, car.y + Math.cos(a) * d];
     }
 
+    function pay(base, xp) {
+      const r = C.reward(base, xp, ctx.conditions ? ctx.conditions() : null);
+      return ` Guadagno: ${r.money} €${r.bonus ? " (bonus brutto tempo o notte)" : ""}.`;
+    }
+
+    let lastFailed = null;
+    let lastFailedAt = 0;
     function finish(ok, text) {
+      if (!ok && m) {
+        lastFailed = m.id;
+        lastFailedAt = performance.now();
+        text += " Invio per riprovare.";
+      }
+      const STATS2 = window.GameSettings.stats;
+      if (ok) STATS2.missionsOk = (STATS2.missionsOk || 0) + 1;
+      else STATS2.missionsKo = (STATS2.missionsKo || 0) + 1;
       show(ok ? "Missione riuscita" : "Missione fallita", text);
       setBeacon(null);
       if (m && m.cleanup) m.cleanup();
       m = null;
       ctx.clearRoute();
+      if (ctx.onActive) ctx.onActive(null);
       window.GameSettings.saveStats();
       setTimeout(() => {
         if (!m) panel.hidden = true;
       }, 6000);
     }
 
-    function start(id) {
+    function spawnFollowTarget(extra) {
+      const g = traffic.graph();
+      const at = traffic.spawnPointOn(g, (e) => e.len > 15 && e.cls !== "service");
+      if (!at) return null;
+      return traffic.addVehicle("auto", at, Object.assign({ keep: true, target: true, distracted: false }, extra));
+    }
+
+    function start(id, resumed) {
       if (!hook()) {
         message("Aspetta che la mappa sia caricata");
-        return;
+        return false;
       }
       if (m) abort(true);
       const startImpacts = car.impactCount;
@@ -113,22 +154,23 @@
         show("Consegna", "Vai al punto giallo a ritirare il pacco.");
       } else if (id === "taxi") {
         const pickup = roadPointAway(80, 170) || far(80, 160);
+        const type = PASSENGERS[Math.floor(Math.random() * PASSENGERS.length)];
         const passenger = window.Meshes.person({ shirt: 0xf2b705 });
         traffic.scene().add(passenger.root);
-        m = { id, stage: "cliente", pickup, passenger, startImpacts, cleanup: () => passenger.root.parent && passenger.root.parent.remove(passenger.root) };
+        m = { id, stage: "cliente", pickup, passenger, type, startImpacts, fear: 0, cleanup: () => passenger.root.parent && passenger.root.parent.remove(passenger.root) };
         setBeacon(pickup, 0x3aa5dd);
         ctx.navigateTo(pickup);
-        show("Taxi", "Un cliente ti aspetta: fermati accanto a lui.");
+        show("Taxi", `Un cliente ${type.name} ti aspetta: fermati accanto a lui.`);
       } else if (id === "fuga") {
         m = { id, time: 0 };
         traffic.setWanted(3, "Fuga");
-        show("Fuga", "Semina la polizia: stai lontano dalle pattuglie finché le stelle si spengono.");
+        show("Fuga", "Semina la polizia: stai lontano dalle pattuglie finché le stelle si spengono. I nascondigli viola aiutano.");
       } else if (id === "inseguimento") {
         const g = traffic.graph();
         const at = traffic.spawnPointOn(g, (e) => e.len > 15);
         if (!at) {
           message("Nessuna strada adatta qui vicino: riprova più avanti");
-          return;
+          return false;
         }
         const target = traffic.addVehicle("auto", at, { target: true, vmax: 21, driver: 1.25, distracted: true, keep: true });
         if (target) {
@@ -142,14 +184,163 @@
         const spot = makeParkingSpot();
         if (!spot) {
           message("Nessuna via dritta qui vicino per parcheggiare: spostati e riprova");
-          return;
+          return false;
         }
         m = Object.assign({ id, time: 0, still: 0, startImpacts }, spot);
         setBeacon(spot.center, 0x22dd55);
         ctx.navigateTo(spot.center);
         show("Parcheggio", "Parcheggia nel posto verde tra le due auto, senza toccarle.");
+      } else if (id === "scorta") {
+        const vip = spawnFollowTarget({ model: "sportiva", color: "#1b1b1d", plate: "VIP 001", vmax: 13, driver: 1 });
+        if (!vip) {
+          message("Nessuna strada adatta qui vicino: riprova più avanti");
+          return false;
+        }
+        m = { id, vip, done: 0, goal: 1200, farT: 0, aheadT: 0, cleanup: () => traffic.vehicles.includes(vip) && traffic.removeVehicle(vip) };
+        show("Scorta", "Raggiungi l'auto nera (puntino arancione) e seguila fino all'arrivo.");
+      } else if (id === "pedinamento") {
+        const t = spawnFollowTarget({ vmax: 12, driver: 1 });
+        if (!t) {
+          message("Nessuna strada adatta qui vicino: riprova più avanti");
+          return false;
+        }
+        m = { id, t, done: 0, goal: 1000, closeT: 0, farT: 0, seen: false, cleanup: () => traffic.vehicles.includes(t) && traffic.removeVehicle(t) };
+        show("Pedinamento", "Segui l'auto (puntino arancione) tra 20 e 100 metri, senza farti vedere.");
+      } else if (id === "ambulanza") {
+        const pickup = roadPointAway(90, 170) || far(90, 160);
+        const patient = window.Meshes.person({ shirt: 0x9f2f3a });
+        patient.root.rotation.z = Math.PI / 2.2; // a terra
+        traffic.scene().add(patient.root);
+        m = { id, stage: "ferito", pickup, passenger: patient, time: 0, cleanup: () => {
+          patient.root.parent && patient.root.parent.remove(patient.root);
+          if (ctx.setTempLook) ctx.setTempLook(null);
+          if (ctx.setSiren) ctx.setSiren(false);
+        } };
+        if (ctx.setTempLook) ctx.setTempLook({ modelId: "furgone", color: "#f7f7f5", plate: "AMBUL", emergency: true });
+        if (ctx.setSiren) ctx.setSiren(true);
+        setBeacon(pickup, 0xd01818);
+        ctx.navigateTo(pickup);
+        show("Ambulanza", "Sirena accesa (H la spegne e la riaccende): raggiungi il ferito al punto rosso.");
+      } else if (id === "gara") {
+        if (!startRace()) {
+          message("Nessuna strada adatta qui vicino per la gara: spostati e riprova");
+          return false;
+        }
+      } else if (id === "circuito") {
+        if (!startCircuit()) {
+          message("Poche strade qui intorno per un circuito: spostati e riprova");
+          return false;
+        }
       }
-      ctx.onStart && ctx.onStart();
+      if (ctx.onActive) ctx.onActive(id);
+      if (resumed) message("Missione ripresa: " + (LIST.find((x) => x.id === id) || {}).name);
+      return true;
+    }
+
+    // --- Gara: tre avversari guidati dal gioco ---
+    function startRace() {
+      const g = traffic.graph();
+      if (!g) return false;
+      const goal = far(900, 1300);
+      const racers = [];
+      const colors = ["#1f4fbf", "#f2b705", "#1f7a3a"];
+      // si parte dall'incrocio più vicino, uno dietro l'altro
+      const n = window.RoadGraph.nearestNode(g, car.x, car.y);
+      const starts = n ? n.edges.filter((e) => e.len > 25 && !(e.oneway && e.a !== n)).map((e) => ({ e, dir: e.a === n ? 1 : -1 })) : [];
+      for (let i = 0; i < 3; i++) {
+        const st = starts.length ? starts[i % starts.length] : null;
+        const at = st ? { e: st.e, s: 5 + Math.floor(i / starts.length) * 7, dir: st.dir } : traffic.spawnPointOn(g, (e) => e.len > 10 && e.cls !== "service");
+        if (!at) continue;
+        const v = traffic.addVehicle("auto", at, { model: i === 1 ? "sportiva" : "utilitaria", color: colors[i], plate: `GARA ${i + 1}`, keep: true, target: true, distracted: true, update: racerUpdate });
+        if (!v) continue;
+        v.skill = 0.85 + Math.random() * 0.3;
+        v.goal = goal;
+        v.raceName = ["Blu", "Giallo", "Verde"][i];
+        v.speed = 0;
+        racers.push(v);
+      }
+      if (!racers.length) return false;
+      m = {
+        id: "gara", goal, racers, finished: [], countdown: 3, time: 0,
+        cleanup: () => racers.forEach((v) => traffic.vehicles.includes(v) && traffic.removeVehicle(v)),
+      };
+      setBeacon(goal, 0xff3b8d);
+      ctx.navigateTo(goal).then((xy) => {
+        if (xy && m && m.id === "gara") {
+          m.goal = xy;
+          racers.forEach((v) => (v.goal = xy));
+          setBeacon(xy, 0xff3b8d);
+        }
+      });
+      return true;
+    }
+
+    // Avversario: corre verso l'arrivo; se esce dalle strade lette (o è
+    // troppo lontano) continua "fuori scena" alla sua velocità media.
+    function racerUpdate(v, dt) {
+      if (!m || m.id !== "gara" || m.countdown > 0) {
+        v.speed = 0;
+        return;
+      }
+      if (v.finished) return;
+      const toGoal = Math.hypot(v.goal[0] - v.x, v.goal[1] - v.y);
+      if (v.virtual !== undefined) {
+        v.virtual -= 17 * v.skill * dt;
+        if (v.virtual <= 0) arrive(v);
+        return;
+      }
+      if (toGoal < 14) return arrive(v);
+      const far = Math.hypot(v.x - car.x, v.y - car.y) > 220;
+      // in curva frena: guarda dove porta la strada
+      const target = 24 * v.skill * (v.edge.cls === "street" || v.edge.cls === "service" ? 0.7 : 1);
+      v.speed += Math.max(-8 * dt, Math.min(4 * dt, target - v.speed));
+      if (!traffic.advanceToward(v, v.speed * dt, v.goal) || far) {
+        v.virtual = toGoal * 1.25;
+        v.ghost = true;
+        v.mesh.root.visible = false;
+      }
+    }
+
+    function arrive(v) {
+      v.finished = true;
+      v.speed = 0;
+      if (m && m.id === "gara" && !m.finished.includes(v)) {
+        m.finished.push(v);
+        message(`${v.raceName} è arrivato (${m.finished.length}°)`);
+      }
+    }
+
+    // --- Circuito: punti di controllo in giro attorno all'auto ---
+    function startCircuit() {
+      const g = traffic.graph();
+      if (!g) return false;
+      const nodes = [...g.nodes.values()].filter((n) => {
+        const d = Math.hypot(n.x - car.x, n.y - car.y);
+        return d > 50 && d < 150 && n.edges.length >= 2;
+      });
+      if (nodes.length < 6) return false;
+      // un punto per settore, in senso orario a partire dal muso
+      const sectors = 6;
+      const pts = [];
+      for (let k = 0; k < sectors; k++) {
+        const a0 = car.theta + (k * Math.PI * 2) / sectors;
+        let best = null;
+        let bestD = Infinity;
+        for (const n of nodes) {
+          const a = Math.atan2(n.x - car.x, n.y - car.y);
+          const da = Math.abs(((a - a0 + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
+          if (da < bestD) {
+            bestD = da;
+            best = n;
+          }
+        }
+        if (best && !pts.some((p) => p[0] === best.x && p[1] === best.y)) pts.push([best.x, best.y]);
+      }
+      if (pts.length < 4) return false;
+      m = { id: "circuito", pts, next: 0, lap: 1, laps: 2, lapTime: 0, total: 0, best: Infinity };
+      setBeacon(pts[0], 0x22c3ff);
+      show("Circuito", `Giro 1 di 2 · punto 1 di ${pts.length}. Passa nei punti azzurri, nell'ordine.`);
+      return true;
     }
 
     function makeParkingSpot() {
@@ -190,6 +381,7 @@
       m = null;
       setBeacon(null);
       ctx.clearRoute();
+      if (ctx.onActive) ctx.onActive(null);
       if (silent) panel.hidden = true;
       else show("Missione abbandonata", "Scegli un'altra missione dal menu (P).");
       if (!silent) setTimeout(() => (panel.hidden = !m ? true : panel.hidden), 4000);
@@ -201,6 +393,13 @@
 
     function fmt(s) {
       return `${Math.floor(s / 60)}:${String(Math.max(0, Math.floor(s % 60))).padStart(2, "0")}`;
+    }
+
+    // Distanza lungo la direzione di un veicolo: + = l'auto è davanti a lui.
+    function aheadOf(v) {
+      const dx = car.x - v.x;
+      const dy = car.y - v.y;
+      return { along: dx * v.hx + dy * v.hy, lat: Math.abs(dx * v.hy - dy * v.hx), dist: Math.hypot(dx, dy) };
     }
 
     function update(dt) {
@@ -228,7 +427,10 @@
           if (m.time <= 0) return finish(false, "Tempo scaduto.");
           if (near(m.drop, 8) && car.speedKmh < 10) {
             STATS.deliveries += 1;
-            finish(true, `Consegnato con ${fmt(m.time)} di anticipo.`);
+            const t = m.time;
+            const hits = car.impactCount - m.startImpacts;
+            const ruined = Math.min(0.8, hits * 0.15);
+            finish(true, `Consegnato con ${fmt(t)} di anticipo${hits ? `, pacco rovinato del ${Math.round(ruined * 100)}%` : ""}.` + pay(Math.round((30 + t / 3) * (1 - ruined)), 120));
           }
         }
       } else if (m.id === "taxi") {
@@ -241,6 +443,7 @@
             m.stage = "corsa";
             m.ride = 0;
             m.dist = Math.hypot(drop[0] - car.x, drop[1] - car.y);
+            m.limit = m.dist / 10 + 25; // per chi ha fretta
             m.rideImpacts = car.impactCount;
             setBeacon(drop, 0x3aa5dd);
             ctx.navigateTo(drop).then((xy) => {
@@ -249,16 +452,40 @@
                 setBeacon(xy, 0x3aa5dd);
               }
             });
-            message("Cliente a bordo");
+            message(`Cliente a bordo: «${m.type.text}»`);
           }
         } else {
           m.ride += dt;
           const hits = car.impactCount - m.rideImpacts;
-          const fare = Math.max(3, 4 + (m.dist / 1000) * 2.5 + Math.max(0, m.dist / 9 - m.ride) * 0.05 - hits * 1.5);
-          show("Taxi", `Porta il cliente al punto azzurro. Corsa: ${fmt(m.ride)} · urti: ${hits} · tassametro: ${fare.toFixed(2).replace(".", ",")} €`);
+          // paura: accelerazioni forti, curve veloci, oltre i 60 km/h
+          if (m.type.id === "paura") {
+            const scary = Math.abs(car.ax) > 4.5 || Math.abs(car.tireLatAcc) > 4.5 || car.speedKmh > 60;
+            if (scary) {
+              m.fear = Math.min(100, m.fear + dt * 25);
+              if (!m.shout || m.ride - m.shout > 4) {
+                m.shout = m.ride;
+                message("Cliente: «Piano!»");
+              }
+            } else {
+              m.fear = Math.max(0, m.fear - dt * 4);
+            }
+          }
+          if (m.type.id === "fretta" && car.speedKmh < 25 && m.ride > 8 && (!m.shout || m.ride - m.shout > 7)) {
+            m.shout = m.ride;
+            message(["Cliente: «Più veloce!»", "Cliente: «Dai, che è tardi!»", "Cliente: «Passi di là, si fa prima!»"][Math.floor(Math.random() * 3)]);
+          }
+          if (m.type.id === "fretta" && m.ride > m.limit && !m.late) {
+            m.late = true;
+            message("Cliente: «Ormai ho perso il treno…»");
+          }
+          let fare = Math.max(3, 4 + (m.dist / 1000) * 2.5 + Math.max(0, m.dist / 9 - m.ride) * 0.05 - hits * 1.5);
+          if (m.type.id === "fretta") fare *= m.late ? 0.6 : 1.5;
+          if (m.type.id === "paura") fare *= 1.5 - m.fear / 100;
+          const extra = m.type.id === "fretta" ? ` · tempo: ${fmt(Math.max(0, m.limit - m.ride))}` : m.type.id === "paura" ? ` · paura: ${Math.round(m.fear)}%` : "";
+          show("Taxi", `Cliente ${m.type.name}: portalo al punto azzurro. Corsa: ${fmt(m.ride)}${extra} · urti: ${hits} · tassametro: ${fare.toFixed(2).replace(".", ",")} €`);
           if (near(m.drop, 8) && car.speedKmh < 5) {
             STATS.taxiRides += 1;
-            finish(true, `Cliente arrivato. Incasso: ${fare.toFixed(2).replace(".", ",")} € (soldi del gioco).`);
+            finish(true, `Cliente arrivato.` + pay(Math.round(fare * 3), 100));
           }
         }
       } else if (m.id === "fuga") {
@@ -294,8 +521,133 @@
         if (m.still > 1) {
           const best = STATS.bestParkingS;
           if (!best || m.time < best) STATS.bestParkingS = m.time;
-          finish(true, `Parcheggiata in ${m.time.toFixed(1).replace(".", ",")} s${!best || m.time < best ? " · record!" : ""}.`);
+          const t = m.time;
+          finish(true, `Parcheggiata in ${t.toFixed(1).replace(".", ",")} s${!best || t < best ? " · record!" : ""}.` + pay(20 + Math.max(0, Math.round(40 - t)), 80));
         }
+      } else if (m.id === "scorta") {
+        const v = m.vip;
+        if (!traffic.vehicles.includes(v)) return finish(false, "L'auto da scortare è sparita.");
+        const r = aheadOf(v);
+        // prima la si raggiunge (un minuto di tempo), poi si conta
+        if (!m.reached) {
+          m.reachT = (m.reachT || 0) + dt;
+          show("Scorta", `Raggiungi l'auto nera: ${Math.round(r.dist)} m · ${fmt(60 - m.reachT)}`);
+          if (r.dist < 50) m.reached = true;
+          else if (m.reachT > 60) return finish(false, "Non l'hai raggiunta in tempo.");
+          return;
+        }
+        m.done += v.speed * dt;
+        m.farT = r.dist > 90 ? m.farT + dt : 0;
+        m.aheadT = r.along > 3 && r.lat < 5 ? m.aheadT + dt : 0;
+        const warn = r.dist > 60 ? " · troppo lontano!" : m.aheadT > 0 ? " · non superarla!" : "";
+        show("Scorta", `Strada fatta: ${Math.round(m.done)} di ${m.goal} m · distanza: ${Math.round(r.dist)} m${warn}`);
+        if (m.farT > 6) return finish(false, "L'hai persa: troppo lontano.");
+        if (m.aheadT > 2) return finish(false, "L'hai superata: la scorta sta dietro.");
+        if (m.done >= m.goal) return finish(true, "Arrivati sani e salvi." + pay(70, 160));
+      } else if (m.id === "pedinamento") {
+        const v = m.t;
+        if (!traffic.vehicles.includes(v)) return finish(false, "L'auto è sparita.");
+        const r = aheadOf(v);
+        if (!m.reached) {
+          m.reachT = (m.reachT || 0) + dt;
+          show("Pedinamento", `Avvicinati all'auto (puntino arancione): ${Math.round(r.dist)} m · ${fmt(60 - m.reachT)}`);
+          if (r.dist < 90) m.reached = true;
+          else if (m.reachT > 60) return finish(false, "Non l'hai raggiunta in tempo.");
+          return;
+        }
+        m.done += v.speed * dt;
+        m.closeT = r.dist < 20 ? m.closeT + dt : Math.max(0, m.closeT - dt);
+        m.farT = r.dist > 110 ? m.farT + dt : 0;
+        const state = r.dist < 20 ? "troppo vicino!" : r.dist > 100 ? "troppo lontano!" : "bene";
+        show("Pedinamento", `Strada fatta: ${Math.round(m.done)} di ${m.goal} m · distanza: ${Math.round(r.dist)} m · ${state}`);
+        if (m.closeT > 3) {
+          v.driver = 1.5;
+          v.vmax = 22;
+          return finish(false, "Ti ha scoperto e scappa.");
+        }
+        if (m.farT > 6) return finish(false, "L'hai persa di vista.");
+        if (m.done >= m.goal) return finish(true, "Pedinamento riuscito: non ti ha mai visto." + pay(60, 150));
+      } else if (m.id === "ambulanza") {
+        m.time += dt;
+        if (m.stage === "ferito") {
+          show("Ambulanza", `Raggiungi il ferito al punto rosso. Tempo: ${fmt(m.time)}`);
+          if (near(m.pickup, 7) && car.speedKmh < 3) {
+            m.passenger.root.parent && m.passenger.root.parent.remove(m.passenger.root);
+            m.passenger = null;
+            const h = ctx.hospital ? ctx.hospital() : null;
+            const drop = h ? [h.x, h.y] : far(700, 1200);
+            m.drop = drop;
+            m.stage = "ospedale";
+            m.limit = Math.hypot(drop[0] - car.x, drop[1] - car.y) / 8 + 45;
+            m.left = m.limit;
+            setBeacon(drop, 0xd01818);
+            ctx.navigateTo(drop).then((xy) => {
+              if (xy && m && m.drop === drop && !h) {
+                m.drop = xy;
+                setBeacon(xy, 0xd01818);
+              }
+            });
+            message(h && h.name ? `Ferito a bordo: all'ospedale (${h.name})` : "Ferito a bordo: all'ospedale!");
+          }
+        } else {
+          m.left -= dt;
+          if (m.hitsSeen === undefined) m.hitsSeen = car.impactCount;
+          if (car.impactCount !== m.hitsSeen) {
+            m.hitsSeen = car.impactCount;
+            if (car.lastImpact > 2) {
+              m.left -= 5;
+              message("Il ferito peggiora: −5 s");
+            }
+          }
+          show("Ambulanza", `Porta il ferito all'ospedale (punto rosso). Tempo: ${fmt(m.left)}`);
+          if (m.left <= 0) return finish(false, "Troppo tardi.");
+          if (near(m.drop, 9) && car.speedKmh < 5) return finish(true, `Ferito all'ospedale con ${fmt(m.left)} di margine.` + pay(60 + Math.round(m.left / 2), 160));
+        }
+      } else if (m.id === "gara") {
+        if (m.countdown > 0) {
+          const before = Math.ceil(m.countdown);
+          m.countdown -= dt;
+          const after = Math.ceil(m.countdown);
+          if (after !== before && ctx.toast) ctx.toast(after > 0 ? String(after) : "Via!");
+          show("Gara", m.countdown > 0 ? `Si parte tra ${after}…` : "Via!");
+          return;
+        }
+        m.time += dt;
+        const myD = Math.hypot(m.goal[0] - car.x, m.goal[1] - car.y);
+        if (myD < 14) {
+          const pos = m.finished.length + 1;
+          const prize = [120, 60, 30, 10][pos - 1];
+          return finish(pos === 1, `Sei arrivato ${pos}° in ${fmt(m.time)}.` + (prize ? pay(prize, 220 - pos * 40) : ""));
+        }
+        // posizione: chi è più vicino all'arrivo (in linea d'aria)
+        const others = m.racers.filter((v) => !m.finished.includes(v)).map((v) => (v.virtual !== undefined ? v.virtual / 1.25 : Math.hypot(m.goal[0] - v.x, m.goal[1] - v.y)));
+        const pos = m.finished.length + 1 + others.filter((d) => d < myD).length;
+        const left = m.racers.filter((v) => !m.finished.includes(v));
+        let leader = pos === 1 ? "tu" : m.finished[0] ? m.finished[0].raceName : null;
+        if (!leader && left.length) leader = left.reduce((a, b) => ((a.virtual !== undefined ? a.virtual / 1.25 : Math.hypot(m.goal[0] - a.x, m.goal[1] - a.y)) < (b.virtual !== undefined ? b.virtual / 1.25 : Math.hypot(m.goal[0] - b.x, m.goal[1] - b.y)) ? a : b)).raceName;
+        show("Gara", `Posizione: ${pos}° di ${m.racers.length + 1} · in testa: ${leader} · all'arrivo: ${Math.round(myD)} m · tempo: ${fmt(m.time)}`);
+      } else if (m.id === "circuito") {
+        m.lapTime += dt;
+        m.total += dt;
+        const p = m.pts[m.next];
+        if (near(p, 11)) {
+          m.next += 1;
+          if (m.next >= m.pts.length) {
+            m.next = 0;
+            if (m.lapTime < m.best) m.best = m.lapTime;
+            message(`Giro ${m.lap}: ${fmt(m.lapTime)}`);
+            m.lap += 1;
+            m.lapTime = 0;
+            if (m.lap > m.laps) {
+              const prev = STATS.bestLapS || 0;
+              const rec = !prev || m.best < prev;
+              if (rec) STATS.bestLapS = m.best;
+              return finish(true, `Circuito finito in ${fmt(m.total)}, giro migliore ${fmt(m.best)}${rec ? " · record!" : ""}.` + pay(50, 140));
+            }
+          }
+          setBeacon(m.pts[m.next], 0x22c3ff);
+        }
+        show("Circuito", `Giro ${m.lap} di ${m.laps} · punto ${m.next + 1} di ${m.pts.length} · giro: ${fmt(m.lapTime)}${m.best < Infinity ? ` · migliore: ${fmt(m.best)}` : ""}`);
       }
     }
 
@@ -307,14 +659,18 @@
       get active() {
         return m ? m.id : null;
       },
+      // gara e circuito: contano anche se si urta
       onDrift() {},
       onArrive() {},
       onEscape() {
-        if (m && m.id === "fuga") finish(true, `Polizia seminata in ${fmt(m.time)}.`);
+        if (m && m.id === "fuga") finish(true, `Polizia seminata in ${fmt(m.time)}.` + pay(60, 150));
       },
       onBusted() {
         if (m && m.id === "fuga") finish(false, "Ti hanno fermato.");
         else if (m && m.id !== "inseguimento") abort(true);
+      },
+      onDestroyed() {
+        if (m) finish(false, "Auto distrutta.");
       },
       onVehicleHit(v) {
         if (m && m.id === "inseguimento" && v === m.target) {
@@ -325,12 +681,31 @@
             v.crashTimer = 20;
             v.hazard = true;
             STATS.arrests += 1;
-            finish(true, "Auto fermata!");
+            finish(true, "Auto fermata!" + pay(80, 180));
           }
         }
+        if (m && m.id === "scorta" && v === m.vip) finish(false, "Hai urtato l'auto da scortare.");
+        if (m && m.id === "pedinamento" && v === m.t) finish(false, "L'hai urtata: ti ha scoperto.");
+      },
+      // Dove puntare la freccia dell'obiettivo (senza GPS): { x, y } o null
+      pointer() {
+        if (!m) return null;
+        if (m.id === "circuito") return { x: m.pts[m.next][0], y: m.pts[m.next][1] };
+        if (m.id === "scorta" && traffic.vehicles.includes(m.vip)) return { x: m.vip.x, y: m.vip.y };
+        if (m.id === "pedinamento" && traffic.vehicles.includes(m.t)) return { x: m.t.x, y: m.t.y };
+        if (m.id === "inseguimento" && traffic.vehicles.includes(m.target)) return { x: m.target.x, y: m.target.y };
+        return null;
+      },
+      retry() {
+        if (!lastFailed || m || performance.now() - lastFailedAt > 10000) return false;
+        const id = lastFailed;
+        lastFailed = null;
+        return start(id);
       },
       dots() {
-        return beaconAt ? [{ x: beaconAt[0], y: beaconAt[1], color: "#ffc400", r: 5 }] : [];
+        const out = beaconAt ? [{ x: beaconAt[0], y: beaconAt[1], color: "#ffc400", r: 5 }] : [];
+        if (m && m.id === "circuito") m.pts.forEach((p, i) => i !== m.next && out.push({ x: p[0], y: p[1], color: "#22c3ff", r: 3 }));
+        return out;
       },
     };
   }

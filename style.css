@@ -1075,3 +1075,146 @@ body.touch #speed-limit {
     font-size: 12px;
   }
 }
+
+
+/* ==== 0.4.0 ==== */
+/* Carriera in alto a destra: soldi, livello, danni, benzina */
+#hud-career {
+  position: fixed;
+  top: 64px;
+  right: 16px;
+  z-index: 6;
+  display: grid;
+  gap: 4px;
+  min-width: 150px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(15, 17, 21, 0.72);
+  color: #fff;
+  font: 600 13px/1.25 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  pointer-events: none;
+}
+#hud-money { font-size: 16px; }
+#hud-level { color: #ffcc66; }
+.hud-bar { display: grid; grid-template-columns: 58px 1fr; align-items: center; gap: 6px; font-weight: 500; font-size: 12px; }
+.hud-bar-track { height: 6px; border-radius: 3px; background: rgba(255, 255, 255, 0.18); overflow: hidden; }
+.hud-bar-track span { display: block; height: 100%; width: 0; border-radius: 3px; background: #66bb6a; transition: width 0.3s; }
+#hud-damage { background: #ef5350; }
+#hud-fuel.low { background: #ffb74d; }
+body.menu-open #hud-career, body.map-mode #hud-career { display: none; }
+
+/* Messaggi di soldi, livello e cartoline */
+#toast {
+  position: fixed;
+  left: 50%;
+  top: 28%;
+  transform: translateX(-50%);
+  z-index: 8;
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgba(15, 17, 21, 0.85);
+  color: #fff;
+  font: 600 16px/1.3 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  text-align: center;
+  opacity: 0;
+  transition: opacity 0.25s;
+  pointer-events: none;
+  max-width: min(90vw, 520px);
+}
+#toast.on { opacity: 1; }
+
+/* Posto speciale (distributore, carrozzeria, nascondiglio) */
+#place-panel {
+  position: fixed;
+  left: 50%;
+  bottom: 120px;
+  transform: translateX(-50%);
+  z-index: 9;
+  width: min(92vw, 420px);
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(15, 17, 21, 0.9);
+  color: #fff;
+  font: 14px/1.4 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+}
+#place-title { font-weight: 700; font-size: 16px; margin-bottom: 4px; }
+
+/* Schermata di caricamento sopra la mappa vista dall'alto */
+#loading {
+  position: fixed;
+  left: 50%;
+  top: 18px;
+  transform: translateX(-50%);
+  z-index: 30;
+  padding: 10px 18px;
+  border-radius: 12px;
+  background: rgba(15, 17, 21, 0.8);
+  color: #fff;
+  text-align: center;
+  font: 14px/1.35 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  transition: opacity 0.6s;
+  pointer-events: none;
+}
+#loading-name { font-weight: 700; font-size: 18px; }
+#loading.done { opacity: 0; }
+
+/* Effetti sullo schermo */
+#fx-canvas, #fx-tint, #fx-glare, #fx-fade {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+#fx-canvas { z-index: 3; }
+#fx-tint { z-index: 2; mix-blend-mode: soft-light; transition: background 2s; }
+#fx-glare { z-index: 4; }
+#fx-fade { z-index: 40; background: #000; opacity: 0; }
+body.map-mode #fx-canvas, body.map-mode #fx-tint, body.map-mode #fx-glare { display: none; }
+#telemetry {
+  position: fixed;
+  right: 16px;
+  bottom: 120px;
+  z-index: 7;
+  border-radius: 10px;
+  pointer-events: none;
+}
+
+/* Menu: carriera e garage */
+.menu-career { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: center; margin: 0 0 12px; font-size: 14px; color: inherit; }
+.menu-xp { display: inline-block; width: 90px; height: 6px; border-radius: 3px; background: rgba(127, 127, 127, 0.3); overflow: hidden; }
+.menu-xp span { display: block; height: 100%; background: #ffb300; }
+.garage-choice { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.garage-choice button { display: grid; gap: 2px; padding: 8px 12px; border-radius: 10px; font: inherit; cursor: pointer; }
+.garage-choice button[aria-pressed="true"] { outline: 2px solid #c8161b; }
+.garage-choice button:disabled { opacity: 0.45; cursor: not-allowed; }
+.garage-choice small { font-size: 11px; }
+.garage-number { width: 4em; font: inherit; padding: 6px 8px; border-radius: 8px; }
+.menu-postcards { margin: 0; padding-left: 20px; columns: 2; }
+@media (max-width: 560px) {
+  #hud-career { top: auto; bottom: 150px; right: 8px; min-width: 120px; font-size: 12px; }
+  .menu-postcards { columns: 1; }
+  #telemetry { right: 8px; bottom: 210px; transform: scale(0.85); transform-origin: right bottom; }
+}
+
+/* ==== 0.5.0 ==== */
+[hidden] { display: none !important; }
+#hud-clock { font-weight: 500; font-size: 12px; color: #cfd2d6; }
+#hud-fuel-hint { font-weight: 500; font-size: 12px; color: #ffb74d; }
+#hud-damage-wrap.alarm #hud-damage { animation: tc-blink 0.6s steps(2) infinite; }
+@keyframes tc-blink { 50% { opacity: 0.25; } }
+#wanted.up { animation: tc-blink 0.25s steps(2) 6; }
+#target-arrow {
+  position: fixed; left: 50%; top: 92px; transform: translateX(-50%); z-index: 6;
+  display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px;
+  background: rgba(15, 17, 21, 0.75); color: #fff; font: 600 14px/1 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  pointer-events: none;
+}
+#target-arrow svg { width: 22px; height: 22px; fill: #ff9a1a; transition: transform 0.15s; }
+#bust-bar {
+  position: fixed; left: 50%; bottom: 110px; transform: translateX(-50%); z-index: 8;
+  width: min(80vw, 320px); padding: 8px 10px; border-radius: 10px; background: rgba(120, 10, 10, 0.85);
+  color: #fff; font: 600 13px/1.3 -apple-system, "Segoe UI", Roboto, Arial, sans-serif; text-align: center;
+}
+#bust-bar span { display: block; height: 6px; margin-top: 6px; border-radius: 3px; background: #fff; width: 0; }
+.menu-legend { display: grid; grid-template-columns: 18px 1fr; gap: 6px 10px; align-items: center; margin: 8px 0; font-size: 14px; }
+.menu-legend i { display: block; width: 12px; height: 12px; border-radius: 3px; border: 1px solid #111; }
+body.menu-open #target-arrow, body.map-mode #target-arrow, body.menu-open #bust-bar { display: none !important; }

@@ -42,8 +42,15 @@
     ["M", "mappa, ricerca e percorso GPS"],
     ["P / Esc", "pausa e menu"],
     ["N", "audio sì / no"],
-    ["R", "rimetti l'auto alla partenza (e riparala)"],
+    ["R", "ripara l'auto e la rimette sulla strada più vicina (capovolta: in piedi lì)"],
+    ["B", "riavvolgi gli ultimi 5 secondi"],
+    ["V", "scendi a piedi / sali (anche su un'altra auto ferma)"],
+    ["Maiuscole", "a piedi: corri"],
+    ["T", "telemetria"],
+    ["H (ambulanza)", "sirena accesa / spenta"],
     ["F", "abbandona la missione in corso"],
+    ["Invio", "riprova la missione appena fallita"],
+    ["Maiuscole + R", "torna alla partenza"],
   ];
 
   function create(h) {
@@ -106,9 +113,11 @@
     function renderHome() {
       card.append(
         el("div", { class: "menu-brand" }, [el("div", { class: "menu-title", text: "Tiny Crime" }), el("div", { class: "menu-sub", text: started ? "Pausa" : "Guida nelle mappe di Mapbox" })]),
+        careerLine(),
         el("div", { class: "menu-main" }, [
           el("button", { type: "button", class: "menu-primary", text: started ? "Riprendi" : "Gioca", on: { click: () => { started = true; close(); h.onPlay(); } } }),
           el("button", { type: "button", text: "Garage", on: { click: () => { panel = "garage"; render(); } } }),
+          el("button", { type: "button", text: "Carriera e cartoline", on: { click: () => { panel = "carriera"; render(); } } }),
           el("button", { type: "button", text: "Missioni", on: { click: () => { panel = "missioni"; render(); } } }),
           el("button", { type: "button", text: "Opzioni", on: { click: () => { panel = "opzioni"; render(); } } }),
           el("button", { type: "button", text: "Statistiche", on: { click: () => { panel = "stats"; render(); } } }),
@@ -119,8 +128,40 @@
       );
     }
 
+    function careerLine() {
+      const C = window.Career;
+      if (!C) return null;
+      const place = S.start && S.start.name ? ` · ${S.start.name}` : "";
+      return el("div", { class: "menu-career" }, [
+        el("span", { text: `Livello ${C.level}` }),
+        el("span", { class: "menu-xp" }, [el("span", { style: `width:${Math.round(C.levelProgress * 100)}%` })]),
+        el("span", { text: `${C.money.toFixed(0)} € del gioco${place}` }),
+      ]);
+    }
+
+    // Scelta con il lucchetto per le cose da sbloccare col livello.
+    function choice(label, options, get, set) {
+      const C = window.Career;
+      const wrap = el("div", { class: "garage-choice", role: "group", "aria-label": label });
+      for (const [type, value, text] of options) {
+        const ok = !C || C.unlocked(type, value);
+        wrap.append(el("button", {
+          type: "button", "aria-pressed": get() === value ? "true" : "false", disabled: !ok,
+          title: ok ? text : `Si sblocca al livello ${C.unlockLevel(type, value)}`,
+          on: { click: () => { set(value); window.GameSettings.save(); h.onLook(S.look); render(); } },
+        }, [el("span", { text }), ok ? null : el("small", { text: `livello ${C.unlockLevel(type, value)}` })]));
+      }
+      return wrap;
+    }
+
     function renderGarage() {
       card.append(header("Garage", true));
+      const cl = careerLine();
+      if (cl) {
+        const C = window.Career;
+        const next = C.LEVELS[C.level];
+        card.append(cl, el("p", { class: "menu-note", text: next ? `Prossimo sblocco al livello ${C.level + 1}: ${next.unlock.label}.` : "Hai sbloccato tutto." }));
+      }
       const models = el("div", { class: "garage-models" });
       for (const [id, m] of Object.entries(CAR_MODELS)) {
         const p = m.physics;
@@ -130,7 +171,7 @@
             on: { click: () => { S.look.modelId = id; window.GameSettings.save(); h.onLook(S.look); render(); } },
           }, [
             el("strong", { text: m.name }),
-            el("small", { text: `${p.mass} kg · ${(m.body.L).toFixed(1).replace(".", ",")} m · 0-100 in ${String(m.measured.zeroTo100S).replace(".", ",")} s · massima ${m.measured.vmaxKmh} km/h` }),
+            el("small", { text: `${p.mass} kg · ${(m.body.L).toFixed(1).replace(".", ",")} m · 0-100 in ${String(m.measured.zeroTo100S).replace(".", ",")} s · massima ${m.measured.vmaxKmh} km/h${p.drivetrain === "awd" ? " · 4x4" : ""}` }),
           ])
         );
       }
@@ -148,7 +189,57 @@
         type: "text", maxlength: 9, value: S.look.plate, class: "garage-plate", "aria-label": "Testo della targa",
         on: { change: (e) => { S.look.plate = e.target.value.toUpperCase().slice(0, 9); window.GameSettings.save(); h.onLook(S.look); } },
       });
-      card.append(plate, el("p", { class: "menu-note", text: "Cambiare auto la rimette nuova: ammaccature riparate." }));
+      card.append(plate);
+      const lk = S.look;
+      card.append(
+        el("h3", { text: "Vernice" }),
+        choice("Vernice", [["finish", "lucida", "Lucida"], ["finish", "metallizzata", "Metallizzata"], ["finish", "opaca", "Opaca"]], () => lk.finish, (v) => (lk.finish = v)),
+        el("h3", { text: "Cerchi" }),
+        choice("Cerchi", window.Car3D.RIMS.map((r) => ["rims", r, r[0].toUpperCase() + r.slice(1)]), () => lk.rims, (v) => (lk.rims = v)),
+        el("h3", { text: "Livrea" }),
+        choice("Strisce", [["stripes", "nessuna", "Senza strisce"], ["stripes", "centrali", "Strisce centrali"], ["stripes", "laterali", "Strisce laterali"]], () => lk.livery.stripes, (v) => (lk.livery.stripes = v))
+      );
+      const C = window.Career;
+      const numOk = !C || C.unlocked("number", true);
+      const stickOk = !C || C.unlocked("sticker", true);
+      card.append(
+        row("Numero di gara", el("input", {
+          type: "text", inputmode: "numeric", maxlength: 2, value: lk.livery.number, class: "garage-number", disabled: !numOk, "aria-label": "Numero di gara (vuoto = nessuno)",
+          on: { change: (e) => { lk.livery.number = e.target.value.replace(/\D/g, "").slice(0, 2); window.GameSettings.save(); h.onLook(S.look); } },
+        }), numOk ? "vuoto = nessuno" : `si sblocca al livello ${C.unlockLevel("number", true)}`),
+        row("Adesivo Tiny Crime", el("input", { type: "checkbox", checked: lk.livery.sticker, disabled: !stickOk, on: { change: (e) => { lk.livery.sticker = e.target.checked; window.GameSettings.save(); h.onLook(S.look); } } }), stickOk ? null : `si sblocca al livello ${C.unlockLevel("sticker", true)}`)
+      );
+      const st = S.setup;
+      card.append(
+        el("h3", { text: "Assetto" }),
+        row("Molle", slider(() => st.springs, (v) => { st.springs = v; h.onSetup(st); }, 0, 1, 0.1), "morbide ↔ rigide"),
+        row("Barra antirollio", slider(() => st.arb, (v) => { st.arb = v; h.onSetup(st); }, 0, 1, 0.1), "più rigida dietro (sovrasterzo) ↔ davanti (sottosterzo)"),
+        row("Altezza da terra", slider(() => st.height, (v) => { st.height = v; h.onSetup(st); }, 0, 1, 0.1), "bassa: più stabile, ma tocca sui dossi"),
+        row("Autobloccante", slider(() => st.lsd, (v) => { st.lsd = v; h.onSetup(st); }, 0, 1, 0.1), "aperto: la ruota interna pattina ↔ chiuso: spingono tutte e due"),
+        el("p", { class: "menu-note", text: "Cambiare auto la rimette nuova: ammaccature riparate. Vernice, cerchi e livree si sbloccano salendo di livello." })
+      );
+    }
+
+    function renderCareer() {
+      const C = window.Career;
+      card.append(header("Carriera e cartoline", true));
+      const next = C.LEVELS[C.level];
+      card.append(el("dl", { class: "menu-stats" }, [
+        el("dt", { text: "Livello" }), el("dd", { text: `${C.level}${next ? ` (prossimo: ${next.unlock.label})` : " (massimo)"}` }),
+        el("dt", { text: "Esperienza" }), el("dd", { text: `${C.data.xp} punti` }),
+        el("dt", { text: "Soldi del gioco" }), el("dd", { text: `${C.money.toFixed(2).replace(".", ",")} €` }),
+        el("dt", { text: "Danni all'auto" }), el("dd", { text: `${Math.round(C.damage * 100)}%` }),
+        el("dt", { text: "Benzina" }), el("dd", { text: `${Math.round(C.fuel * 100)}%` }),
+        el("dt", { text: "Zone di velocità con record" }), el("dd", { text: String(Object.keys(C.data.zones).length) }),
+        el("dt", { text: "Tratti di strada percorsi" }), el("dd", { text: `${C.data.visited.length} (celle di circa 10 m)` }),
+      ]));
+      const cards = Object.values(C.data.postcards).sort((a, b) => b.at - a.at);
+      card.append(el("h3", { text: `Cartoline (${cards.length})` }));
+      if (!cards.length) card.append(el("p", { class: "menu-note", text: "Fermati vicino a un monumento, un museo o una chiesa famosa (stella viola sulla minimappa) per prendere la cartolina." }));
+      else card.append(el("ul", { class: "menu-postcards" }, cards.map((c) => el("li", { text: c.name }))));
+      card.append(el("button", { type: "button", class: "menu-danger", text: "Ricomincia la carriera", on: { click: () => {
+        if (window.confirm("Ricominciare da capo? Soldi, livello, cartoline e strade percorse si perdono e non si possono recuperare.")) { C.reset(); render(); }
+      } } }));
     }
 
     function renderOptions() {
@@ -179,15 +270,25 @@
         row("Meteo", select([["sereno", "Sereno"], ["pioggia", "Pioggia"], ["neve", "Neve"], ["nebbia", "Nebbia"], ["variabile", "Variabile"]], () => w.weather, (v) => { w.weather = v; h.onWorld(w); })),
         row("Traffico", slider(() => w.traffic, (v) => { w.traffic = v; h.onWorld(w); }, 0, 1, 0.1)),
         row("Pedoni e ciclisti", slider(() => w.pedestrians, (v) => { w.pedestrians = v; h.onWorld(w); }, 0, 1, 0.1)),
-        row("Polizia", toggle(() => w.police, (v) => { w.police = v; h.onWorld(w); }))
+        row("Polizia", toggle(() => w.police, (v) => { w.police = v; h.onWorld(w); })),
+        row("Benzina", toggle(() => w.fuel, (v) => { w.fuel = v; h.onWorld(w); }), "si consuma e si fa il pieno ai distributori verdi"),
+        row("Riparti da dove eri", toggle(() => S.resume, (v) => { S.resume = v; }), "alla riapertura, posizione e missione salvate")
       );
       const hd = S.hud;
       card.append(
         el("h3", { text: "Schermo" }),
         row("Tachimetro", select([["digitale", "Numero"], ["analogico", "Quadrante con contagiri"]], () => hd.speedo, (v) => { hd.speedo = v; h.onHud(hd); })),
         row("Bussola", toggle(() => hd.compass, (v) => { hd.compass = v; h.onHud(hd); })),
-        row("Minimappa", toggle(() => hd.minimap, (v) => { hd.minimap = v; h.onHud(hd); }))
+        row("Minimappa", toggle(() => hd.minimap, (v) => { hd.minimap = v; h.onHud(hd); })),
+        row("Strade nuove in minimappa", toggle(() => hd.newRoads, (v) => { hd.newRoads = v; h.onHud(hd); }), "in giallo quelle mai percorse"),
+        row("Suggerimenti dei comandi", toggle(() => hd.hints, (v) => { hd.hints = v; h.onHud(hd); }), "in basso, spariscono dopo 25 s di guida")
       );
+      card.append(el("button", { type: "button", class: "menu-danger", text: "Ripristina le impostazioni", on: { click: () => {
+        if (window.confirm("Rimettere tutte le impostazioni come all'inizio? Garage e assetto compresi; carriera e statistiche restano.")) {
+          try { localStorage.removeItem("tinycrime.impostazioni"); } catch (e) {}
+          location.reload();
+        }
+      } } }));
     }
 
     function renderStats() {
@@ -206,6 +307,10 @@
         ["Fughe riuscite", String(st.escapes)],
         ["Inseguimenti vinti", String(st.arrests)],
         ["Parcheggio migliore", st.bestParkingS ? `${st.bestParkingS.toFixed(1).replace(".", ",")} s` : "—"],
+        ["Missioni riuscite / fallite", `${st.missionsOk || 0} / ${st.missionsKo || 0}`],
+        ["Soldi del gioco adesso", window.Career ? `${Math.round(window.Career.money)} €` : "—"],
+        ["Cartoline", window.Career ? String(Object.keys(window.Career.data.postcards).length) : "—"],
+        ["Giro migliore nei circuiti", st.bestLapS ? `${Math.floor(st.bestLapS / 60)}:${String(Math.floor(st.bestLapS % 60)).padStart(2, "0")}` : "—"],
       ];
       card.append(el("dl", { class: "menu-stats" }, items.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])));
       card.append(el("button", { type: "button", class: "menu-danger", text: "Azzera le statistiche", on: { click: () => {
@@ -229,6 +334,8 @@
       card.append(header("Comandi", true));
       card.append(el("dl", { class: "menu-keys" }, COMMANDS.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])));
       card.append(el("p", { class: "menu-note", text: "Con un volante o un joystick collegato si guida anche con quello; sul telefono compaiono i comandi sullo schermo." }));
+      const legend = [["#c8161b", "la tua auto"], ["#ffc400", "obiettivo della missione"], ["#19a974", "distributore"], ["#f06a14", "carrozzeria (vernice e riparazioni)"], ["#8a4fd0", "nascondiglio"], ["#ffffff", "ospedale; partenza delle zone di velocità"], ["#b36bff", "cartolina da prendere"], ["#f5b400", "strade mai percorse"], ["#1f4fbf", "polizia (lampeggia)"]];
+      card.append(el("h3", { text: "Colori della minimappa" }), el("div", { class: "menu-legend" }, legend.flatMap(([c, t]) => [el("i", { style: `background:${c}` }), el("span", { text: t })])));
     }
 
     function render() {
@@ -239,6 +346,7 @@
       else if (panel === "stats") renderStats();
       else if (panel === "comandi") renderCommands();
       else if (panel === "missioni") renderMissions();
+      else if (panel === "carriera") renderCareer();
       else renderHome();
     }
 

@@ -8,6 +8,9 @@
 //   Polizia: con le infrazioni sale il livello di ricercato (stelle); le
 //   pattuglie inseguono sulle strade; lontano dalla polizia le stelle calano.
 // Le persone non si fanno mai male: si scansano, al massimo inciampano.
+// 0.4.0: urti con le masse vere (le auto colpite girano e scivolano),
+// testimoni che chiamano la polizia, posti di blocco, elicottero, luce dei
+// lampeggianti sui palazzi, imprevisti (inseguimenti, auto in panne).
 // ============================================================================
 
 (function () {
@@ -18,6 +21,7 @@
   const SPAWN_MAX = 170;
   const DESPAWN = 230;
   const LIGHT_CYCLE = 40;
+  const MASS = { bus: 12000, tram: 35000, bici: 95, fattorino: 180, ambulanza: 2600, polizia: 1300 };
 
   function rnd(a, b) {
     return a + Math.random() * (b - a);
@@ -77,6 +81,16 @@
     let lastSignalPassed = null;
     let speedingTimer = 0;
     const wantedEl = document.getElementById("wanted");
+    let pendingCall = null; // testimone al telefono
+    let roadblock = null;
+    let roadblockTimer = 0;
+    let heli = null;
+    let happeningTimer = rnd(60, 90); // il primo imprevisto arriva presto
+    let happening = null; // imprevisto in corso
+    const glows = []; // luci dei lampeggianti sui muri
+    let glowAge = 0;
+    let smokeAge = 0;
+    const focus = () => (ctx.focus ? ctx.focus() : { x: car.x, y: car.y, speedKmh: car.speedKmh });
 
     function ensureScene() {
       if (scene) return true;
@@ -168,12 +182,18 @@
       let len = 4;
       let width = 1.8;
       let vmax = 12;
+      let look = null;
+      let mass = MASS[kind] || 1200;
       if (kind === "auto") {
-        const model = Math.random() < 0.15 ? "furgone" : Math.random() < 0.12 ? "sportiva" : "utilitaria";
-        mesh = M.car(model, pick(window.CarModels.CAR_COLORS).hex, `${String.fromCharCode(65 + Math.floor(Math.random() * 26))}${String.fromCharCode(65 + Math.floor(Math.random() * 26))} ${100 + Math.floor(Math.random() * 900)}`);
+        const model = (extra && extra.model) || (Math.random() < 0.15 ? "furgone" : Math.random() < 0.12 ? "sportiva" : "utilitaria");
+        const color = (extra && extra.color) || pick(window.CarModels.CAR_COLORS).hex;
+        const plate = (extra && extra.plate) || `${String.fromCharCode(65 + Math.floor(Math.random() * 26))}${String.fromCharCode(65 + Math.floor(Math.random() * 26))} ${100 + Math.floor(Math.random() * 900)}`;
+        mesh = M.car(model, color, plate);
         const m = window.CarModels.CAR_MODELS[model];
         len = m.body.L;
         width = m.body.W;
+        mass = m.physics.mass;
+        look = { modelId: model, color, plate };
       } else if (kind === "bus") {
         mesh = M.bus();
         len = 12;
@@ -204,10 +224,12 @@
         len = 4;
         width = 1.76;
         vmax = 20;
+        look = { modelId: "utilitaria", color: "#1b2a5e", plate: "POLIZIA" };
       }
+      if (kind === "ambulanza") look = { modelId: "furgone", color: "#f7f7f5", plate: "AMBUL" };
       const v = Object.assign(
         {
-          id: nextId++, kind, mesh, len, width, vmax,
+          id: nextId++, kind, mesh, len, width, vmax, mass, look, free: null,
           edge: at.e, dir: at.dir, s: at.s, speed: vmax * 0.6,
           driver: rnd(0.85, 1.12), distracted: Math.random() < 0.03,
           lane: kind === "tram" ? 0 : kind === "bici" || kind === "fattorino" ? 2.9 : at.e.oneway ? 0 : 1.75,
@@ -268,6 +290,40 @@
       return true;
     }
 
+    // Avanza scegliendo agli incroci la strada che va più verso `goal`
+    // (avversari della gara). false se la strada finisce.
+    function advanceToward(v, dist, goal) {
+      v.s += dist;
+      let guard = 0;
+      while (v.s > v.edge.len && guard++ < 5) {
+        const node = v.dir > 0 ? v.edge.b : v.edge.a;
+        let best = null;
+        let bestScore = -Infinity;
+        const gx = goal[0] - node.x;
+        const gy = goal[1] - node.y;
+        const gl = Math.hypot(gx, gy) || 1;
+        for (const e of node.edges) {
+          if (e === v.edge && node.edges.length > 1) continue;
+          const dir = e.a === node ? 1 : -1;
+          if (e.oneway && dir < 0) continue;
+          if (closed.has(ekey(e))) continue;
+          const far = RG().pointAt(e, e.len, dir);
+          const score = ((far.x - node.x) * gx + (far.y - node.y) * gy) / gl / Math.max(1, e.len) + Math.random() * 0.15;
+          if (score > bestScore) {
+            bestScore = score;
+            best = { e, dir };
+          }
+        }
+        if (!best) return false;
+        v.s -= v.edge.len;
+        v.edge = best.e;
+        v.dir = best.dir;
+        v.lane = v.edge.oneway ? 0 : 1.75;
+      }
+      placeOnEdge(v);
+      return true;
+    }
+
     // Distanza libera davanti (veicoli, auto del giocatore, pedoni sulla strada).
     function gapAhead(v) {
       let gap = Infinity;
@@ -293,7 +349,57 @@
       return { gap, isPlayer };
     }
 
+    // Dopo un urto il veicolo scivola e gira finché l'attrito lo ferma; poi
+    // riparte dalla sua strada (o resta lì, se l'urto è stato forte).
+    function updateFree(v, dt) {
+      const f = v.free;
+      const sp = Math.hypot(f.vx, f.vy);
+      const dec = 5.5 * dt;
+      const k = sp > dec ? (sp - dec) / sp : 0;
+      f.vx *= k;
+      f.vy *= k;
+      v.x += f.vx * dt;
+      v.y += f.vy * dt;
+      const a = Math.atan2(v.hx, v.hy) + f.r * dt;
+      v.hx = Math.sin(a);
+      v.hy = Math.cos(a);
+      f.r *= Math.max(0, 1 - 1.8 * dt);
+      v.speed = 0;
+      for (const b of ctx.buildings ? nearBuildings(v.x, v.y) : []) {
+        if (window.World.pointInPolygon(v.x, v.y, b.ring)) {
+          v.x -= f.vx * dt * 2;
+          v.y -= f.vy * dt * 2;
+          f.vx = -f.vx * 0.2;
+          f.vy = -f.vy * 0.2;
+          break;
+        }
+      }
+      if (sp < 0.3 && Math.abs(f.r) < 0.15) {
+        v.free = null;
+        if (v.parkedPlayer || v.update) return true;
+        const p = RG().pointAt(v.edge, Math.max(0, Math.min(v.edge.len, v.s)), v.dir);
+        if (Math.hypot(p.x - v.x, p.y - v.y) > 4 || f.hard) {
+          v.crashed = true;
+          v.crashTimer = 25;
+          v.hazard = true;
+        } else {
+          v.stopTimer = 3;
+          placeOnEdge(v);
+        }
+      }
+      return true;
+    }
+
+    function nearBuildings(x, y) {
+      if (ctx.buildingsNear) return ctx.buildingsNear({ minX: x - 1, minY: y - 1, maxX: x + 1, maxY: y + 1 });
+      return [];
+    }
+
     function updateVehicle(v, dt) {
+      if (v.free) {
+        updateFree(v, dt);
+        return;
+      }
       if (v.crashed) {
         v.crashTimer -= dt;
         v.speed = 0;
@@ -331,7 +437,7 @@
       }
       // ambulanza vicina con la sirena: ci si accosta
       if (!v.siren && v.kind !== "tram") {
-        const amb = vehicles.find((o) => o.siren && Math.hypot(o.x - v.x, o.y - v.y) < 45);
+        const amb = vehicles.find((o) => o.siren && o.kind !== "polizia" && Math.hypot(o.x - v.x, o.y - v.y) < 45) || (ctx.playerSiren && ctx.playerSiren() && Math.hypot(car.x - v.x, car.y - v.y) < 45 ? car : null);
         if (amb) {
           target = Math.min(target, 1);
           v.lane = Math.min((v.edge.oneway ? 0 : 1.75) + 1.6, v.lane + dt * 2);
@@ -364,19 +470,28 @@
 
     // --- Polizia ---
     function updatePolice(v, dt) {
+      if (v.free) {
+        updateFree(v, dt);
+        if (!v.free) v.crashed = false;
+        return;
+      }
       v.pathAge += dt;
-      const dist = Math.hypot(car.x - v.x, car.y - v.y);
-      if (wanted > 0 && dist > 25 && v.pathAge > 1) {
+      // bersaglio: chi guida (o va a piedi) oppure l'auto in fuga di un imprevisto
+      const chasing = v.chaseTarget && vehicles.includes(v.chaseTarget) ? v.chaseTarget : null;
+      const fo = chasing ? { x: chasing.x, y: chasing.y, speedKmh: chasing.speed * 3.6 } : focus();
+      const hunting = wanted > 0 || chasing;
+      const dist = Math.hypot(fo.x - v.x, fo.y - v.y);
+      if (hunting && dist > 25 && v.pathAge > 1) {
         v.pathAge = 0;
         const g = graph;
         const from = v.dir > 0 ? v.edge.b : v.edge.a;
-        const goal = RG().nearestNode(g, car.x, car.y);
+        const goal = RG().nearestNode(g, fo.x, fo.y);
         v.path = RG().shortestPath(g, from, goal, (e) => !closed.has(ekey(e))) || null;
       }
-      if (wanted > 0 && dist <= 25) {
+      if (hunting && dist <= 25) {
         // vicino: si va dritti verso l'auto, per bloccarla
-        const dx = car.x - v.x;
-        const dy = car.y - v.y;
+        const dx = fo.x - v.x;
+        const dy = fo.y - v.y;
         const l = Math.hypot(dx, dy) || 1;
         const turn = Math.min(1, 3 * dt);
         v.hx += (dx / l - v.hx) * turn;
@@ -384,7 +499,7 @@
         const hl = Math.hypot(v.hx, v.hy) || 1;
         v.hx /= hl;
         v.hy /= hl;
-        const target = Math.max(0, Math.min(v.vmax + wanted * 2, car.speedKmh / 3.6 + 4, (dist - 5) * 1.5));
+        const target = Math.max(0, Math.min(v.vmax + wanted * 2, fo.speedKmh / 3.6 + 4, (dist - 5) * 1.5));
         v.speed += Math.max(-8 * dt, Math.min(4 * dt, target - v.speed));
         v.x += v.hx * v.speed * dt;
         v.y += v.hy * v.speed * dt;
@@ -410,8 +525,8 @@
         v.s = 0;
         v.offRoad = false;
       }
-      v.siren = wanted > 0;
-      let target = wanted > 0 ? v.vmax + wanted * 2 : 11;
+      v.siren = !!hunting;
+      let target = hunting ? v.vmax + wanted * 2 : 11;
       const ahead = gapAhead(v);
       if (ahead.gap < Infinity && !ahead.isPlayer) target = Math.min(target, Math.max(2, (ahead.gap - 2) * 1.2));
       v.speed += Math.max(-7 * dt, Math.min(3.5 * dt, target - v.speed));
@@ -439,6 +554,11 @@
         everChased = false;
       }
       wantedEl.hidden = wanted === 0;
+      if (wanted > before) {
+        wantedEl.classList.remove("up");
+        void wantedEl.offsetWidth;
+        wantedEl.classList.add("up");
+      }
       wantedEl.textContent = "★".repeat(wanted) + "☆".repeat(5 - wanted);
       wantedEl.setAttribute("aria-label", `Ricercato: ${wanted} stelle su 5`);
     }
@@ -453,29 +573,218 @@
       if (!S.world.police) return;
       if (clock - lastInfraction < 3) return;
       if (needsWitness && !witnessed(150)) {
-        message(`${reason} (nessuno ti ha visto)`);
         lastInfraction = clock;
+        // un passante che ha visto chiama la polizia (ci mette qualche secondo)
+        const fo = focus();
+        let best = null;
+        let bestD = 40;
+        for (const p of peds) {
+          if (p.fallen > 0 || p.calling) continue;
+          const d = Math.hypot(p.x - fo.x, p.y - fo.y);
+          if (d < bestD) {
+            bestD = d;
+            best = p;
+          }
+        }
+        if (best && !pendingCall) {
+          best.calling = true;
+          if (best.mesh.phone) best.mesh.phone(true);
+          pendingCall = { ped: best, t: rnd(6, 10), reason, stars };
+          message(`${reason}: un passante ti ha visto e chiama la polizia`);
+        } else if (!best) {
+          message(`${reason} (nessuno ti ha visto)`);
+        }
         return;
       }
       lastInfraction = clock;
       setWanted(wanted + stars, reason);
     }
 
+    function updateCall(dt) {
+      if (!pendingCall) return;
+      pendingCall.t -= dt;
+      if (pendingCall.t > 0) return;
+      const c = pendingCall;
+      pendingCall = null;
+      c.ped.calling = false;
+      if (c.ped.mesh.phone) c.ped.mesh.phone(false);
+      if (!S.world.police) return;
+      setWanted(wanted + c.stars, "Un testimone ha chiamato la polizia");
+      if (!graph) return;
+      const at = spawnPointOn(graph, (e) => !closed.has(ekey(e)));
+      if (at) addVehicle("polizia", at);
+    }
+
+    // Posto di blocco: due pattuglie di traverso su una strada davanti.
+    function tryRoadblock() {
+      const fo = focus();
+      const fwd = car.getShape().fwd;
+      let best = null;
+      let bestScore = -Infinity;
+      for (const e of graph.edges) {
+        if (e.len < 12 || closed.has(ekey(e))) continue;
+        const p = RG().pointAt(e, e.len / 2, 1);
+        const dx = p.x - fo.x;
+        const dy = p.y - fo.y;
+        const d = Math.hypot(dx, dy);
+        if (d < 80 || d > 170) continue;
+        const cos = (dx * fwd[0] + dy * fwd[1]) / d;
+        if (cos < 0.75) continue;
+        const score = cos - Math.abs(d - 120) / 200;
+        if (score > bestScore) {
+          bestScore = score;
+          best = e;
+        }
+      }
+      if (!best) return;
+      const p = RG().pointAt(best, best.len / 2, 1);
+      const cars = [];
+      for (const side of [-1, 1]) {
+        const v = addVehicle("polizia", { e: best, s: best.len / 2, dir: 1 }, { keep: true, block: true, update: blockUpdate });
+        v.siren = true;
+        v.hx = p.hy * side;
+        v.hy = -p.hx * side;
+        v.x = p.x + p.hy * side * 2.1;
+        v.y = p.y - p.hx * side * 2.1;
+        cars.push(v);
+      }
+      roadblock = { cars, x: p.x, y: p.y };
+      message("Posto di blocco più avanti!");
+    }
+
+    function blockUpdate(v) {
+      v.speed = 0;
+      v.siren = true;
+    }
+
+    function updateRoadblock(dt) {
+      roadblockTimer -= dt;
+      const fo = focus();
+      if (roadblock) {
+        const far = Math.hypot(roadblock.x - fo.x, roadblock.y - fo.y) > 320;
+        if (wanted < 2 || far) {
+          for (const v of roadblock.cars) if (vehicles.includes(v)) removeVehicle(v);
+          roadblock = null;
+          roadblockTimer = 30;
+        }
+        return;
+      }
+      if (wanted >= 3 && roadblockTimer <= 0 && graph) {
+        roadblockTimer = 35;
+        tryRoadblock();
+      }
+    }
+
+    // Elicottero: col massimo delle stelle segue dall'alto, di notte col faro.
+    function updateHeli(dt) {
+      const fo = focus();
+      if (!heli && wanted >= 5 && scene) {
+        const m = window.Meshes.helicopter();
+        scene.add(m.root);
+        const spot = window.Meshes.wallGlow(0xfff4d0);
+        spot.root.rotation.x = -Math.PI / 2;
+        spot.root.scale.set(12, 12, 1);
+        scene.add(spot.root);
+        heli = { mesh: m, spot, x: fo.x - 120, y: fo.y - 120, h: 55, heading: 0 };
+        message("Elicottero della polizia in arrivo");
+      }
+      if (!heli) return;
+      if (wanted < 4) {
+        heli.leaving = true;
+      }
+      const tx = heli.leaving ? heli.x + 40 : fo.x - Math.sin(car.theta) * 20;
+      const ty = heli.leaving ? heli.y + 40 : fo.y - Math.cos(car.theta) * 20;
+      const dx = tx - heli.x;
+      const dy = ty - heli.y;
+      const d = Math.hypot(dx, dy);
+      const sp = Math.min(32, d * 0.8);
+      if (d > 0.5) {
+        heli.x += (dx / d) * sp * dt;
+        heli.y += (dy / d) * sp * dt;
+        heli.heading = Math.atan2(dx, dy);
+      }
+      audio.setVoice("heli", "elicottero", true);
+      const s = car.getShape();
+      const ddx = heli.x - fo.x;
+      const ddy = heli.y - fo.y;
+      audio.updateVoice("heli", [ddx * s.right[0] + ddy * s.right[1], ddx * s.fwd[0] + ddy * s.fwd[1]], 0, dt);
+      if (heli.leaving && Math.hypot(heli.x - fo.x, heli.y - fo.y) > 300) {
+        scene.remove(heli.mesh.root);
+        scene.remove(heli.spot.root);
+        audio.setVoice("heli", null, false);
+        heli = null;
+      }
+    }
+
+    // Imprevisti: un inseguimento che passa vicino, un'auto in panne.
+    function updateHappening(dt) {
+      if (happening) {
+        happening.t += dt;
+        const alive = happening.cars.filter((v) => vehicles.includes(v));
+        const fo = focus();
+        const far = alive.every((v) => Math.hypot(v.x - fo.x, v.y - fo.y) > 260);
+        if (!alive.length || far || happening.t > 120) {
+          for (const v of alive) removeVehicle(v);
+          happening = null;
+        } else if (happening.kind === "panne") {
+          const v = happening.cars[0];
+          const near = Math.hypot(v.x - car.x, v.y - car.y) < 9 && car.speedKmh < 3;
+          happening.help = near ? happening.help + dt : 0;
+          if (happening.help > 3 && !happening.done) {
+            happening.done = true;
+            v.hazard = false;
+            v.update = null;
+            v.keep = false;
+            if (ctx.onHelp) ctx.onHelp();
+          }
+        }
+        return;
+      }
+      happeningTimer -= dt;
+      if (happeningTimer > 0 || !graph || !graph.edges.length || wanted > 0) return;
+      happeningTimer = rnd(180, 360);
+      if (Math.random() < 0.5) {
+        const at = spawnPointOn(graph, (e) => e.len > 25);
+        if (!at) return;
+        const runner = addVehicle("auto", at, { vmax: 22, driver: 1.3, distracted: true, keep: true });
+        const behind = { e: at.e, s: Math.max(0, at.s - 18 * at.dir), dir: at.dir };
+        const cop = addVehicle("polizia", behind, { keep: true });
+        cop.chaseTarget = runner;
+        happening = { kind: "inseguimento", cars: [runner, cop], t: 0 };
+        message("Inseguimento in corso qui vicino");
+      } else {
+        const at = spawnPointOn(graph, (e) => e.len > 25 && (e.cls === "street" || e.cls === "tertiary" || e.cls === "secondary"));
+        if (!at) return;
+        const v = addVehicle("auto", at, { keep: true, update: () => {}, speed: 0, hazard: true });
+        v.lane = at.e.oneway ? 2.2 : 3.3;
+        placeOnEdge(v);
+        happening = { kind: "panne", cars: [v], t: 0, help: 0 };
+        message("Un'auto in panne più avanti: fermati accanto per aiutare");
+      }
+    }
+
     function updateWanted(dt) {
+      updateCall(dt);
       if (!S.world.police) {
         if (wanted) setWanted(0);
         return;
       }
-      const policeNear = vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - car.x, v.y - car.y) < 140);
+      updateRoadblock(dt);
+      updateHeli(dt);
+      const fo0 = focus();
+      const hidden = ctx.hidden && ctx.hidden();
+      const policeNear =
+        !hidden &&
+        (vehicles.some((v) => v.kind === "polizia" && !v.chaseTarget && Math.hypot(v.x - fo0.x, v.y - fo0.y) < 140) || (heli && !heli.leaving && !(ctx.inTunnel && ctx.inTunnel())));
       if (wanted > 0) {
         calmTimer = policeNear ? 0 : calmTimer + dt;
         if (calmTimer > 20) {
           calmTimer = 0;
           setWanted(wanted - 1);
         }
-        // arresto: auto ferma con una pattuglia accanto
-        const close = vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - car.x, v.y - car.y) < 8);
-        bustTimer = close && car.speedKmh < 4 ? bustTimer + dt : 0;
+        // arresto: auto ferma (o chi va a piedi) con una pattuglia accanto
+        const close = vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - fo0.x, v.y - fo0.y) < 8);
+        bustTimer = close && fo0.speedKmh < 4 ? bustTimer + dt : 0;
         if (bustTimer > 3) {
           bustTimer = 0;
           everChased = false;
@@ -486,7 +795,7 @@
       }
       // pattuglie: una in giro sempre, di più con le stelle
       const want = wanted > 0 ? Math.min(5, wanted + 1) : 1;
-      const have = vehicles.filter((v) => v.kind === "polizia").length;
+      const have = vehicles.filter((v) => v.kind === "polizia" && !v.block && !v.chaseTarget).length;
       if (have < want && graph && graph.edges.length) {
         const at = spawnPointOn(graph, (e) => !closed.has(ekey(e)));
         if (at) addVehicle("polizia", at);
@@ -533,8 +842,11 @@
           v.stopTimer = hard ? 0 : 6;
           v.hazard = true;
           if (hard) {
-            v.crashed = true;
-            v.crashTimer = 25;
+            if (v.free) v.free.hard = true;
+            else {
+              v.crashed = true;
+              v.crashTimer = 25;
+            }
           }
           audio.setVoice(`h${v.id}`, "clacson", true);
           v.honk = 1.2;
@@ -561,7 +873,10 @@
               v.hazard = true;
             }
             const fx = getCar3d() && getCar3d().effects();
-            if (fx) fx.sparks((a.x + b.x) / 2, (a.y + b.y) / 2, 20, 0, 0);
+            if (fx) {
+              fx.sparks((a.x + b.x) / 2, (a.y + b.y) / 2, 20, 0, 0);
+              fx.debris((a.x + b.x) / 2, (a.y + b.y) / 2, 14, 0, 0);
+            }
             if (Math.hypot(a.x - car.x, a.y - car.y) < 120) message("Incidente più avanti");
           }
         }
@@ -591,6 +906,24 @@
       const d = Math.hypot(dx, dy);
       if (p.fallen > 0) {
         p.fallen -= dt;
+        return;
+      }
+      if (p.calling) {
+        p.hx = -dx / (d || 1);
+        p.hy = -dy / (d || 1);
+        return;
+      }
+      if (p.flee !== undefined && p.flee <= 0) {
+        removePed(p);
+        return;
+      }
+      if (p.flee > 0) {
+        // autista a cui hanno preso l'auto: scappa
+        p.flee -= dt;
+        p.x += p.fx * 4.5 * dt;
+        p.y += p.fy * 4.5 * dt;
+        p.hx = p.fx;
+        p.hy = p.fy;
         return;
       }
       // auto che arriva: salto di lato
@@ -761,15 +1094,23 @@
     // --- Disegno: tutto relativo all'auto ---
     function render(dt, pose) {
       const night = world.night;
+      updateGlows(dt, pose);
+      // auto incidentate: un filo di fumo dal cofano
+      smokeAge += dt;
+      if (smokeAge > 0.35) {
+        smokeAge = 0;
+        const fxs = getCar3d() && getCar3d().effects();
+        if (fxs) for (const v of vehicles) if (v.crashed && Math.hypot(v.x - pose.x, v.y - pose.y) < 120) fxs.puff(v.x + v.hx * v.len * 0.35, v.y + v.hy * v.len * 0.35, 0.5, 0, 0, 0x5a5a5a, 0.9);
+      }
       for (const v of vehicles) {
         v.mesh.root.position.set(v.x - pose.x, 0, v.y - pose.y);
         v.mesh.root.rotation.set(0, Math.atan2(v.hx, v.hy), 0);
-        if (v.mesh.anim) v.mesh.anim(dt, v.speed, { night, braking: v.speed < 2 && !v.crashed, hazard: v.hazard, siren: v.siren });
+        if (v.mesh.anim) v.mesh.anim(dt, v.free ? 0 : v.speed, { night, braking: v.speed < 2 && !v.crashed, hazard: v.hazard, siren: v.siren, crashed: v.crashed });
       }
       for (const p of peds) {
         p.mesh.root.position.set(p.x - pose.x, 0, p.y - pose.y);
         p.mesh.root.rotation.y = Math.atan2(p.hx, p.hy);
-        if (p.fallen <= 0) p.mesh.anim(dt, p.speed);
+        if (p.fallen <= 0) p.mesh.anim(dt, p.calling ? 0 : p.flee > 0 ? 4.5 : p.speed);
       }
       for (const b of birds) {
         b.mesh.root.position.set(b.x - pose.x, b.h, b.y - pose.y);
@@ -802,7 +1143,7 @@
           }
           m.root.position.set(p[0] - pose.x, 0, p[1] - pose.y);
           m.root.rotation.y = c.ref;
-          m.set(lightFor(c, c.ref));
+          m.set(lightFor(c, c.ref), night);
         }
       }
       for (const [k, m] of lightMeshes) {
@@ -857,12 +1198,13 @@
         if (at) addPed(at);
       }
       for (const v of vehicles.slice()) {
-        if (Math.hypot(v.x - car.x, v.y - car.y) > DESPAWN && !(v.kind === "polizia" && wanted > 0) && !v.keep) {
+        const fo = focus();
+        if (Math.hypot(v.x - fo.x, v.y - fo.y) > DESPAWN && Math.hypot(v.x - car.x, v.y - car.y) > DESPAWN && !(v.kind === "polizia" && wanted > 0) && !v.keep) {
           removeVehicle(v);
           continue;
         }
-        if (v.kind === "polizia") updatePolice(v, dt);
-        else if (v.update) v.update(v, dt);
+        if (v.update && !v.free) v.update(v, dt);
+        else if (v.kind === "polizia") updatePolice(v, dt);
         else updateVehicle(v, dt);
       }
       for (const p of peds.slice()) {
@@ -876,7 +1218,117 @@
       checkHits();
       checkRedLight();
       updateWanted(dt);
+      updateHappening(dt);
       updateVoices(dt);
+    }
+
+    // Luce dei lampeggianti sui palazzi vicini (blu e rossa, alternate).
+    function updateGlows(dt, pose) {
+      glowAge += dt;
+      const flashers = vehicles.filter((v) => v.siren && Math.hypot(v.x - pose.x, v.y - pose.y) < 90).slice(0, 4);
+      if (glowAge > 0.1) {
+        glowAge = 0;
+        let n = 0;
+        for (const v of flashers) {
+          const rx = v.hy;
+          const ry = -v.hx;
+          for (const [dx, dy] of [[rx, ry], [-rx, -ry], [v.hx * 0.6 + rx * 0.8, v.hy * 0.6 + ry * 0.8], [v.hx * 0.6 - rx * 0.8, v.hy * 0.6 - ry * 0.8]]) {
+            const l = Math.hypot(dx, dy);
+            const ux = dx / l;
+            const uy = dy / l;
+            const d = rayToBuilding(v.x, v.y, ux, uy, 16);
+            if (d >= 16) continue;
+            let g = glows[n];
+            if (!g) {
+              g = window.Meshes.wallGlow(0x2050ff);
+              glows.push(g);
+              scene.add(g.root);
+            }
+            g.wx = v.x + ux * (d - 0.15);
+            g.wy = v.y + uy * (d - 0.15);
+            g.facing = Math.atan2(-ux, -uy);
+            g.strength = 1 - d / 16;
+            g.phaseOf = v.id;
+            g.blue = n % 2 === 0;
+            n++;
+            if (n >= 12) break;
+          }
+          if (n >= 12) break;
+        }
+        for (let i = n; i < glows.length; i++) glows[i].strength = 0;
+      }
+      const t = clock * 6;
+      for (const g of glows) {
+        const on = Math.floor(t + (g.phaseOf || 0)) % 2 === (g.blue ? 0 : 1);
+        g.mat.color.setHex(g.blue ? 0x2a5cff : 0xff2a2a);
+        g.mat.opacity = g.strength > 0 && on ? 0.55 * g.strength : 0;
+        g.root.visible = g.mat.opacity > 0;
+        if (!g.root.visible) continue;
+        g.root.position.set(g.wx - pose.x, 2.4, g.wy - pose.y);
+        g.root.rotation.set(0, g.facing, 0);
+        g.root.scale.set(7, 5, 1);
+      }
+      // elicottero
+      if (heli) {
+        heli.mesh.root.position.set(heli.x - pose.x, heli.h, heli.y - pose.y);
+        heli.mesh.root.rotation.y = heli.heading;
+        heli.mesh.anim(dt, world.night);
+        const fo = focus();
+        const beam = heli.mesh.beam;
+        // il faro punta dall'elicottero a terra, su chi scappa
+        const from = new THREE.Vector3(heli.x - pose.x, heli.h, heli.y - pose.y);
+        const to = new THREE.Vector3(fo.x - pose.x, 0, fo.y - pose.y);
+        const dir = from.clone().sub(to);
+        const len = dir.length();
+        heli.mesh.root.remove(beam);
+        if (beam.parent !== scene) scene.add(beam);
+        beam.position.copy(to.clone().add(from).multiplyScalar(0.5));
+        beam.scale.set(1, len, 1);
+        beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+        beam.visible = world.night;
+        heli.spot.root.position.set(fo.x - pose.x, 0.05, fo.y - pose.y);
+        heli.spot.mat.opacity = world.night ? 0.55 : 0;
+        heli.spot.root.visible = world.night;
+      }
+    }
+
+    function rayToBuilding(x0, y0, dx, dy, maxD) {
+      if (!ctx.buildingsNear) return maxD;
+      let best = maxD;
+      const bb = { minX: Math.min(x0, x0 + dx * maxD), minY: Math.min(y0, y0 + dy * maxD), maxX: Math.max(x0, x0 + dx * maxD), maxY: Math.max(y0, y0 + dy * maxD) };
+      for (const b of ctx.buildingsNear(bb)) {
+        const r = b.ring;
+        for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+          const ex = r[i][0] - r[j][0];
+          const ey = r[i][1] - r[j][1];
+          const den = dx * ey - dy * ex;
+          if (Math.abs(den) < 1e-9) continue;
+          const tt = ((r[j][0] - x0) * ey - (r[j][1] - y0) * ex) / den;
+          const u = ((r[j][0] - x0) * dy - (r[j][1] - y0) * dx) / den;
+          if (tt > 0 && tt < best && u >= 0 && u <= 1) best = tt;
+        }
+      }
+      return best;
+    }
+
+    // Urto del giocatore con un veicolo (masse vere): lo spinge e lo fa girare.
+    function hitVehicle(v, res, mtv, point) {
+      if (v.kind === "tram") return;
+      const share = res.share;
+      v.x -= mtv[0] * (1 - share);
+      v.y -= mtv[1] * (1 - share);
+      const dvl = Math.hypot(res.dv[0], res.dv[1]);
+      if (dvl < 0.4 && !v.free) return;
+      const base = v.free ? [v.free.vx, v.free.vy] : [v.hx * v.speed, v.hy * v.speed];
+      // rotazione: urto lontano dal centro = gira di più
+      let r = 0;
+      if (point) {
+        const ox = point[0] - v.x;
+        const oy = point[1] - v.y;
+        r = -(ox * res.dv[1] - oy * res.dv[0]) / (v.len * v.len * 0.12 + 0.5);
+      }
+      v.free = { vx: base[0] + res.dv[0], vy: base[1] + res.dv[1], r: (v.free ? v.free.r : 0) + Math.max(-4, Math.min(4, r)), hard: v.free && v.free.hard };
+      v.speed = 0;
     }
 
     return {
@@ -885,6 +1337,7 @@
       solids() {
         const out = [];
         for (const v of vehicles) {
+          if (v.ghost) continue;
           if (Math.abs(v.x - car.x) > 30 || Math.abs(v.y - car.y) > 30) continue;
           const ring = obb(v.x, v.y, v.hx, v.hy, v.len / 2, v.width / 2);
           out.push({ ring, bbox: CU.bboxOf(ring), vehicle: v });
@@ -895,6 +1348,7 @@
       minimapDots() {
         const out = [];
         for (const v of vehicles) {
+          if (v.ghost) continue;
           const color = v.kind === "polizia" ? (Math.floor(clock * 4) % 2 ? "#1f4fbf" : "#d0021b") : v.kind === "ambulanza" ? "#ffffff" : v.target ? "#f06a14" : "#8a929c";
           out.push({ x: v.x, y: v.y, color, r: v.kind === "polizia" || v.target ? 4.5 : 3 });
         }
@@ -903,7 +1357,57 @@
       get wanted() {
         return wanted;
       },
+      // 0..1: quanto manca all'arresto (pattuglia accanto e auto ferma)
+      get bustProgress() {
+        return Math.min(1, bustTimer / 3);
+      },
       setWanted,
+      hitVehicle,
+      infraction,
+      advanceToward,
+      get helicopter() {
+        return heli;
+      },
+      // Veicolo fermo abbastanza vicino da salirci (prendere un'altra auto).
+      vehicleToTake(x, y) {
+        let best = null;
+        let bestD = 3.6;
+        for (const v of vehicles) {
+          if (!v.look || v.free || v.block) continue;
+          if (v.speed > 1.5) continue;
+          const d = Math.hypot(v.x - x, v.y - y) - v.width / 2;
+          if (d < bestD) {
+            bestD = d;
+            best = v;
+          }
+        }
+        return best;
+      },
+      // Si sale su un veicolo: sparisce dal traffico, chi guidava scappa.
+      takeVehicle(v) {
+        removeVehicle(v);
+        if (v.parkedPlayer) return;
+        if (scene) {
+          const mesh = window.Meshes.person();
+          const away = Math.atan2(v.x - car.x, v.y - car.y) + rnd(-0.5, 0.5);
+          const p = { mesh, edge: v.edge, dir: 1, s: 0, speed: 1.3, side: 0, x: v.x + v.hy * 1.5, y: v.y - v.hx * 1.5, hx: 0, hy: 1, dodge: 0, dodgeX: 0, dodgeY: 0, fallen: 0, flee: 6, fx: Math.sin(away), fy: Math.cos(away) };
+          scene.add(mesh.root);
+          peds.push(p);
+        }
+      },
+      // Auto lasciata parcheggiata dal giocatore (resta lì, si può riprendere).
+      parkPlayerCar(look, x, y, headingRad) {
+        if (!ensureScene() || !graph || !graph.edges.length) return null;
+        const at = { e: graph.edges[0], s: 0, dir: 1 };
+        const v = addVehicle("auto", at, { model: look.modelId, color: look.color, plate: look.plate, keep: true, update: () => {}, speed: 0, parkedPlayer: true });
+        v.x = x;
+        v.y = y;
+        v.hx = Math.sin(headingRad);
+        v.hy = Math.cos(headingRad);
+        v.look = Object.assign({}, look);
+        return v;
+      },
+      peds,
       graph: () => graph,
       footGraph: () => footGraph,
       addVehicle: (kind, at, extra) => (ensureScene() ? addVehicle(kind, at, extra) : null),

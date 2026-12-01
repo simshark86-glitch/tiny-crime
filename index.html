@@ -33,6 +33,7 @@
       <div><b>A/←</b> sinistra · <b>D/→</b> destra · <b>Spazio</b> freno a mano</div>
       <div><b>C</b> cambia visuale · <b>M</b> mappa e percorso · <b>R</b> reset auto</div>
       <div><b>Q</b>/<b>E</b> frecce (insieme: quattro frecce) · <b>H</b> clacson · <b>G</b> cambio manuale (<b>X</b> su, <b>Z</b> giù) · <b>N</b> audio sì/no</div>
+      <div><b>V</b> scendi / sali · <b>B</b> riavvolgi 5 s · <b>T</b> telemetria</div>
     </div>
 
     <button id="btn-audio" type="button" aria-pressed="true">
@@ -55,6 +56,35 @@
     </div>
 
     <div id="hud-view">Terza persona</div>
+
+    <div id="hud-career" aria-live="polite">
+      <div id="hud-money">0 €</div>
+      <div id="hud-level">Liv. 1</div>
+      <div id="hud-clock"></div>
+      <div class="hud-bar" id="hud-damage-wrap" title="Danni"><span class="hud-bar-label">Danni</span><span class="hud-bar-track"><span id="hud-damage"></span></span></div>
+      <div class="hud-bar" id="hud-fuel-wrap" title="Benzina"><span class="hud-bar-label">Benzina</span><span class="hud-bar-track"><span id="hud-fuel"></span></span></div>
+      <div id="hud-fuel-hint" hidden></div>
+    </div>
+
+    <div id="toast" aria-live="polite"></div>
+
+    <div id="target-arrow" hidden aria-label="Direzione dell'obiettivo">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 L20 12 H15 V22 H9 V12 H4 Z" /></svg>
+      <span id="target-dist"></span>
+    </div>
+
+    <div id="bust-bar" hidden aria-label="Arresto in corso"><b>Arresto in corso: muoviti!</b><span></span></div>
+
+    <div id="place-panel" hidden role="dialog" aria-label="Posto speciale">
+      <div id="place-title"></div>
+      <div id="place-text"></div>
+      <div class="map-buttons" id="place-buttons"></div>
+    </div>
+
+    <div id="loading" aria-live="polite">
+      <div id="loading-name"></div>
+      <div id="loading-text">Caricamento della mappa…</div>
+    </div>
 
     <div id="nav-panel" hidden>
       <div id="nav-arrow">
@@ -121,6 +151,8 @@
         <button id="tc-view" type="button">Visuale</button>
         <button id="tc-map" type="button">Mappa</button>
         <button id="tc-pause" type="button">Pausa</button>
+        <button id="tc-foot" type="button">Scendi</button>
+        <button id="tc-rewind" type="button">Indietro 5 s</button>
       </div>
       <div class="tc-right-group">
         <button id="tc-hand" type="button">Freno a mano</button>
@@ -134,6 +166,7 @@
     <script src="src/token.js"></script>
     <script src="src/config.js"></script>
     <script src="src/settings.js"></script>
+    <script src="src/career.js"></script>
     <script src="src/geo.js"></script>
     <script src="src/physics.js"></script>
     <script src="src/collision.js"></script>
@@ -148,6 +181,9 @@
     <script src="src/roadgraph.js"></script>
     <script src="src/meshes.js"></script>
     <script src="src/traffic.js"></script>
+    <script src="src/props.js"></script>
+    <script src="src/onfoot.js"></script>
+    <script src="src/fx2d.js"></script>
     <script src="src/missions.js"></script>
     <script src="src/controls.js"></script>
     <script src="src/hud.js"></script>

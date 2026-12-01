@@ -2,8 +2,11 @@
 
 Gioco di guida nel browser: un'auto 3D sulle mappe vere di Mapbox, con fisica,
 collisioni con i palazzi, traffico, pedoni, polizia, missioni e navigatore GPS.
+Cinque mezzi (utilitaria, sportiva, furgone, fuoristrada 4x4, moto), danni,
+benzina, soldi e livelli del gioco, cartoline dei monumenti, si può scendere a
+piedi e prendere un'altra auto.
 
-Versione 0.3.0.
+Versione 0.5.0.
 
 ## Cosa serve
 
@@ -60,7 +63,13 @@ Il gioco è su <http://localhost:8732>.
 | M | mappa, ricerca e percorso GPS |
 | P / Esc | pausa e menu |
 | N | audio sì / no |
-| R | rimette l'auto alla partenza |
+| R | ripara l'auto e la rimette sulla strada più vicina (capovolta: in piedi lì) |
+| Maiuscole + R | torna alla partenza |
+| Invio | riprova la missione appena fallita |
+| B | riavvolge gli ultimi 5 secondi |
+| V | scendi a piedi / sali (anche su un'altra auto ferma) |
+| Maiuscole | a piedi: corri |
+| T | telemetria |
 | F | abbandona la missione |
 
 Funziona anche con joystick e volanti (Gamepad API) e con i comandi sullo
@@ -71,4 +80,6 @@ schermo su telefono e tablet.
 - [Mapbox GL JS](https://docs.mapbox.com/mapbox-gl-js/) 3.35.3, stile Standard
 - [Three.js](https://threejs.org/) 0.149.0 per l'auto e gli altri oggetti 3D
 - Suoni generati con Web Audio, senza file audio
+- Salite dalle curve di livello vettoriali di Mapbox (mapbox-terrain-v2, ogni 10 m)
+- Soldi, livello, danni e benzina sono del gioco e restano nel browser (localStorage)
 - Nessuna dipendenza da installare: solo file statici

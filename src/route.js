@@ -229,7 +229,8 @@
 
     // Avanzamento rispetto alla posizione dell'auto (metri locali).
     progress(x, y) {
-      if (!this.route) return null;
+      // un percorso arrivato dopo "Cancella" (richiesta ancora in viaggio) non conta
+      if (!this.route || !this.destination) return null;
       const r = this.route;
       const p = projectOnPolyline(x, y, r.pts, r.cum, 0);
       const remaining = Math.max(0, r.length - p.along);

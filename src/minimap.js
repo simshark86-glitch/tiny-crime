@@ -5,7 +5,7 @@
 // ============================================================================
 
 (function () {
-  const RANGE_M = 160; // metri dal centro al bordo
+  const RANGE_M = 160; // metri dal centro al bordo (si allarga con la velocità)
 
   function create() {
     const canvas = document.getElementById("minimap");
@@ -16,6 +16,7 @@
     canvas.height = SIZE * dpr;
     let visible = true;
     let age = 1;
+    let range = RANGE_M;
 
     return {
       setVisible(v) {
@@ -23,14 +24,19 @@
         document.body.classList.toggle("no-minimap", !v);
       },
       // buildings: [{ring}], roads: [{pts, cls}], route: [[x,y]] o null,
-      // others: [{x, y, color}] (traffico, polizia, obiettivi)
-      update(dt, car, buildings, roads, route, others, night) {
+      // others: [{x, y, color, square}] (traffico, polizia, obiettivi, posti)
+      // fresh: tratti di strada mai percorsi [[a, b]] (in giallo) o null
+      // opts: { speedKmh, onFoot } — zoom con la velocità, segno di chi va a piedi
+      update(dt, car, buildings, roads, route, others, night, fresh, opts) {
+        const o2 = opts || {};
+        const wantRange = RANGE_M + Math.max(0, Math.min(1, ((o2.speedKmh || 0) - 50) / 100)) * 110;
+        range += (wantRange - range) * Math.min(1, dt * 1.5);
         if (!visible) return;
         age += dt;
         if (age < 1 / 15) return;
         age = 0;
         const c = SIZE / 2; // il canvas è sempre 170 px: con il CSS si rimpicciolisce
-        const k = c / RANGE_M;
+        const k = c / range;
         g.setTransform(dpr, 0, 0, dpr, 0, 0);
         g.clearRect(0, 0, SIZE, SIZE);
         g.save();
@@ -76,6 +82,11 @@
           }
           stroke(r.pts);
         }
+        if (fresh && fresh.length) {
+          g.strokeStyle = night ? "rgba(255,210,60,0.75)" : "rgba(245,180,0,0.85)";
+          g.lineWidth = 3;
+          for (const seg of fresh) stroke(seg);
+        }
         if (route) {
           g.strokeStyle = "#1a73e8";
           g.lineWidth = 5;
@@ -85,10 +96,42 @@
           const [px, py] = tx(o.x, o.y);
           g.fillStyle = o.color;
           g.beginPath();
-          g.arc(px, py, o.r || 3.5, 0, Math.PI * 2);
-          g.fill();
+          if (o.square) {
+            g.rect(px - (o.r || 3.5), py - (o.r || 3.5), (o.r || 3.5) * 2, (o.r || 3.5) * 2);
+            g.fill();
+            g.strokeStyle = "#111";
+            g.lineWidth = 1;
+            g.stroke();
+          } else {
+            g.arc(px, py, o.r || 3.5, 0, Math.PI * 2);
+            g.fill();
+          }
         }
+        // N del nord sul bordo
+        const na = -h; // il nord ruota con la mappa
+        const nx = c + Math.sin(na) * (c - 10);
+        const ny = c - Math.cos(na) * (c - 10);
         g.restore();
+        g.fillStyle = "rgba(0,0,0,0.55)";
+        g.beginPath();
+        g.arc(nx, ny, 8, 0, Math.PI * 2);
+        g.fill();
+        g.fillStyle = "#fff";
+        g.font = "bold 10px Arial";
+        g.textAlign = "center";
+        g.textBaseline = "middle";
+        g.fillText("N", nx, ny + 0.5);
+        if (o2.onFoot) {
+          // a piedi: pallino blu
+          g.fillStyle = "#1a73e8";
+          g.strokeStyle = "#fff";
+          g.lineWidth = 2;
+          g.beginPath();
+          g.arc(c, c, 5.5, 0, Math.PI * 2);
+          g.fill();
+          g.stroke();
+          return;
+        }
         // auto al centro
         g.fillStyle = "#c8161b";
         g.strokeStyle = "#fff";

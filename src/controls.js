@@ -2,8 +2,8 @@
 // ALTRI COMANDI — joystick e volanti (Gamepad API del browser, mappatura
 // "standard") e comandi sullo schermo per telefono e tablet.
 // Joystick: levetta sinistra sterza, grilletto destro gas, sinistro freno e
-// retro, A freno a mano, B clacson, X/Y visuale, dorsali marce (manuale),
-// Select mappa, Start pausa.
+// retro, A freno a mano, B clacson, X visuale, Y scendi/sali, dorsali marce
+// (manuale), Select mappa, Start pausa, levetta destra premuta riavvolge.
 // ============================================================================
 
 (function () {
@@ -42,7 +42,8 @@
       if (!pressed(gp, 1) && prevButtons.hornWas) actions.horn(false);
       prevButtons.hornWas = pressed(gp, 1);
       edge(2, actions.nextView);
-      edge(3, actions.nextView);
+      edge(3, actions.foot);
+      edge(11, actions.rewind);
       edge(4, actions.shiftDown);
       edge(5, actions.shiftUp);
       edge(8, actions.map);
@@ -86,6 +87,8 @@
     bindTap("tc-view", actions.nextView);
     bindTap("tc-map", actions.map);
     bindTap("tc-pause", actions.pause);
+    bindTap("tc-foot", actions.foot);
+    bindTap("tc-rewind", actions.rewind);
 
     // Si mostrano su schermi touch (e al primo tocco sullo schermo).
     const coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;

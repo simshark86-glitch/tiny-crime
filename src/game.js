@@ -15,6 +15,19 @@
     cfg.START_LAT = startPref.lat;
     cfg.START_HEADING_DEG = startPref.heading || 0;
   }
+  // Riparti da dove eri: l'ultima posizione salvata (se è nella stessa zona)
+  const resumeAt = window.GameSettings.settings.resume && window.Career.data.resume;
+  let resumeMission = null;
+  if (resumeAt && isFinite(resumeAt.lng) && isFinite(resumeAt.lat)) {
+    const dLat = (resumeAt.lat - cfg.START_LAT) * 111000;
+    const dLng = (resumeAt.lng - cfg.START_LNG) * 111000 * Math.cos((cfg.START_LAT * Math.PI) / 180);
+    if (Math.hypot(dLat, dLng) < 20000) {
+      cfg.START_LNG = resumeAt.lng;
+      cfg.START_LAT = resumeAt.lat;
+      cfg.START_HEADING_DEG = resumeAt.heading || 0;
+      resumeMission = resumeAt.mission || null;
+    }
+  }
 
   const statusEl = document.getElementById("status");
   const hudSpeed = document.getElementById("hud-speed");
@@ -31,12 +44,13 @@
 
   mapboxgl.accessToken = cfg.MAPBOX_TOKEN;
 
+  // Si parte dall'alto: anteprima della zona mentre la mappa si carica
   const map = new mapboxgl.Map({
     container: "map",
     style: cfg.MAP_STYLE,
     center: [cfg.START_LNG, cfg.START_LAT],
-    zoom: cfg.THIRD_ZOOM,
-    pitch: cfg.THIRD_PITCH,
+    zoom: 16.2,
+    pitch: 50,
     bearing: cfg.START_HEADING_DEG,
     maxZoom: 24,
     antialias: true,
@@ -52,7 +66,50 @@
 
   const START_STATE = { x: 0, y: 0, headingDeg: cfg.START_HEADING_DEG };
 
-  function respawn() {
+  function respawn(toStart) {
+    // capovolta o moto a terra: si rimette in piedi lì dov'è
+    if (car.overturned || car.fallen || car.roll > 0.3) {
+      fx.fade(() => {
+        car.rightUp();
+        flashMessage(car.isBike ? "Di nuovo in sella" : "Auto rimessa in piedi");
+      });
+      return;
+    }
+    fx.fade(() => doRespawn(toStart));
+  }
+
+  // R: l'auto torna sulla strada più vicina, riparata; Maiuscole+R: alla partenza.
+  function doRespawn(toStart) {
+    if (onFoot.active) leaveFoot(true);
+    if (!toStart) {
+      const spot = nearestRoadSpot(car.x, car.y);
+      if (spot) {
+        car.repairAll();
+        car.engineOn = true;
+        window.Career.damage = 0;
+        hoodView.setCrack(0);
+        destroyed = false;
+        rewindBuf.length = 0;
+        car.x = spot.x;
+        car.y = spot.y;
+        car.theta = spot.theta;
+        car.u = car.v = car.r = 0;
+        car.steer = 0;
+        car.drift = 0;
+        skidActive = null;
+        carAudio.playStarter();
+        if (car3d) car3d.repair();
+        camHeading = car.headingDeg;
+        flashMessage("Auto riparata e rimessa in strada (Maiuscole+R: alla partenza)");
+        return;
+      }
+    }
+    car.repairAll();
+    car.engineOn = true;
+    window.Career.damage = 0;
+    hoodView.setCrack(0);
+    destroyed = false;
+    rewindBuf.length = 0;
     car.x = START_STATE.x;
     car.y = START_STATE.y;
     car.theta = (START_STATE.headingDeg * Math.PI) / 180;
@@ -102,6 +159,11 @@
     } catch (err) {
       console.error("Impossibile preparare il layer di collisione:", err);
     }
+    try {
+      // curve di livello ogni 10 m (vettoriali): servono per le salite
+      map.addSource(world.TERRAIN_SRC, { type: "vector", url: "mapbox://mapbox.mapbox-terrain-v2" });
+      map.addLayer({ id: "terrain-contours", type: "line", source: world.TERRAIN_SRC, "source-layer": "contour", minzoom: 12, paint: { "line-opacity": 0 } });
+    } catch (e) {}
     map.addSource(SKID_SOURCE, { type: "geojson", data: skidGeoJSON() });
     map.addLayer({
       id: SKID_SOURCE,
@@ -110,11 +172,11 @@
       slot: "middle",
       layout: { "line-cap": "round", "line-join": "round" },
       paint: {
-        "line-color": "#1d1d1f",
+        "line-color": ["match", ["get", "k"], "neve", "#59606b", "#1d1d1f"],
         "line-opacity": ["interpolate", ["linear"], ["get", "age"], 0, 0.55, 30, 0.4, SKID_FADE_S, 0],
         "line-emissive-strength": 1,
-        // circa 30 cm di gomma sull'asfalto, alle visuali di guida
-        "line-width": ["interpolate", ["exponential", 2], ["zoom"], 16, 0.4, 20, 4.5, 22, 18],
+        // circa 30 cm di gomma sull'asfalto (nella neve il doppio), alle visuali di guida
+        "line-width": ["interpolate", ["exponential", 2], ["zoom"], 16, ["*", ["match", ["get", "k"], "neve", 1.9, 1], 0.4], 20, ["*", ["match", ["get", "k"], "neve", 1.9, 1], 4.5], 22, ["*", ["match", ["get", "k"], "neve", 1.9, 1], 18]],
       },
     });
     // Facciate dettagliate e alberi 3D della mappa Standard (mapbox-gl 3.35.3)
@@ -123,9 +185,19 @@
       map.setConfigProperty("basemap", "show3dTrees", true);
     } catch (e) {}
     car3d = window.Car3D.attach(map, cfg.START_LNG, cfg.START_LAT);
-    car3d.setLook(look);
+    car3d.setLook(lookFor3d());
+    car3d.addUpdater(renderHeadlightGlows);
     applyView();
   });
+  // Il disegno dell'auto ridisegna di continuo: "idle" non arriva mai, si
+  // controlla a intervalli se le tessere visibili sono caricate.
+  const readyTimer = setInterval(() => {
+    if (map.isStyleLoaded() && map.areTilesLoaded()) {
+      clearInterval(readyTimer);
+      mapReady = true;
+      loadingText.textContent = "Pronto: premi Gioca";
+    }
+  }, 400);
 
   // --- Segni delle gomme ---------------------------------------------------
   // Quando l'auto scivola (derapata, freno a mano) le ruote posteriori
@@ -150,7 +222,7 @@
         .filter((l) => l.length > 1)
         .map((l) => ({
           type: "Feature",
-          properties: { age: skidClock - l.born },
+          properties: { age: skidClock - l.born, k: l.kind || "gomma" },
           geometry: { type: "LineString", coordinates: l },
         })),
     };
@@ -165,8 +237,12 @@
       skidPoints -= skidLines.shift().length;
       skidDirty = true;
     }
+    // con la neve le ruote lasciano sempre il solco
+    const snow = world.weather === "neve" && !onFoot.active && !car.isBike;
     const sliding =
-      car.speedKmh > 12 && (Math.abs(car.slipAngleDeg) > 9 || (car.handbrake && car.speedKmh > 15));
+      (car.speedKmh > 12 && (Math.abs(car.slipAngleDeg) > 9 || (car.handbrake && car.speedKmh > 15))) || (snow && car.speedKmh > 2);
+    const kind = snow ? "neve" : "gomma";
+    if (skidActive && skidActive.left.kind !== kind) skidActive = null;
     if (!sliding) {
       skidActive = null;
     } else if (skidSampleAge >= 0.05) {
@@ -174,6 +250,7 @@
       if (!skidActive) {
         skidActive = { left: [], right: [] };
         skidActive.left.born = skidActive.right.born = skidClock;
+        skidActive.left.kind = skidActive.right.kind = kind;
         skidLines.push(skidActive.left, skidActive.right);
       }
       const s = car.getShape();
@@ -220,6 +297,9 @@
     "KeyE",
     "KeyP",
     "KeyF",
+    "KeyV",
+    "KeyB",
+    "KeyT",
   ]);
 
   const keys = {};
@@ -271,9 +351,16 @@
     if (e.code === "KeyM") toggleMapMode();
     if (e.code === "Escape" && mapMode) toggleMapMode();
     if (mapMode) return; // in mappa i tasti di guida non fanno nulla
-    if (e.code === "KeyR") respawn();
+    if (e.code === "KeyR") respawn(e.shiftKey);
+    if ((e.code === "Enter" || e.code === "NumpadEnter") && missions.retry()) flashMessage("Si riprova");
     if (e.code === "KeyC") nextView();
-    if (e.code === "KeyH") carAudio.setHorn(true);
+    if (e.code === "KeyV") toggleFoot();
+    if (e.code === "KeyB") rewind();
+    if (e.code === "KeyT") flashMessage(fx.toggleTelemetry() ? "Telemetria accesa (T)" : "Telemetria spenta");
+    if (e.code === "KeyH") {
+      if (playerSirenAvailable) setSiren(!playerSiren);
+      else carAudio.setHorn(true);
+    }
     if (e.code === "KeyF" && missions.active) missions.abort(false);
     if (e.code === "KeyQ" || e.code === "KeyE") {
       const dir = e.code === "KeyQ" ? -1 : 1;
@@ -296,6 +383,7 @@
   // Se la finestra perde il focus (alt-tab ecc.) rilascia tutti i tasti,
   // altrimenti l'auto potrebbe restare "incollata" con l'acceleratore giù.
   window.addEventListener("blur", () => {
+    if (menu && menu.started && !paused && !mapMode) openMenu();
     for (const k of Object.keys(keys)) keys[k] = false;
     carAudio.setHorn(false);
   });
@@ -345,6 +433,8 @@
     shiftUp: () => car.assists.manual && car.shiftUp(),
     shiftDown: () => car.assists.manual && car.shiftDown(),
     gesture: () => carAudio.start(),
+    foot: () => !mapMode && !paused && toggleFoot(),
+    rewind: () => !mapMode && !paused && rewind(),
   });
 
   // --- Visuali --------------------------------------------------------------
@@ -369,10 +459,10 @@
     hudView.textContent = VIEW_LABELS[view];
     carAudio.setInterior(view === "prima");
     // In prima persona l'auto esterna sparisce e compare il cofano visto da dentro.
-    if (car3d) car3d.setVisible(view !== "prima" && view !== "muso");
+    if (car3d) car3d.setVisible(onFoot.active || (view !== "prima" && view !== "muso"));
     cinemaSpot = null;
     heliPos = null;
-    hoodView.setVisible(view === "prima");
+    hoodView.setVisible(view === "prima" && !car.isBike && !onFoot.active);
   }
 
   // Campo visivo verticale della mappa. Mapbox non lo espone con un metodo
@@ -403,6 +493,10 @@
   let heliPos = null;
 
   function updateCamera(dt) {
+    if (onFoot.active) {
+      onFoot.camera(dt);
+      return;
+    }
     updateFov(dt);
     // La telecamera insegue la direzione dell'auto con un leggero ritardo:
     // in curva si vede l'auto girare, e dopo un urto la vista non frusta.
@@ -421,7 +515,7 @@
       map.jumpTo({
         center: origin.toLngLat(car.x + fwdX * ahead, car.y + fwdY * ahead),
         bearing: camHeading,
-        zoom: cfg.THIRD_ZOOM,
+        zoom: cfg.THIRD_ZOOM - Math.max(0, Math.min(1, (car.speedKmh - 90) / 110)) * 0.7,
         pitch: cfg.THIRD_PITCH,
       });
     } else if (view === "prima" || view === "muso") {
@@ -527,8 +621,9 @@
     const sh = car.getShape();
     const vx = car.u * sh.fwd[0] + car.v * sh.right[0];
     const vy = car.u * sh.fwd[1] + car.v * sh.right[1];
-    const cx = car.x + Math.max(-40, Math.min(40, vx * 2));
-    const cy = car.y + Math.max(-40, Math.min(40, vy * 2));
+    const fo = focus();
+    const cx = (onFoot.active ? fo.x : car.x + Math.max(-40, Math.min(40, vx * 2)));
+    const cy = (onFoot.active ? fo.y : car.y + Math.max(-40, Math.min(40, vy * 2)));
     const near = {
       minX: cx - CACHE_RADIUS_M,
       minY: cy - CACHE_RADIUS_M,
@@ -555,12 +650,12 @@
         const localRing = ring.map(([lng, lat]) => origin.toLocal(lng, lat));
         const bbox = window.CollisionUtils.bboxOf(localRing);
         if (!window.CollisionUtils.bboxIntersects(near, bbox, 0)) continue;
-        list.push({ ring: localRing, bbox });
+        list.push({ ring: localRing, bbox, height: Number(p.height) || 8 });
       }
     }
     buildingCache = list;
     buildingGrid = buildGrid(list);
-    world.refresh(CACHE_RADIUS_M);
+    world.refresh(CACHE_RADIUS_M, fo.x, fo.y);
 
     // Quanto è "chiusa" la via (per l'eco): palazzi entro 18 m dall'auto.
     let close = 0;
@@ -585,7 +680,22 @@
       if (!window.CollisionUtils.bboxIntersects(carBbox, b.bbox, 0.5)) continue;
       const result = window.CollisionUtils.collideCarPolygon(shape, b.ring);
       if (result) {
-        car.applyImpact(result.mtv);
+        if (b.vehicle) {
+          // urto con le masse vere: anche l'altro si sposta e gira
+          const v = b.vehicle;
+          const vel = v.free ? [v.free.vx, v.free.vy] : [v.hx * v.speed, v.hy * v.speed];
+          const res = car.applyImpact(result.mtv, { material: "veicolo", mass: v.mass || 1200, vel });
+          traffic.hitVehicle(v, res, result.mtv, result.point);
+        } else {
+          const material = b.kind || (b.height !== undefined ? "palazzo" : "muro");
+          const res = car.applyImpact(result.mtv, { material });
+          if (res.broken) {
+            world.breakObstacle(b);
+            flashMessage("Recinzione sfondata");
+            const fxs = car3d && car3d.effects();
+            if (fxs && result.point) fxs.debris(result.point[0], result.point[1], 10, 0, 0);
+          }
+        }
         if (result.point) car.setImpactPoint(result.point[0], result.point[1]);
         shape = car.getShape();
         carBbox = window.CollisionUtils.bboxOf(shape.corners);
@@ -814,15 +924,19 @@
     const [x, y] = origin.toLocal(lngLat[0], lngLat[1]);
     if (Math.hypot(x, y) > 25000) {
       SET.start = { name, lng: lngLat[0], lat: lngLat[1], heading: 0 };
+      window.Career.setResume(null);
+      window.Career.save();
       window.GameSettings.save();
       window.GameSettings.saveStats();
       location.reload();
       return;
     }
+    if (onFoot.active) leaveFoot(true);
     car.x = x;
     car.y = y;
     car.u = car.v = car.r = 0;
     car.drift = 0;
+    rewindBuf.length = 0;
     skidActive = null;
     buildingCache = [];
     buildingGrid = new Map();
@@ -1009,6 +1123,7 @@
   // --- Aspetto dell'auto: ruote, sospensioni, luci, fumo, scintille --------
   let indicator = 0; // -1 sinistra, 1 destra, 2 quattro frecce
   let indicatorArmed = false; // la freccia si spegne da sola finita la curva
+  let indicatorTime = 0;
   let smokeAcc = 0;
   let sparkAcc = 0;
   let lastFxImpact = 0;
@@ -1022,7 +1137,9 @@
     if (car.wheelsLocked) st.wheelSpinRate = 0;
     st.pitch = Math.max(-0.05, Math.min(0.05, -car.ax * 0.007));
     st.roll = Math.max(-0.06, Math.min(0.06, car.ay * 0.006));
-    st.brake = input.brake > 0.05 || (car.gear === 0 && input.throttle === 0 && car.u < -0.3);
+    st.brake = input.brake > 0.05 || input.handbrake || (car.gear === 0 && input.throttle === 0 && car.u < -0.3);
+    indicatorTime = indicator === -1 || indicator === 1 ? indicatorTime + dt : 0;
+    if (indicatorTime > 12) indicator = 0;
     st.reverse = car.gear === 0;
     // freccia: si spegne quando il volante torna dritto dopo la curva
     if (indicator === -1 || indicator === 1) {
@@ -1033,9 +1150,28 @@
       }
     }
     st.indicator = indicator;
+    st.night = world.night || world.preset === "dusk" || inTunnel;
+    // ribaltamento (auto) o piega (moto)
+    if (car.isBike) {
+      st.tilt = -car.lean;
+      st.tiltPivot = false;
+    } else {
+      st.tilt = car.roll > 0 ? -car.rollSide * car.roll : 0;
+      st.tiltPivot = true;
+    }
+    st.heave = Math.max(-0.08, Math.min(0.12, car.heave));
+    st.flat = car.punctured;
+    st.wipers = world.weather === "pioggia" || world.weather === "neve";
+    hoodView.setWipers(st.wipers);
+    // sporco: fuori strada si impolvera, la pioggia la lava
+    if (world.surface === "prato" || world.surface === "sterrato") dirt = Math.min(1, dirt + (car.speedKmh / 3.6) * dt * 0.004);
+    if (world.weather === "pioggia") dirt = Math.max(0, dirt - dt * 0.012);
+    st.dirt = dirt;
+    st.siren = playerSiren;
 
     const fx = car3d.effects();
     if (!fx) return;
+    updateWheelFx(dt, fx);
     const s = car.getShape();
     const back = car.halfLength * 0.64;
     const side = car.halfWidth * 0.88;
@@ -1067,7 +1203,10 @@
       if (car.lastImpact > 3) {
         const dx = p[0] - car.x;
         const dy = p[1] - car.y;
-        car3d.dent(dx * s.right[0] + dy * s.right[1], dx * s.fwd[0] + dy * s.fwd[1], car.lastImpact / 3);
+        const lx = dx * s.right[0] + dy * s.right[1];
+        const lz = dx * s.fwd[0] + dy * s.fwd[1];
+        if (!car.isBike || car.lastImpact > 6) car3d.dent(lx, lz, car.lastImpact / 3);
+        onCrash(p, lx, lz, fx);
       }
     }
     if (car.scrape > 2) {
@@ -1081,17 +1220,52 @@
     }
   }
 
-  // Aspetto scelto nel garage (modello, colore, targa): Opzioni.
+  // Aspetto scelto nel garage (modello, colore, targa, vernice, cerchi,
+  // livrea). Si può guidare per un po' un'altra auto (presa in strada,
+  // ambulanza della missione): `look` è quella che si guida adesso.
   const look = { modelId: "utilitaria", color: "#c8161b", plate: "TC 001 AB" };
+  let usingOwnCar = true;
+  function lookFor3d() {
+    if (!usingOwnCar) return Object.assign({}, look);
+    return Object.assign({}, look, { finish: SET.look.finish, rims: SET.look.rims, livery: SET.look.livery });
+  }
   function applyLook(next) {
+    for (const k of Object.keys(look)) if (!(k in next)) delete look[k];
     Object.assign(look, next);
     window.CarModels.applyCarPhysics(car, look.modelId);
-    if (car3d) car3d.setLook(look);
+    car.setup = Object.assign({}, SET.setup);
+    if (car3d) car3d.setLook(lookFor3d());
     hoodView.setLook(look.modelId, look.color);
+    applyView();
+  }
+  // Un'altra auto per un po' (null = di nuovo la propria del garage).
+  function setTempLook(next) {
+    usingOwnCar = !next;
+    applyLook(next || SET.look);
+    playerSirenAvailable = !!(next && next.emergency);
+    if (!next) setSiren(false);
+  }
+  let playerSiren = false;
+  let playerSirenAvailable = false;
+  function setSiren(on) {
+    playerSiren = on;
+    carAudio.setVoice("player-siren", on ? "sirena-ambulanza" : null, on);
   }
 
   // --- Mondo: luce, meteo, superfici, ostacoli in più --------------------
   const world = window.World.create(map, origin, car, carAudio, () => car3d, hoodView);
+  world.setBuildingsProvider((bb) => buildingsNear(bb));
+  const fx = window.Fx2D.create();
+  const C = window.Career;
+  const onFoot = window.OnFoot.create({ map, origin, getCar3d: () => car3d, buildingsNear: (bb) => buildingsNear(bb) });
+  let destroyed = false;
+  let dirt = 0;
+  const rewindBuf = [];
+  // Chi sta giocando: l'auto, o la persona a piedi.
+  function focus() {
+    if (onFoot.active) return { x: onFoot.pos.x, y: onFoot.pos.y, speedKmh: onFoot.speedKmh, onFoot: true };
+    return { x: car.x, y: car.y, speedKmh: car.speedKmh, onFoot: false };
+  }
   function applyWorldSettings() {
     world.applySettings();
   }
@@ -1105,12 +1279,24 @@
     getCar3d: () => car3d,
     message: (t) => flashMessage(t),
     buildings: () => buildingCache,
+    buildingsNear: (bb) => buildingsNear(bb),
+    focus,
+    hidden: () => hiddenNow,
+    inTunnel: () => inTunnel,
+    playerSiren: () => playerSiren,
+    onHelp() {
+      const r = C.reward(25, 60, conditions());
+      toast(`Hai aiutato un automobilista: +${r.money} €`);
+    },
     speedLimit: () => currentLimit,
     onBusted() {
-      flashMessage("Fermato dalla polizia");
+      C.fine(50, "arresto");
+      toast("Fermato dalla polizia: multa di 50 € (soldi del gioco)");
       if (missions) missions.onBusted();
     },
     onEscape() {
+      C.addXp(80, "fuga");
+      toast("Polizia seminata: +80 punti esperienza");
       if (missions) missions.onEscape();
     },
     onVehicleHit(v) {
@@ -1118,6 +1304,34 @@
     },
   });
   extraSolids = () => traffic.solids();
+
+  // --- Oggetti e posti lungo le strade ---
+  let hiddenNow = false;
+  const props = window.Props.create({
+    car,
+    world,
+    getCar3d: () => car3d,
+    message: (t) => flashMessage(t),
+    buildingsNear: (bb) => buildingsNear(bb),
+    onFine(amount, text) {
+      C.fine(amount, "multa");
+      toast(text);
+    },
+    onZone(key, kmh) {
+      const before = C.recordZone(key, kmh);
+      if (kmh > before) {
+        C.addXp(40, "zona");
+        toast(`Zona di velocità: ${Math.round(kmh)} km/h di media · ${before ? `nuovo record (prima ${Math.round(before)})` : "primo record"}`);
+      } else {
+        toast(`Zona di velocità: ${Math.round(kmh)} km/h di media · record ${Math.round(before)}`);
+      }
+    },
+    onPlace() {},
+  });
+
+  function conditions() {
+    return { night: world.night, badWeather: world.weather !== "sereno" };
+  }
 
   // Il GPS porta all'obiettivo; restituisce il punto d'arrivo sulla strada.
   async function navigateTo(xy) {
@@ -1152,6 +1366,7 @@
   function applyAllSettings() {
     Object.assign(car.assists, SET.assists);
     applyLook(SET.look);
+    car.setup = Object.assign({}, SET.setup);
     applyAudioSettings();
     applyHudSettings();
     applyWorldSettings();
@@ -1163,8 +1378,16 @@
     deferredInstall = e;
   });
 
+  let firstPlay = true;
   const menu = window.GameUI.create({
-    onPlay() {},
+    onPlay() {
+      loadingEl.classList.add("done");
+      if (firstPlay) {
+        firstPlay = false;
+        camHeading = car.headingDeg;
+        if (resumeMission) setTimeout(() => missions.start(resumeMission, true), 2500);
+      }
+    },
     onOpen() {
       paused = true;
       for (const k of Object.keys(keys)) keys[k] = false;
@@ -1177,9 +1400,19 @@
       carAudio.setPaused(document.hidden || mapMode);
       lastTime = performance.now();
     },
-    onLook(look) {
-      applyLook(look);
+    onLook(next) {
+      usingOwnCar = true;
+      playerSirenAvailable = false;
+      applyLook(next);
       if (car3d) car3d.repair();
+      car.repairAll();
+      car.engineOn = true;
+      C.damage = 0;
+      hoodView.setCrack(0);
+      destroyed = false;
+    },
+    onSetup(st) {
+      car.setup = Object.assign({}, st);
     },
     onAudio() {
       applyAudioSettings();
@@ -1198,6 +1431,8 @@
     },
     onMission(id) {
       if (missions) missions.start(id);
+      loadingEl.classList.add("done");
+      firstPlay = false;
     },
     canInstall() {
       return !!deferredInstall;
@@ -1215,11 +1450,17 @@
 
   // Statistiche: si aggiornano guidando e si salvano ogni tanto
   let statsSaveAge = 0;
+  let xpDist = 0;
   let driftTime = 0;
   let lastStatsImpact = 0;
   function updateStats(dt) {
     const v = car.speedKmh;
     STATS.distanceM += (v / 3.6) * dt;
+    xpDist += (v / 3.6) * dt;
+    if (xpDist > 100) {
+      xpDist -= 100;
+      C.addXp(1, "strada");
+    }
     if (v > 1) STATS.driveTimeS += dt;
     if (v > STATS.topSpeedKmh) STATS.topSpeedKmh = v;
     if (car.impactCount !== lastStatsImpact) {
@@ -1232,6 +1473,7 @@
     } else if (driftTime > 0) {
       if (driftTime > 0.8) {
         STATS.drifts += 1;
+        C.addXp(driftTime * 15, "derapata");
         if (driftTime > STATS.bestDriftS) STATS.bestDriftS = driftTime;
         if (missions) missions.onDrift(driftTime);
       }
@@ -1241,6 +1483,10 @@
     if (statsSaveAge > 5) {
       statsSaveAge = 0;
       window.GameSettings.saveStats();
+      // si salva solo su una strada, così alla ripresa non si parte dentro un palazzo
+      const onRoadNow = world.nearestRoad(car.x, car.y, 8, (r) => props.DRIVABLE.has(r.cls));
+      if (!destroyed && !onFoot.active && !car.overturned && onRoadNow) C.setResume(Object.assign({ heading: car.headingDeg, mission: activeMission }, (() => { const ll = origin.toLngLat(car.x, car.y); return { lng: ll[0], lat: ll[1] }; })()));
+      C.tick();
     }
   }
   window.addEventListener("pagehide", () => window.GameSettings.saveStats());
@@ -1255,15 +1501,830 @@
     message: (t) => flashMessage(t),
     navigateTo,
     clearRoute,
+    conditions,
+    toast: (t) => toast(t),
+    setTempLook,
+    setSiren,
+    hospital() {
+      const h = props.nearestPlace("ospedale", car.x, car.y);
+      return h && Math.hypot(h.x - car.x, h.y - car.y) < 1500 ? h : null;
+    },
+    onActive(id) {
+      activeMission = id;
+    },
   });
-  minimapOthers = () => traffic.minimapDots().concat(missions.dots());
+  let activeMission = null;
+  minimapOthers = () => traffic.minimapDots().concat(missions.dots(), props.minimapDots(), postcardDots);
+
+  // --- Caricamento: zona vista dall'alto e nome ---------------------------
+  const loadingEl = document.getElementById("loading");
+  const loadingText = document.getElementById("loading-text");
+  document.getElementById("loading-name").textContent = resumeAt ? "Riparti da dove eri" : SET.start && SET.start.name ? SET.start.name : "Tiny Crime";
+  let mapReady = false;
+  let previewBearing = cfg.START_HEADING_DEG;
+
+  // --- Messaggi grandi (soldi, livello, cartoline) -------------------------
+  const toastEl = document.getElementById("toast");
+  let toastTimer = null;
+  function toast(text) {
+    toastEl.textContent = text;
+    toastEl.classList.add("on");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("on"), 3200);
+  }
+  C.on((ev) => {
+    if (ev.type === "level") toast(`Livello ${ev.level}!${ev.unlock ? ` Sbloccato: ${ev.unlock.label} (Garage)` : ""}`);
+    else if (ev.type === "money" && ev.amount > 0 && ev.reason === "missione") flashMessage(`+${Math.round(ev.amount)} €`);
+  });
+
+  // --- A piedi e altre auto (tasto V) -------------------------------------
+  function toggleFoot() {
+    if (onFoot.active) {
+      fx.fade(enterFromFoot);
+      return;
+    }
+    if (car.speedKmh <= 3 || car.overturned || car.fallen) {
+      fx.fade(exitToFoot);
+      return;
+    }
+    exitToFoot();
+  }
+  function exitToFoot() {
+    if (car.speedKmh > 3 && !car.overturned && !car.fallen) {
+      flashMessage("Fermati per scendere");
+      return;
+    }
+    if (!onFoot.start(car.x, car.y, car.theta)) return;
+    car.engineOn = false;
+    car.u = car.v = car.r = 0;
+    carAudio.setHorn(false);
+    applyView();
+    flashMessage("A piedi: W/S cammina, A/D gira, Maiuscole corre, V per salire");
+  }
+
+  function leaveFoot(silent) {
+    onFoot.stop();
+    car.engineOn = !destroyed && !(SET.world.fuel && C.fuel <= 0);
+    applyView();
+    if (!silent) carAudio.playStarter();
+  }
+
+  function enterFromFoot() {
+    const me = onFoot.pos;
+    if (Math.hypot(me.x - car.x, me.y - car.y) < 3.6) {
+      leaveFoot(false);
+      return;
+    }
+    const v = traffic.vehicleToTake(me.x, me.y);
+    if (!v) {
+      flashMessage("Nessuna auto ferma qui vicino: avvicinati (V)");
+      return;
+    }
+    // la propria auto resta parcheggiata dov'era
+    const mine = usingOwnCar ? Object.assign({}, SET.look) : Object.assign({}, look);
+    const parked = traffic.parkPlayerCar(mine, car.x, car.y, car.theta);
+    if (parked) parked.ownCar = usingOwnCar;
+    traffic.takeVehicle(v);
+    car.x = v.x;
+    car.y = v.y;
+    car.theta = Math.atan2(v.hx, v.hy);
+    car.u = car.v = car.r = 0;
+    car.repairAll();
+    rewindBuf.length = 0;
+    if (v.parkedPlayer && v.ownCar) {
+      setTempLook(null);
+      flashMessage("Di nuovo sulla tua auto");
+    } else {
+      setTempLook(Object.assign({}, v.look));
+      if (!v.parkedPlayer) {
+        traffic.infraction(v.kind === "polizia" ? "Auto della polizia rubata" : "Furto d'auto", v.kind === "polizia" ? 3 : 1, v.kind !== "polizia");
+        // l'allarme suona per qualche secondo
+        let n = 0;
+        const alarm = setInterval(() => {
+          carAudio.setHorn(n % 2 === 0);
+          if (++n >= 8) {
+            clearInterval(alarm);
+            carAudio.setHorn(false);
+          }
+        }, 350);
+      }
+    }
+    leaveFoot(false);
+  }
+
+  // --- Riavvolgi 5 secondi (tasto B) ---------------------------------------
+  let rewindAge = 0;
+  function recordRewind(dt) {
+    rewindAge += dt;
+    if (rewindAge < 0.1) return;
+    rewindAge = 0;
+    rewindBuf.push({
+      x: car.x, y: car.y, theta: car.theta, u: car.u, v: car.v, r: car.r, steer: car.steer, gear: car.gear, rpm: car.rpm,
+      drift: car.drift, roll: car.roll, rollRate: car.rollRate, rollSide: car.rollSide, overturned: car.overturned, fallen: car.fallen, lean: car.lean,
+      wheelDamage: car.wheelDamage.slice(), punctured: car.punctured.slice(), damage: C.damage, crack: crackLevel,
+    });
+    if (rewindBuf.length > 50) rewindBuf.shift();
+  }
+  function rewind() {
+    if (onFoot.active || !rewindBuf.length) return;
+    const s0 = rewindBuf[0];
+    fx.fade(() => {
+      const { damage, crack, ...phys } = s0;
+      // si torna a prima dell'incidente: danni compresi
+      if (damage < C.damage - 0.001) {
+        C.damage = damage;
+        if (car3d) car3d.repair();
+        destroyed = false;
+        car.engineOn = true;
+      }
+      crackLevel = crack;
+      hoodView.setCrack(Math.round(crack * 10) / 10);
+      Object.assign(car, phys);
+      car.fallTimer = 0;
+      rewindBuf.length = 0;
+      skidActive = null;
+      flashMessage("Indietro di 5 secondi");
+    });
+  }
+
+  // --- Urti: danni al motore, ruote, pezzi, parabrezza, detriti ------------
+  let crackLevel = 0;
+  function onCrash(p, lx, lz, fxs) {
+    const s = car.lastImpact;
+    const mat = car.lastImpactMaterial;
+    const k = mat === "oggetto" ? 0.3 : 1;
+    C.damage = C.damage + Math.pow(Math.max(0, s - 2.5), 1.25) * 0.011 * k;
+    if (s > 4) fxs.debris(p[0], p[1], Math.min(16, Math.round(s)), 0, 0);
+    if (s > 5) {
+      const w = car.nearestWheel(p[0], p[1]);
+      car.wheelDamage[w] = Math.min(1, car.wheelDamage[w] + (s - 5) * 0.08);
+      if (s > 9 && !car.punctured[w] && Math.random() < 0.4) {
+        car.punctured[w] = true;
+        flashMessage("Gomma forata!");
+      }
+    }
+    if (s > 8 && !car.isBike) {
+      const [vx, vy] = car.worldVelocity();
+      const name = car3d.detach(lx, lz, vx, vy);
+      if (name) flashMessage(`Hai perso un pezzo: ${name}`);
+    }
+    // urto davanti forte: il parabrezza si crepa
+    if (s > 7 && lz > car.halfLength * 0.5 && !car.isBike) {
+      crackLevel = Math.min(1, crackLevel + (s - 6) * 0.1);
+      hoodView.setCrack(Math.round(crackLevel * 10) / 10);
+    }
+  }
+
+  // --- Danni e benzina: potenza, fumo, auto distrutta, serbatoio ----------
+  let fuelWarned = false;
+  let smokeHoodAcc = 0;
+  function updateDamageAndFuel(dt, input) {
+    const dmg = C.damage;
+    if (dmg >= 1 && !destroyed) {
+      destroyed = true;
+      car.engineOn = false;
+      flashMessage("Auto distrutta: R per ripartire");
+      toast("Auto distrutta: R per ripartire (riparata)");
+      missions.onDestroyed();
+    }
+    let power = dmg > 0.5 ? Math.max(0.35, 1 - (dmg - 0.5) * 1.3) : 1;
+    if (SET.world.fuel && !onFoot.active) {
+      const rpmN = Math.max(0, Math.min(1, (car.rpm - car.idleRpm) / (car.maxRpm - car.idleRpm)));
+      const lps = (0.0006 + Math.abs(input.throttle) * (0.35 + 0.65 * rpmN) * 0.0045) * (car.mass / 1200) * 6; // consumo del gioco, accelerato
+      if (car.engineOn) C.fuel = C.fuel - (lps * dt) / C.tankLiters(look.modelId);
+      if (C.fuel <= 0) {
+        power = 0;
+      } else if (C.fuel < 0.03 && Math.random() < 0.25) {
+        power *= 0.2; // perde colpi
+        if (!fuelWarned) {
+          fuelWarned = true;
+          toast("Benzina finita: spingi fino a un distributore verde (o R)");
+        }
+      } else if (C.fuel < 0.12 && !fuelWarned) {
+        fuelWarned = true;
+        flashMessage("Riserva: cerca un distributore (verde in minimappa)");
+      } else if (C.fuel > 0.15) {
+        fuelWarned = false;
+      }
+    }
+    car.powerFactor = power;
+    // fumo dal cofano col motore danneggiato
+    if (dmg > 0.45 && car3d && car3d.effects()) {
+      smokeHoodAcc += dt * (dmg - 0.4) * 22;
+      const s = car.getShape();
+      while (smokeHoodAcc >= 1) {
+        smokeHoodAcc -= 1;
+        const [vx, vy] = car.worldVelocity();
+        car3d.effects().puff(car.x + s.fwd[0] * car.halfLength * 0.6, car.y + s.fwd[1] * car.halfLength * 0.6, Math.min(1, dmg), vx * 0.4, vy * 0.4, dmg > 0.85 ? 0x2b2b2b : 0x6d6d6d, 0.9);
+      }
+    }
+  }
+
+  // --- Ambiente intorno alle ruote: pendenze, vento, scia, acqua, cordoli,
+  // ombre, cartoline, strade percorse, posti speciali ------------------------
+  let envAge = 0;
+  let slowAge = 0;
+  let windT = 0;
+  let aquaT = 0;
+  let wasOnRoad = null;
+  let curbCooldown = 0;
+  let curbAge = 0;
+  let postcardHold = 0;
+  let postcardDots = [];
+  let postcardHint = null;
+  let freshRoads = [];
+  let explorePct = null;
+  let placeShown = null;
+  let hideT = 0;
+  const POSTCARD_MAKI = new Set(["monument", "castle", "attraction", "museum", "religious-christian", "theatre", "town-hall", "viewpoint"]);
+  const placePanel = document.getElementById("place-panel");
+  const placeTitle = document.getElementById("place-title");
+  const placeText = document.getElementById("place-text");
+  const placeButtons = document.getElementById("place-buttons");
+
+  function roadInfo(x, y) {
+    // dentro la carreggiata di almeno una strada? (per i cordoli)
+    let inside = false;
+    let best = null;
+    let bestOut = Infinity;
+    for (const r of world.data.roads) {
+      const hw = props.halfWidth(r.cls);
+      if (!hw) continue;
+      for (let i = 0; i < r.pts.length - 1; i++) {
+        const [ax, ay] = r.pts[i];
+        const [bx, by] = r.pts[i + 1];
+        if (Math.abs(ax - x) > 80 && Math.abs(bx - x) > 80) continue;
+        const d = window.World.distToSegment(x, y, ax, ay, bx, by);
+        if (d < hw + 0.3) inside = true;
+        if (d - hw < bestOut) {
+          bestOut = d - hw;
+          best = { ax, ay, bx, by, hw };
+        }
+      }
+    }
+    return { inside, best, out: bestOut };
+  }
+
+  function updateEnvironment(dt, input) {
+    curbCooldown -= dt;
+    // vento a raffiche sui ponti
+    windT += dt;
+    if (onBridge && car.speedKmh > 20) {
+      const gust = Math.sin(windT * 0.7) * 0.6 + Math.sin(windT * 2.3 + 1) * 0.4;
+      car.windLat = gust * 2.2;
+    } else {
+      car.windLat *= Math.max(0, 1 - dt * 2);
+    }
+    // aquaplaning: pozzanghere ad alta velocità, o pioggia forte oltre i 110
+    aquaT -= dt;
+    if (car.speedKmh > 70 && props.puddleUnderCar()) aquaT = 0.35;
+    if (world.weather === "pioggia" && car.speedKmh > 110 && Math.random() < dt * 0.5) aquaT = 0.25;
+    car.aquaplane += ((aquaT > 0 ? Math.min(1, (car.speedKmh - 60) / 60) : 0) - car.aquaplane) * Math.min(1, dt * 10);
+
+    envAge += dt;
+    if (envAge >= 0.2) {
+      envAge = 0;
+      // scia dietro autobus, tram e furgoni
+      const s = car.getShape();
+      let draft = 0;
+      for (const v of traffic.vehicles) {
+        const big = v.kind === "bus" || v.kind === "tram" || v.kind === "ambulanza" || (v.look && v.look.modelId === "furgone");
+        if (!big) continue;
+        const dx = v.x - car.x;
+        const dy = v.y - car.y;
+        const along = dx * s.fwd[0] + dy * s.fwd[1];
+        const lat = Math.abs(dx * s.right[0] + dy * s.right[1]);
+        const same = v.hx * s.fwd[0] + v.hy * s.fwd[1] > 0.8;
+        if (same && along > 3 && along < 25 && lat < 1.4) draft = Math.max(draft, 1 - along / 25);
+      }
+      car.draft = car.speedKmh > 40 ? draft : 0;
+      // pendenza dalle curve di livello (8 m davanti e dietro)
+      const e1 = world.elevation(car.x + s.fwd[0] * 8, car.y + s.fwd[1] * 8);
+      const e0 = world.elevation(car.x - s.fwd[0] * 8, car.y - s.fwd[1] * 8);
+      let grade = e1 !== null && e0 !== null ? Math.max(-0.25, Math.min(0.25, (e1 - e0) / 16)) : 0;
+      if (!isFinite(grade)) grade = 0;
+      car.grade += (grade - car.grade) * 0.5;
+      car.slopeAcc = (-9.81 * car.grade) / Math.sqrt(1 + car.grade * car.grade);
+      updateShade();
+    }
+    // cordoli: si esce dalla carreggiata (o si rientra) a velocità
+    curbAge += dt;
+    if (curbAge >= 0.05 && !onFoot.active && !inTunnel && car.speedKmh > 8 && curbCooldown <= 0 && world.data.roads.length) {
+      curbAge = 0;
+      const ri = roadInfo(car.x, car.y);
+      const surfaceOk = world.surface === "asfalto" || world.surface === "pavé" || world.surface === "ghiaccio";
+      if (wasOnRoad === true && !ri.inside && ri.best && ri.out < 3 && surfaceOk) {
+        const b = ri.best;
+        const ex = b.bx - b.ax;
+        const ey = b.by - b.ay;
+        const el = Math.hypot(ex, ey) || 1;
+        let nx = -ey / el;
+        let ny = ex / el;
+        // la normale punta verso fuori (dalla strada all'auto)
+        const t = ((car.x - b.ax) * ex + (car.y - b.ay) * ey) / (el * el);
+        const px = b.ax + ex * Math.max(0, Math.min(1, t));
+        const py = b.ay + ey * Math.max(0, Math.min(1, t));
+        if ((car.x - px) * nx + (car.y - py) * ny < 0) {
+          nx = -nx;
+          ny = -ny;
+        }
+        const [vx, vy] = car.worldVelocity();
+        const lateral = Math.max(0, vx * nx + vy * ny);
+        const side = nx * s0().right[0] + ny * s0().right[1] > 0 ? 1 : -1;
+        const out = car.curbHit(side, lateral);
+        curbCooldown = 0.7;
+        if (out.puncture >= 0) flashMessage("Gomma forata sul cordolo!");
+        if (car.underScrape > 0) {
+          const fxs = car3d && car3d.effects();
+          if (fxs) fxs.sparks(car.x, car.y, 10, 0, 0);
+        }
+      } else if (wasOnRoad === false && ri.inside) {
+        car.bump(0.3);
+        curbCooldown = 0.7;
+      }
+      wasOnRoad = ri.inside;
+    } else if (car.speedKmh <= 8) {
+      wasOnRoad = null;
+    }
+
+    slowAge += dt;
+    if (slowAge >= 0.5) {
+      slowAge = 0;
+      updatePostcards();
+      updateExplore();
+      updatePlaces();
+    }
+    void input;
+  }
+  function s0() {
+    return car.getShape();
+  }
+
+  // Ombra dei palazzi sull'auto: raggio verso il sole contro i palazzi vicini
+  // (altezza dai dati della mappa). Il sole è calcolato dall'ora, quindi è
+  // un'approssimazione: non è detto che coincida con le ombre della mappa.
+  let sunNow = { az: 0, el: 1 };
+  function updateShade() {
+    if (!car3d) return;
+    sunNow = world.sun();
+    const st = car3d.state;
+    const el = sunNow.el;
+    st.sunDir = [Math.sin(sunNow.az) * Math.cos(el) * 150, Math.max(10, Math.sin(el) * 150), Math.cos(sunNow.az) * Math.cos(el) * 150];
+    if (el <= 0.02 || world.night) {
+      st.shade = 1;
+      return;
+    }
+    const dx = Math.sin(sunNow.az);
+    const dy = Math.cos(sunNow.az);
+    const tanEl = Math.tan(el);
+    let shaded = false;
+    const maxD = Math.min(120, 60 / Math.max(0.05, tanEl));
+    const bb = { minX: Math.min(car.x, car.x + dx * maxD), minY: Math.min(car.y, car.y + dy * maxD), maxX: Math.max(car.x, car.x + dx * maxD), maxY: Math.max(car.y, car.y + dy * maxD) };
+    for (const b of buildingsNear(bb)) {
+      const r = b.ring;
+      for (let i = 0, j = r.length - 1; i < r.length && !shaded; j = i++) {
+        const ex = r[i][0] - r[j][0];
+        const ey = r[i][1] - r[j][1];
+        const den = dx * ey - dy * ex;
+        if (Math.abs(den) < 1e-9) continue;
+        const t = ((r[j][0] - car.x) * ey - (r[j][1] - car.y) * ex) / den;
+        const u = ((r[j][0] - car.x) * dy - (r[j][1] - car.y) * dx) / den;
+        if (t > 0.5 && t < maxD && u >= 0 && u <= 1 && (b.height || 8) > t * tanEl + 1.2) shaded = true;
+      }
+      if (shaded) break;
+    }
+    st.shade = shaded ? 0.42 : 1;
+  }
+
+  // Cartoline: fermandosi vicino a monumenti, musei, chiese.
+  function updatePostcards() {
+    const fo = focus();
+    postcardDots = [];
+    let near = null;
+    for (const p of world.data.pois || []) {
+      if (!POSTCARD_MAKI.has(p.maki)) continue;
+      const ll = origin.toLngLat(p.x, p.y);
+      const key = `${p.name}|${ll[0].toFixed(3)},${ll[1].toFixed(3)}`;
+      if (C.hasPostcard(key)) continue;
+      const d = Math.hypot(p.x - fo.x, p.y - fo.y);
+      if (d < 160) postcardDots.push({ x: p.x, y: p.y, color: "#b36bff", r: 3.5 });
+      if (d < 60 && d >= 28 && postcardHint !== key) {
+        postcardHint = key;
+        flashMessage(`Cartolina qui vicino: ${p.name} (fermati)`);
+      }
+      if (d < 28 && fo.speedKmh < 5 && (!near || d < near.d)) near = { p, key, d };
+    }
+    if (!near) {
+      postcardHold = 0;
+      return;
+    }
+    postcardHold += 0.5;
+    if (postcardHold >= 1.5 && C.addPostcard(near.key, near.p.name)) {
+      postcardHold = 0;
+      C.addXp(60, "cartolina");
+      crashFlash.style.background = "#fff";
+      triggerCrashFlash();
+      setTimeout(() => (crashFlash.style.background = ""), 200);
+      toast(`Cartolina: ${near.p.name} (${Object.keys(C.data.postcards).length} in tutto)`);
+    }
+  }
+
+  // Strade percorse: celle di ~10 m; in minimappa le vie mai fatte in giallo.
+  let exploreAge = 1;
+  let exploreAt = null;
+  function updateExplore() {
+    if (!onFoot.active && car.speedKmh > 3 && world.surface !== "prato") {
+      const r = world.nearestRoad(car.x, car.y, 6, (x) => props.DRIVABLE.has(x.cls));
+      if (r) C.visit(car.x, car.y, origin);
+    }
+    exploreAge += 0.5;
+    if (exploreAge < 1.5) return;
+    const fo = focus();
+    if (exploreAt && Math.hypot(fo.x - exploreAt[0], fo.y - exploreAt[1]) < 15 && exploreAge < 6) return;
+    exploreAt = [fo.x, fo.y];
+    exploreAge = 0;
+    const out = [];
+    let total = 0;
+    let seen = 0;
+    for (const r of world.data.roads) {
+      if (!props.DRIVABLE.has(r.cls)) continue;
+      for (let i = 0; i < r.pts.length - 1; i++) {
+        const [ax, ay] = r.pts[i];
+        const [bx, by] = r.pts[i + 1];
+        const len = Math.hypot(bx - ax, by - ay);
+        const n = Math.max(1, Math.round(len / 15));
+        for (let k = 0; k < n; k++) {
+          const x0 = ax + ((bx - ax) * k) / n;
+          const y0 = ay + ((by - ay) * k) / n;
+          const x1 = ax + ((bx - ax) * (k + 1)) / n;
+          const y1 = ay + ((by - ay) * (k + 1)) / n;
+          const mx = (x0 + x1) / 2;
+          const my = (y0 + y1) / 2;
+          if (Math.abs(mx - fo.x) > 160 || Math.abs(my - fo.y) > 160) continue;
+          total++;
+          if (C.visited(mx, my, origin)) seen++;
+          else out.push([[x0, y0], [x1, y1]]);
+        }
+      }
+    }
+    freshRoads = out;
+    explorePct = total ? Math.round((seen / total) * 100) : null;
+  }
+
+  // Posti speciali: fermi nel cerchio si apre il pannello.
+  function updatePlaces() {
+    const fo = focus();
+    let here = null;
+    for (const p of props.places()) {
+      if (Math.hypot(p.x - fo.x, p.y - fo.y) < 4.5 && fo.speedKmh < 3) here = p;
+    }
+    // nascondiglio: fermi dentro senza polizia a vista, le stelle si spengono
+    hiddenNow = !!(here && here.kind === "nascondiglio");
+    if (hiddenNow && traffic.wanted > 0) {
+      const seen = traffic.vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - fo.x, v.y - fo.y) < 60);
+      hideT = seen ? 0 : hideT + 0.5;
+      if (seen) flashMessage("Ti vedono: aspetta che la polizia si allontani");
+      else if (hideT < 4) flashMessage(`Nascosto: ancora ${Math.ceil(4 - hideT)} s`);
+      if (hideT >= 4) {
+        hideT = 0;
+        traffic.setWanted(0);
+        toast("Nascosto: la polizia ha perso le tracce");
+      }
+    } else {
+      hideT = 0;
+    }
+    if (here === placeShown) return;
+    placeShown = here;
+    placePanel.hidden = !here || here.kind === "ospedale";
+    if (!here || here.kind === "ospedale") return;
+    placeButtons.innerHTML = "";
+    const btn = (text, fn) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      b.addEventListener("click", () => {
+        b.blur();
+        fn();
+      });
+      placeButtons.append(b);
+    };
+    if (here.kind === "benzina") {
+      const tank = C.tankLiters(look.modelId);
+      const liters = Math.round((1 - C.fuel) * tank * 10) / 10;
+      const cost = Math.round(liters * C.FUEL_PRICE * 100) / 100;
+      placeTitle.textContent = here.name ? `Distributore · ${here.name}` : "Distributore";
+      placeText.textContent = SET.world.fuel ? `Serbatoio al ${Math.round(C.fuel * 100)}%: mancano ${String(liters).replace(".", ",")} litri.` : "La benzina è spenta nelle Opzioni.";
+      if (SET.world.fuel && liters > 0.1) {
+        btn(`Fai il pieno (${cost.toFixed(2).replace(".", ",")} €)`, () => {
+          if (C.spend(cost)) {
+            C.fuel = 1;
+            toast("Pieno fatto");
+          } else if (C.money > 1) {
+            const can = C.money / C.FUEL_PRICE;
+            C.spend(Math.round(can * C.FUEL_PRICE * 100) / 100);
+            C.fuel = C.fuel + can / tank;
+            toast(`Soldi finiti: ${can.toFixed(1).replace(".", ",")} litri`);
+          } else {
+            C.fuel = C.fuel + 5 / tank;
+            toast("Senza soldi: il benzinaio ti regala 5 litri");
+          }
+          car.engineOn = !destroyed && !onFoot.active;
+          placeShown = null;
+        });
+      }
+    } else if (here.kind === "vernice") {
+      placeTitle.textContent = "Carrozzeria";
+      if (C.damage > 0.01 || car.punctured.some(Boolean) || car.wheelDamage.some((w) => w > 0)) {
+        const cost = Math.round(20 + C.damage * 200);
+        btn(`Ripara (${cost} €)`, () => {
+          if (!C.spend(cost)) {
+            toast(`Servono ${cost} € (soldi del gioco)`);
+            return;
+          }
+          C.damage = 0;
+          car.repairAll();
+          car.engineOn = true;
+          destroyed = false;
+          hoodView.setCrack(0);
+          crackLevel = 0;
+          if (car3d) car3d.repair();
+          toast("Auto riparata");
+          placeShown = null;
+        });
+      }
+      placeText.textContent = traffic.wanted > 0 ? "Riverniciare abbassa il ricercato di due stelle, se la polizia non ti vede entrare." : "Riverniciare cambia il colore dell'auto.";
+      btn("Rivernicia (40 €)", () => {
+        if (!C.spend(40)) {
+          toast("Servono 40 € (soldi del gioco)");
+          return;
+        }
+        const colors = window.CarModels.CAR_COLORS.filter((c) => c.hex !== look.color);
+        const c = colors[Math.floor(Math.random() * colors.length)];
+        if (usingOwnCar) {
+          SET.look.color = c.hex;
+          window.GameSettings.save();
+          applyLook(SET.look);
+        } else {
+          applyLook(Object.assign({}, look, { color: c.hex }));
+        }
+        const seen = traffic.vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - car.x, v.y - car.y) < 60);
+        if (traffic.wanted > 0 && !seen) {
+          traffic.setWanted(traffic.wanted - 2);
+          toast(`Nuovo colore: ${c.name.toLowerCase()}. La polizia non ti riconosce più.`);
+        } else {
+          toast(`Nuovo colore: ${c.name.toLowerCase()}`);
+        }
+        placeShown = null;
+      });
+    } else if (here.kind === "nascondiglio") {
+      placeTitle.textContent = "Nascondiglio";
+      placeText.textContent = traffic.wanted > 0 ? "Resta fermo qui qualche secondo, senza polizia a vista: perdono le tracce." : "Un garage tranquillo. Utile quando ti cercano.";
+    }
+  }
+
+  // --- Spruzzi, foglie e carta ----------------------------------------------
+  let sprayAcc = 0;
+  let leafAcc = 0;
+  function updateWheelFx(dt, fxs) {
+    const speed = car.speedKmh / 3.6;
+    const s = car.getShape();
+    const [vx, vy] = car.worldVelocity();
+    if (props.wetness > 0.3 && speed > 5 && world.weather !== "neve") {
+      sprayAcc += dt * speed * 1.6 * props.wetness;
+      while (sprayAcc >= 1) {
+        sprayAcc -= 1;
+        const back = Math.random() < 0.6;
+        const side = Math.random() < 0.5 ? -1 : 1;
+        const along = back ? -car.wheelbase / 2 : car.wheelbase / 2;
+        fxs.spray(car.x + s.fwd[0] * along + s.right[0] * side * car.halfWidth * 0.8, car.y + s.fwd[1] * along + s.right[1] * side * car.halfWidth * 0.8, speed, -vx * 0.15, -vy * 0.15);
+      }
+    }
+    if (car.speedKmh > 50) {
+      leafAcc += dt * ((car.speedKmh - 50) / 50) * 5;
+      while (leafAcc >= 1) {
+        leafAcc -= 1;
+        const side = Math.random() < 0.5 ? -1 : 1;
+        const back = -Math.random() * 4;
+        const off = car.halfWidth + 1 + Math.random() * 2.5;
+        fxs.leaf(car.x + s.fwd[0] * back + s.right[0] * side * off, car.y + s.fwd[1] * back + s.right[1] * side * off, vx * 0.3, vy * 0.3);
+      }
+    }
+  }
+
+  // --- Luce dei fari sui muri ----------------------------------------------
+  const headGlows = [];
+  function renderHeadlightGlows(dt, pose) {
+    const hits = world.headlightHits;
+    const scene = car3d && car3d.scene();
+    if (!scene) return;
+    for (let i = 0; i < Math.max(hits.length, headGlows.length); i++) {
+      let g = headGlows[i];
+      if (!g && i < hits.length) {
+        g = window.Meshes.wallGlow(0xffe6b0);
+        headGlows.push(g);
+        scene.add(g.root);
+      }
+      if (!g) continue;
+      const h = hits[i];
+      g.root.visible = !!h && !onFoot.active;
+      if (!g.root.visible) continue;
+      g.root.position.set(h.x - pose.x - h.nx * 0.1, 1.0, h.y - pose.y - h.ny * 0.1);
+      g.root.rotation.set(0, Math.atan2(h.nx, h.ny), 0);
+      const size = 2 + h.d * 0.18;
+      g.root.scale.set(size, size * 0.7, 1);
+      g.mat.opacity = Math.min(0.6, 9 / (h.d + 6));
+    }
+  }
+
+  // --- HUD della carriera ---------------------------------------------------
+  const hudMoney = document.getElementById("hud-money");
+  const hudLevel = document.getElementById("hud-level");
+  const hudDamage = document.getElementById("hud-damage");
+  const hudFuel = document.getElementById("hud-fuel");
+  const hudFuelWrap = document.getElementById("hud-fuel-wrap");
+  let careerHudAge = 1;
+  function updateCareerHud(dt) {
+    careerHudAge += dt;
+    if (careerHudAge < 0.25) return;
+    careerHudAge = 0;
+    hudMoney.textContent = `${Math.round(C.money)} €`;
+    hudLevel.textContent = `Liv. ${C.level}${explorePct !== null ? ` · strade qui ${explorePct}%` : ""}`;
+    hudDamage.style.width = `${Math.round(C.damage * 100)}%`;
+    hudFuelWrap.hidden = !SET.world.fuel;
+    hudFuel.style.width = `${Math.round(C.fuel * 100)}%`;
+    hudFuel.classList.toggle("low", C.fuel < 0.15);
+  }
+
+  // --- Effetti sullo schermo e telemetria -----------------------------------
+  function updateScreenFx(dt) {
+    let sunScreen = null;
+    if (sunNow.el > -0.03 && !world.night && view !== "alto") {
+      const rel = ((((sunNow.az * 180) / Math.PI - camHeading + 540) % 360) - 180) * (Math.PI / 180);
+      if (Math.abs(rel) < 1.1) {
+        const p = map.project(origin.toLngLat(car.x + Math.sin(sunNow.az) * 2500, car.y + Math.cos(sunNow.az) * 2500));
+        const vfov = (mapFovYDeg() * Math.PI) / 180;
+        sunScreen = [p.x, p.y - (sunNow.el / vfov) * window.innerHeight];
+      }
+    }
+    fx.update({ dt, speedKmh: car.speedKmh, view: onFoot.active ? "piedi" : view, hour: world.hour(), inTunnel, night: world.night, sun: sunNow, sunScreen, weather: world.weather });
+    fx.telemetry(car, dt);
+  }
+
+  // --- Rifiniture 0.5 --------------------------------------------------------
+  const tcFoot = document.getElementById("tc-foot");
+  const targetEl = document.getElementById("target-arrow");
+  const targetSvg = targetEl.querySelector("svg");
+  const targetDist = document.getElementById("target-dist");
+  const bustEl = document.getElementById("bust-bar");
+  const bustFill = bustEl.querySelector("span");
+  const clockEl = document.getElementById("hud-clock");
+  const fuelHint = document.getElementById("hud-fuel-hint");
+  const hintEl = document.getElementById("controls-hint");
+  let driveForHints = 0;
+  let polishAge = 1;
+  let dustAcc = 0;
+  let wreckSparkAcc = 0;
+  const WEATHER_LABEL = { sereno: "sereno", pioggia: "pioggia", neve: "neve", nebbia: "nebbia" };
+
+  // Strada più vicina: punto sulla carreggiata e direzione (la più simile a quella dell'auto).
+  function nearestRoadSpot(x, y) {
+    const r = world.nearestRoad(x, y, 80, (rr) => props.DRIVABLE.has(rr.cls) && rr.structure !== "tunnel");
+    if (!r) return null;
+    let best = null;
+    for (let i = 0; i < r.pts.length - 1; i++) {
+      const [ax, ay] = r.pts[i];
+      const [bx, by] = r.pts[i + 1];
+      const ex = bx - ax;
+      const ey = by - ay;
+      const l2 = ex * ex + ey * ey || 1;
+      const t = Math.max(0, Math.min(1, ((x - ax) * ex + (y - ay) * ey) / l2));
+      const px = ax + ex * t;
+      const py = ay + ey * t;
+      const d = Math.hypot(x - px, y - py);
+      if (!best || d < best.d) {
+        let th = Math.atan2(ex, ey);
+        if (Math.cos(th - car.theta) < 0) th += Math.PI;
+        best = { x: px, y: py, theta: th, d };
+      }
+    }
+    return best;
+  }
+
+  function updatePolish(dt) {
+    const fo = focus();
+    // freccia verso l'obiettivo delle missioni senza GPS
+    const ptr = missions.pointer();
+    targetEl.hidden = !ptr || mapMode;
+    if (ptr) {
+      const dx = ptr.x - fo.x;
+      const dy = ptr.y - fo.y;
+      const heading = onFoot.active ? (onFoot.pos.heading * 180) / Math.PI : car.headingDeg;
+      const rel = (((Math.atan2(dx, dy) * 180) / Math.PI - heading + 540) % 360) - 180;
+      targetSvg.style.transform = `rotate(${rel}deg)`;
+      targetDist.textContent = `${Math.round(Math.hypot(dx, dy))} m`;
+    }
+    // barra dell'arresto
+    const bp = traffic.bustProgress;
+    bustEl.hidden = bp <= 0;
+    bustFill.style.width = `${Math.round(bp * 100)}%`;
+    // suggerimenti dei comandi: spariscono dopo 25 s di guida
+    if (car.speedKmh > 5) driveForHints += dt;
+    hintEl.hidden = !SET.hud.hints || driveForHints > 25;
+    // fuori strada: polvere dalle ruote
+    const fxs = car3d && car3d.effects();
+    if (fxs && (world.surface === "prato" || world.surface === "sterrato") && car.speedKmh > 15 && !onFoot.active) {
+      dustAcc += dt * (car.speedKmh / 10);
+      const s = car.getShape();
+      while (dustAcc >= 1) {
+        dustAcc -= 1;
+        const side = Math.random() < 0.5 ? -1 : 1;
+        fxs.puff(car.x - s.fwd[0] * car.halfLength * 0.6 + s.right[0] * side * car.halfWidth, car.y - s.fwd[1] * car.halfLength * 0.6 + s.right[1] * side * car.halfWidth, 0.5, 0, 0, world.surface === "prato" ? 0x7a6a4a : 0xb9a27a, 0.2);
+      }
+    }
+    // capovolta che striscia sul tetto: scintille
+    if (fxs && car.overturned && car.speedKmh > 10) {
+      wreckSparkAcc += dt * car.speedKmh * 0.4;
+      const n = Math.floor(wreckSparkAcc);
+      if (n > 0) {
+        wreckSparkAcc -= n;
+        fxs.sparks(car.x, car.y, n, 0, 0);
+      }
+    }
+    polishAge += dt;
+    if (polishAge < 0.5) return;
+    polishAge = 0;
+    // orologio del gioco e meteo
+    const h = world.hour();
+    clockEl.textContent = `${String(Math.floor(h)).padStart(2, "0")}:${String(Math.floor((h % 1) * 60)).padStart(2, "0")} · ${WEATHER_LABEL[world.weather] || world.weather}`;
+    // riserva: quanto dista il distributore più vicino
+    if (SET.world.fuel && C.fuel < 0.15) {
+      const st = props.nearestPlace("benzina", fo.x, fo.y);
+      fuelHint.hidden = false;
+      fuelHint.textContent = st ? `Distributore a ${Math.round(Math.hypot(st.x - fo.x, st.y - fo.y))} m` : "Nessun distributore qui vicino";
+    } else {
+      fuelHint.hidden = true;
+    }
+    // danni oltre l'80%: la barra lampeggia
+    document.getElementById("hud-damage-wrap").classList.toggle("alarm", C.damage > 0.8);
+    updateMapPlaces();
+  }
+
+  // Mappa (M): distributori, carrozzerie, nascondigli e ospedali conosciuti.
+  const PLACES_SRC = "game-places";
+  let placesAdded = false;
+  function updateMapPlaces() {
+    if (!mapMode) return;
+    if (!placesAdded) {
+      if (!map.isStyleLoaded()) return;
+      map.addSource(PLACES_SRC, { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+      map.addLayer({
+        id: PLACES_SRC,
+        type: "circle",
+        source: PLACES_SRC,
+        paint: {
+          "circle-radius": 7,
+          "circle-color": ["match", ["get", "k"], "benzina", "#19a974", "vernice", "#f06a14", "nascondiglio", "#8a4fd0", "#ffffff"],
+          "circle-stroke-color": "#111",
+          "circle-stroke-width": 2,
+          "circle-emissive-strength": 1,
+        },
+      });
+      placesAdded = true;
+    }
+    const src = map.getSource(PLACES_SRC);
+    if (src) src.setData({ type: "FeatureCollection", features: props.places().map((p) => ({ type: "Feature", properties: { k: p.kind }, geometry: { type: "Point", coordinates: origin.toLngLat(p.x, p.y) } })) });
+  }
+
+  // Primo avvio: tre suggerimenti, uno alla volta.
+  if (STATS.driveTimeS < 30) {
+    const tips = ["W o freccia su per partire, A e D per sterzare", "M apre la mappa: clicca un punto per il percorso", "P per il menu: missioni, garage e carriera"];
+    let tipShown = false;
+    const tipTimer = setInterval(() => {
+      if (paused || tipShown) return;
+      tipShown = true;
+      clearInterval(tipTimer);
+      tips.forEach((t, i) => setTimeout(() => toast(t), 1500 + i * 4200));
+    }, 500);
+  }
+
+  // Avvisi della fisica: capovolta, moto a terra
+  let wreckWarned = false;
+  setInterval(() => {
+    if ((car.overturned || (car.fallen && car.fallTimer > 1)) && !wreckWarned) {
+      wreckWarned = true;
+      toast(car.isBike ? "Sei caduto: R per rialzarti" : "Auto capovolta: R per rimetterla in piedi");
+    }
+    if (!car.overturned && !car.fallen) wreckWarned = false;
+  }, 500);
 
   // --- Game loop ------------------------------------------------------------
   const FIXED_DT = 1 / 120;
   let accumulator = 0;
   let lastTime = performance.now();
 
-  function frame(now) {
+  function frame(now, manual) {
+    // il prossimo fotogramma si chiede subito: un errore non ferma il gioco
+    if (!manual) requestAnimationFrame(frame);
     let dt = (now - lastTime) / 1000;
     lastTime = now;
     dt = Math.min(dt, 0.05); // evita salti enormi se la tab è in background
@@ -1271,15 +2332,19 @@
     if (paused && !mapMode) {
       accumulator = 0;
       if (car3d) car3d.update(car.x, car.y, car.headingDeg);
-      requestAnimationFrame(frame);
+      // prima partita: la zona vista dall'alto che gira piano
+      if (firstPlay) {
+        previewBearing = (previewBearing + dt * 6) % 360;
+        map.jumpTo({ center: origin.toLngLat(car.x, car.y), zoom: 16.2, pitch: 55, bearing: previewBearing });
+      }
       return;
     }
     if (mapMode) {
       // Pausa: nessuna fisica, la telecamera la muove chi guarda la mappa.
       accumulator = 0;
+      updateMapPlaces();
       if (car3d) car3d.update(car.x, car.y, car.headingDeg);
-      requestAnimationFrame(frame);
-      return;
+            return;
     }
     gameTimeS += dt;
     updateNavigation(dt);
@@ -1296,33 +2361,55 @@
     missions.update(dt);
 
     accumulator += dt;
-    const input = readInput();
+    let input = readInput();
+    if (onFoot.active) {
+      onFoot.update(dt, input, !!(keys["ShiftLeft"] || keys["ShiftRight"]));
+      input = { throttle: 0, brake: 0, steer: 0, handbrake: true };
+    }
+    if (destroyed) input = { throttle: 0, brake: input.brake, steer: input.steer, handbrake: input.handbrake };
+    updateEnvironment(dt, input);
 
     while (accumulator >= FIXED_DT) {
-      car.step(FIXED_DT, input);
-      resolveBuildingCollisions();
+      // Niente muri attraversati: a velocità alta il passo si divide in pezzi
+      // di al più 25 cm, con le collisioni controllate dopo ognuno.
+      const n = Math.max(1, Math.min(8, Math.ceil((Math.hypot(car.u, car.v) * FIXED_DT) / 0.25)));
+      for (let i = 0; i < n; i++) {
+        car.step(FIXED_DT / n, input);
+        resolveBuildingCollisions();
+        props.collide();
+      }
       accumulator -= FIXED_DT;
     }
+    recordRewind(dt);
+    updateDamageAndFuel(dt, input);
+    props.update(dt, { limit: currentLimit });
 
     updateCamera(dt);
     updateSkidMarks(dt);
     updateCarVisuals(dt, input);
     updateStats(dt);
-    minimap.update(dt, car, buildingCache, world.data.roads, guide.route ? guide.route.pts : null, minimapOthers(), world.night);
+    const fo = focus();
+    const mmCenter = onFoot.active ? { x: fo.x, y: fo.y, theta: onFoot.pos.heading } : car;
+    const dots = minimapOthers();
+    if (onFoot.active) dots.push({ x: car.x, y: car.y, color: "#c8161b", r: 5, square: true });
+    minimap.update(dt, mmCenter, buildingCache, world.data.roads, guide.route ? guide.route.pts : null, dots, world.night, SET.hud.newRoads ? freshRoads : null, { speedKmh: fo.speedKmh, onFoot: onFoot.active });
+    updatePolish(dt);
     hud.update(dt, car, SET, view === "alto" ? 0 : camHeading);
+    updateCareerHud(dt);
+    updateScreenFx(dt);
     carAudio.update(dt, car, input);
     speedBlur.style.opacity = String(Math.max(0, Math.min(1, (car.speedKmh - 70) / 110)));
     if (car3d) car3d.update(car.x, car.y, car.headingDeg);
 
-    hudSpeed.textContent = Math.round(car.speedKmh).toString();
-    hudGear.textContent = car.gear === 0 ? "R" : String(car.gear);
+    hudSpeed.textContent = Math.round(onFoot.active ? onFoot.speedKmh : car.speedKmh).toString();
+    hudGear.textContent = onFoot.active ? "–" : car.gear === 0 ? "R" : String(car.gear);
+    if (tcFoot) tcFoot.textContent = onFoot.active ? "Sali" : "Scendi";
     if (car.impactCount !== lastFlashImpact) {
       lastFlashImpact = car.impactCount;
       if (car.lastImpact > 4) triggerCrashFlash();
     }
 
-    requestAnimationFrame(frame);
-  }
+      }
 
   applyView();
   applyAllSettings();
@@ -1332,6 +2419,16 @@
   // Solo per le prove: con ?prova nell'indirizzo, lo stato del gioco è
   // raggiungibile dalla console (window.__tc).
   if (new URLSearchParams(location.search).has("prova")) {
-    window.__tc = { car, map, keys, carAudio, traffic, missions, world, get car3d() { return car3d; }, applyLook, setView: (v) => { view = v; applyView(); } };
+    window.__tc = { car, map, keys, carAudio, traffic, missions, world, props, onFoot, fx, career: C, get car3d() { return car3d; }, applyLook, setTempLook, toggleFoot, rewind,
+      // fa girare il gioco per `seconds` secondi di fila (prove con la finestra nascosta)
+      run(seconds) {
+        let t = lastTime;
+        for (let i = 0; i < Math.round(seconds * 60); i++) {
+          t += 1000 / 60;
+          frame(t, true);
+        }
+        lastTime = performance.now();
+      },
+      setView: (v) => { view = v; applyView(); }, get freshRoads() { return freshRoads; } };
   }
 })();

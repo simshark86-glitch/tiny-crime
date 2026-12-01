@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiny Crime · 100 proposte nuove</title>
+<style>
+  :root {
+    --bg: #f4f4f2; --card: #fff; --text: #1c1c1e; --muted: #61646b; --line: #dcdcd8;
+    --accent: #c8161b; --accent-soft: #fbe7e7; --chip: #ececea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151517; --card: #1f1f22; --text: #f1f1f1; --muted: #a4a6ad; --line: #34343a;
+      --accent: #ff5a5f; --accent-soft: #3a1d1f; --chip: #2b2b30; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.45 -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--bg);
+    border-bottom: 1px solid var(--line); padding: 16px; }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input[type=search] { flex: 1 1 220px; font: inherit; padding: 8px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  select, button { font: inherit; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--card); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .count { font-size: 13px; color: var(--muted); }
+  main { padding: 16px; }
+  section { margin-bottom: 22px; }
+  h2 { font-size: 16px; margin: 0 0 8px; display: flex; gap: 8px; align-items: baseline; }
+  h2 small { color: var(--muted); font-weight: 400; font-size: 13px; }
+  ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  li label { display: grid; grid-template-columns: 22px 42px 1fr auto; gap: 8px; align-items: start;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; cursor: pointer; }
+  li input { margin-top: 3px; width: 16px; height: 16px; accent-color: var(--accent); }
+  li .n { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 13px; margin-top: 1px; }
+  li .t { font-weight: 600; }
+  li .d { color: var(--muted); font-size: 13.5px; }
+  li .e { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--chip); white-space: nowrap; }
+  li .e.spesa { background: var(--accent-soft); color: var(--accent); }
+  li input:checked + .n + div .t { color: var(--accent); }
+  li label:has(input:checked) { border-color: var(--accent); }
+  .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--text);
+    color: var(--bg); padding: 8px 14px; border-radius: 10px; font-size: 14px; opacity: 0; transition: opacity .2s; }
+  .toast.on { opacity: 1; }
+  @media (max-width: 560px) {
+    li label { grid-template-columns: 22px 1fr; }
+    li .n { display: none; }
+    li .e { grid-column: 2; justify-self: start; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>Tiny Crime · 100 proposte nuove (201–300)</h1>
+    <p class="sub">Grafica, gioco e fisica; nessuna ripete le 200 di prima. Spunta quelle che vuoi, poi «Copia le scelte» e incollale in chat. Impegno: piccolo (ore), medio (una giornata), grande (più giorni). «Spesa» = potrebbe richiedere un servizio a pagamento: si chiede prima.</p>
+    <div class="bar">
+      <input type="search" id="q" placeholder="Cerca…" aria-label="Cerca tra le proposte">
+      <select id="cat" aria-label="Filtra per argomento"><option value="">Tutti gli argomenti</option></select>
+      <select id="eff" aria-label="Filtra per impegno">
+        <option value="">Ogni impegno</option><option>piccolo</option><option>medio</option><option>grande</option><option>spesa</option>
+      </select>
+      <button type="button" id="only">Solo scelte</button>
+      <button type="button" class="primary" id="copy">Copia le scelte</button>
+      <span class="count" id="count"></span>
+    </div>
+  </div>
+</header>
+<main class="wrap" id="list"></main>
+<div class="toast" id="toast" role="status"></div>
+<script>
+const P = [
+// [argomento, titolo, descrizione, impegno] · numeri da 201
+["Grafica", "Ombre dei palazzi sull'auto", "L'auto si scurisce quando passa nell'ombra degli edifici, come il resto della mappa.", "grande"],
+["Grafica", "Riflessi del cielo vero", "La carrozzeria riflette un cielo che cambia con l'ora (alba, giorno, tramonto, notte).", "medio"],
+["Grafica", "Fumo dallo scarico", "Nuvolette dallo scarico all'avvio, in accelerazione forte e quando fa freddo.", "piccolo"],
+["Grafica", "Fiammata dallo scarico", "Una piccola fiamma esce dallo scarico insieme allo scoppiettio in rilascio.", "piccolo"],
+["Grafica", "Dischi dei freni roventi", "Dopo frenate forti i dischi dietro i cerchi diventano rossi e poi si raffreddano.", "piccolo"],
+["Grafica", "Pezzi che si staccano", "Dopo urti forti cadono paraurti, specchietti o targa, che restano a terra.", "medio"],
+["Grafica", "Parabrezza incrinato", "In prima persona il vetro si crepa dopo un urto frontale; si sistema con «ripara».", "piccolo"],
+["Grafica", "Auto che si sporca", "La carrozzeria si impolvera fuori strada e torna pulita con la pioggia.", "medio"],
+["Grafica", "Tergicristalli animati", "Oggi sono fermi: partono da soli quando piove, si vedono anche dal posto di guida.", "piccolo"],
+["Grafica", "Luce dei fari sull'asfalto", "Di notte i fari disegnano un cono di luce sulla strada e sui muri davanti.", "medio"],
+["Grafica", "Fari delle altre auto", "Di notte anche il traffico ha fari accesi e luci rosse dietro.", "piccolo"],
+["Grafica", "Lampeggianti sui palazzi", "La luce blu della polizia si riflette sulle facciate vicine.", "medio"],
+["Grafica", "Pozzanghere", "Dopo la pioggia chiazze lucide sull'asfalto che riflettono le luci.", "medio"],
+["Grafica", "Schizzi dalle ruote", "Sul bagnato le ruote sollevano spruzzi d'acqua, più alti con la velocità.", "piccolo"],
+["Grafica", "Solchi nella neve", "Con la neve le ruote lasciano tracce più scure e larghe dei segni di frenata.", "piccolo"],
+["Grafica", "Foglie e carta che volano", "Al passaggio veloce si sollevano foglie e fogli di carta dal bordo strada.", "piccolo"],
+["Grafica", "Linee di velocità", "Sopra i 120 km/h righe leggere ai bordi dello schermo danno la sensazione di velocità.", "piccolo"],
+["Grafica", "Colore che segue l'ora", "Tono più caldo al tramonto e più freddo di notte su tutta la scena.", "piccolo"],
+["Grafica", "Riflesso del sole", "Guidando verso il sole basso compare un bagliore sull'obiettivo.", "medio"],
+["Grafica", "Abbagliamento all'uscita del tunnel", "Uscendo da un tunnel lo schermo è più chiaro per un attimo, poi si regola.", "piccolo"],
+["Grafica", "Strumenti illuminati di notte", "Nel cruscotto tachimetro e contagiri si accendono quando fa buio.", "piccolo"],
+["Grafica", "Mani sul volante", "In prima persona due mani girano col volante e si spostano sulla leva nelle cambiate.", "medio"],
+["Grafica", "Pilota dentro l'auto", "Una sagoma al posto di guida, visibile dalle visuali esterne.", "piccolo"],
+["Grafica", "Livree", "Strisce, numeri e adesivi da scegliere nel garage.", "medio"],
+["Grafica", "Cerchi a scelta", "Quattro disegni di cerchi diversi nel garage.", "piccolo"],
+["Grafica", "Vernice opaca o metallizzata", "Oltre al colore si sceglie la finitura della carrozzeria.", "piccolo"],
+["Grafica", "Antenna che oscilla", "Antenna e parti sottili ondeggiano in frenata e nelle curve.", "piccolo"],
+["Grafica", "Polizia più riconoscibile", "Auto della polizia con colori, scritte e lampeggianti più fedeli.", "piccolo"],
+["Grafica", "Pedoni che camminano davvero", "Braccia e gambe in movimento invece di sagome che scivolano.", "medio"],
+["Grafica", "Colonna di luce sull'obiettivo", "Il punto di arrivo di una missione si vede da lontano con un fascio di luce verticale.", "piccolo"],
+["Grafica", "Macchie d'olio", "Dopo un urto forte resta una chiazza scura sull'asfalto per tutta la partita.", "piccolo"],
+["Grafica", "Detriti degli incidenti", "Vetri e plastica a terra dove sono avvenuti gli urti, anche tra auto del traffico.", "piccolo"],
+["Grafica", "Ritorno in dissolvenza", "Con «R» l'auto ricompare con una dissolvenza invece di uno scatto.", "piccolo"],
+["Grafica", "Caricamento con anteprima", "Mentre la mappa si carica si vede il nome della zona e la sua veduta dall'alto.", "piccolo"],
+["Gioco", "Danni che contano", "Oltre una soglia il motore perde potenza e fuma; distrutta, la missione finisce.", "medio"],
+["Gioco", "Officina", "Punti sulla mappa dove passare per riparare l'auto, a pagamento coi soldi di gioco.", "medio"],
+["Gioco", "Carburante", "Il serbatoio si svuota guidando; si fa il pieno in punti segnati (distributori veri solo se presenti nei dati Mapbox: non verificato).", "medio"],
+["Gioco", "Prendere un'altra auto", "Fermarsi accanto a un'auto del traffico o parcheggiata e salirci sopra.", "grande"],
+["Gioco", "Scendere a piedi", "Un personaggio che scende, cammina e risale; utile per entrare nei nascondigli.", "grande"],
+["Gioco", "Nascondigli", "Garage segnati dove la polizia perde le tracce se ci entri senza essere visto.", "medio"],
+["Gioco", "Riverniciatura", "Cambiare colore in un punto della mappa abbassa il livello di ricercato.", "piccolo"],
+["Gioco", "Posti di blocco", "Con ricercato alto la polizia chiude incroci con auto di traverso.", "medio"],
+["Gioco", "Strisce chiodate", "La polizia le stende davanti a te; passarci sopra fora le gomme.", "medio"],
+["Gioco", "Elicottero della polizia", "Con ricercato massimo ti segue dall'alto con un faro di notte.", "medio"],
+["Gioco", "Testimoni", "I pedoni che vedono un urto chiamano la polizia; senza testimoni non succede niente.", "medio"],
+["Gioco", "Autovelox", "Punti fissi che multano oltre il limite (il limite c'è solo dove Mapbox lo dà).", "piccolo"],
+["Gioco", "Contromano e marciapiede", "Guidare contromano o sul marciapiede fa salire il ricercato se c'è la polizia vicino.", "piccolo"],
+["Gioco", "Patente a punti", "Le infrazioni tolgono punti; a zero la polizia ti cerca subito.", "piccolo"],
+["Gioco", "Consegna fragile", "Missione in cui accelerazioni, frenate e urti rompono il carico.", "piccolo"],
+["Gioco", "Passeggeri con carattere", "Nel taxi c'è chi ha fretta (bonus velocità) e chi ha paura (bonus guida tranquilla).", "piccolo"],
+["Gioco", "Scorta", "Seguire un'auto fino all'arrivo senza perderla e senza superarla.", "medio"],
+["Gioco", "Pedinamento", "Seguire un'auto a distanza: troppo vicino ti scopre, troppo lontano la perdi.", "medio"],
+["Gioco", "Ambulanza da guidare", "Portare feriti all'ospedale più vicino con sirena e tempo limite.", "medio"],
+["Gioco", "Gara contro avversari", "Auto guidate dal gioco che corrono sulle vie vere verso lo stesso arrivo.", "grande"],
+["Gioco", "Circuito nel quartiere", "Il gioco crea un giro chiuso con punti di controllo sulle strade intorno a te.", "medio"],
+["Gioco", "Prova di accelerazione", "0–100 km/h e 400 metri da fermo con tempo e record.", "piccolo"],
+["Gioco", "Zone di velocità", "Tratti di strada dove si registra la velocità di passaggio, con record.", "piccolo"],
+["Gioco", "Cartoline dai monumenti", "Fermarsi davanti ai luoghi famosi della città per collezionarli.", "medio"],
+["Gioco", "Strade scoperte", "Percentuale delle vie del quartiere già percorse, con le nuove evidenziate in minimappa.", "medio"],
+["Gioco", "Livello del pilota", "Punti esperienza da missioni e derapate; ogni livello sblocca qualcosa.", "piccolo"],
+["Gioco", "Sblocchi nel garage", "Auto, colori e cerchi da comprare coi soldi guadagnati.", "piccolo"],
+["Gioco", "Missioni col brutto tempo", "Di notte o sotto la pioggia le missioni pagano di più.", "piccolo"],
+["Gioco", "Difficoltà della polizia", "Polizia più tranquilla o più aggressiva, scelta nelle opzioni.", "piccolo"],
+["Gioco", "Riavvolgi 5 secondi", "Dopo un incidente si torna indietro di qualche secondo e si riprova.", "medio"],
+["Gioco", "Riprendi da dove eri", "Alla riapertura il gioco riparte dalla posizione e dalla missione salvate.", "piccolo"],
+["Gioco", "Imprevisti in città", "Eventi a caso: un inseguimento in corso, un'auto in panne, una strada chiusa.", "medio"],
+["Gioco", "Demolizione", "Modalità a tempo: punti per ogni danno fatto a cose e auto.", "piccolo"],
+["Gioco", "Esame di guida", "Percorso da fare senza infrazioni: semafori, precedenze, limiti, frecce.", "medio"],
+["Fisica", "Differenziale autobloccante", "Regola quanto la ruota interna può slittare in curva: auto più agile o più stabile.", "medio"],
+["Fisica", "Gomme che si scaldano", "Aderenza migliore a temperatura giusta; derapate lunghe le surriscaldano.", "medio"],
+["Fisica", "Curva di aderenza vera", "Aderenza che cresce, tocca un picco e cala oltre lo slittamento: derapate più naturali.", "medio"],
+["Fisica", "Quattro ruote separate", "Carico calcolato per ogni ruota: una ruota può staccarsi da terra in curva.", "grande"],
+["Fisica", "Ribaltamento", "L'auto può cappottarsi su urti laterali forti o cordoli alti.", "grande"],
+["Fisica", "Inerzia diversa per auto", "Il furgone gira pigro, la sportiva è nervosa: rotazione legata a peso e misure.", "piccolo"],
+["Fisica", "Freno motore per marcia", "Rilasciando il gas si rallenta di più nelle marce basse.", "piccolo"],
+["Fisica", "Ripartizione della frenata", "Più freno davanti o dietro, scelto nel garage: dietro fa girare l'auto.", "piccolo"],
+["Fisica", "Salite e discese vere", "Le pendenze della mappa rallentano in salita e spingono in discesa (dati del terreno Mapbox: da verificare in città).", "medio"],
+["Fisica", "Dossi e tombini", "Piccoli sobbalzi sulla strada che si sentono nelle sospensioni.", "piccolo"],
+["Fisica", "Cordoli", "Il bordo del marciapiede fa saltare la ruota e scompone l'auto.", "piccolo"],
+["Fisica", "Sampietrini", "Vibrazione e aderenza più bassa sul pavé, dove i dati lo indicano (non verificato che ci sia il dato).", "piccolo"],
+["Fisica", "Aquaplaning", "Sul bagnato forte e ad alta velocità le ruote perdono contatto per un attimo.", "medio"],
+["Fisica", "Ghiaccio", "Con la neve l'aderenza cala molto, di più all'alba e di notte.", "piccolo"],
+["Fisica", "Vento sui ponti", "Raffiche laterali sui ponti che spostano un po' l'auto.", "piccolo"],
+["Fisica", "Scia", "Dietro autobus e camion c'è meno resistenza dell'aria: si guadagna velocità.", "piccolo"],
+["Fisica", "Urti con le masse vere", "Il furgone sposta l'utilitaria, l'autobus quasi non si muove.", "medio"],
+["Fisica", "Auto del traffico che girano", "Colpite, le altre auto ruotano e scivolano invece di fermarsi di colpo.", "medio"],
+["Fisica", "Oggetti da spingere", "Bidoni, cassonetti e coni si spostano e rotolano quando li colpisci.", "medio"],
+["Fisica", "Pali che si piegano", "Segnali e pali leggeri si piegano o cadono invece di fermare l'auto come un muro.", "piccolo"],
+["Fisica", "Danni alla guida", "Dopo un urto su una ruota l'auto tira da un lato e sterza peggio.", "medio"],
+["Fisica", "Foratura", "Una gomma bucata (chiodi o cordolo preso forte) rallenta e fa tirare l'auto.", "piccolo"],
+["Fisica", "Assetto regolabile", "Rigidità delle molle, barra antirollio e altezza da terra nel garage.", "medio"],
+["Fisica", "Rapporti del cambio", "Marce più corte (scatto) o più lunghe (velocità massima) nel garage.", "piccolo"],
+["Fisica", "Fuoristrada 4x4", "Una quarta auto a trazione integrale, più lenta su asfalto e più sicura su erba e sterrato.", "medio"],
+["Fisica", "Carico del furgone", "Furgone vuoto o pieno: il carico cambia accelerazione, frenata e rollio.", "piccolo"],
+["Fisica", "Rimorchio", "Un carrello attaccato dietro, con il suo movimento e il rischio di sbandare.", "grande"],
+["Fisica", "Moto", "Un mezzo a due ruote che si piega in curva e cade se sbagli.", "grande"],
+["Fisica", "Molla e ammortizzatore", "Dopo un dosso o una frenata la cassa oscilla e si assesta, invece di tornare dritta subito.", "medio"],
+["Fisica", "Niente muri attraversati", "Controllo continuo degli urti: anche a velocità altissima non si passa nei muri sottili.", "medio"],
+["Fisica", "Materiali diversi negli urti", "Recinzione che cede, siepe che frena, muro che ferma: risposta diversa per tipo.", "medio"],
+["Fisica", "Telemetria", "Grafico in tempo reale di aderenza, slittamento e carico, per tarare la guida.", "piccolo"]
+];
+
+const list = document.getElementById("list");
+const q = document.getElementById("q"), cat = document.getElementById("cat"), eff = document.getElementById("eff");
+const onlyBtn = document.getElementById("only"), countEl = document.getElementById("count");
+let onlyChosen = false;
+let chosen = new Set();
+try { chosen = new Set(JSON.parse(localStorage.getItem("tc-proposte-2") || "[]")); } catch (e) {}
+const save = () => { try { localStorage.setItem("tc-proposte-2", JSON.stringify([...chosen])); } catch (e) {} };
+
+const cats = [...new Set(P.map(p => p[0]))];
+for (const c of cats) { const o = document.createElement("option"); o.textContent = c; cat.append(o); }
+
+function render() {
+  const text = q.value.trim().toLowerCase();
+  list.innerHTML = "";
+  let n = 0;
+  for (const c of cats) {
+    if (cat.value && cat.value !== c) continue;
+    const items = P.map((p, i) => ({ p, i })).filter(({ p, i }) =>
+      p[0] === c && (!eff.value || p[3] === eff.value) && (!onlyChosen || chosen.has(i + 201)) &&
+      (!text || (p[1] + " " + p[2]).toLowerCase().includes(text)));
+    if (!items.length) continue;
+    const s = document.createElement("section");
+    s.innerHTML = `<h2>${c} <small>${items.length}</small></h2>`;
+    const ol = document.createElement("ol");
+    for (const { p, i } of items) {
+      const id = i + 201;
+      const li = document.createElement("li");
+      li.innerHTML = `<label><input type="checkbox" ${chosen.has(id) ? "checked" : ""}><span class="n">${id}</span>` +
+        `<div><div class="t"></div><div class="d"></div></div><span class="e ${p[3] === "spesa" ? "spesa" : ""}">${p[3]}</span></label>`;
+      li.querySelector(".t").textContent = p[1];
+      li.querySelector(".d").textContent = p[2];
+      li.querySelector("input").addEventListener("change", e => {
+        e.target.checked ? chosen.add(id) : chosen.delete(id); save(); updateCount();
+      });
+      ol.append(li); n++;
+    }
+    s.append(ol); list.append(s);
+  }
+  updateCount(n);
+}
+function updateCount(shown) {
+  if (shown !== undefined) updateCount.shown = shown;
+  countEl.textContent = `${updateCount.shown} di ${P.length} · scelte ${chosen.size}`;
+}
+q.addEventListener("input", render); cat.addEventListener("change", render); eff.addEventListener("change", render);
+onlyBtn.addEventListener("click", () => { onlyChosen = !onlyChosen; onlyBtn.textContent = onlyChosen ? "Mostra tutte" : "Solo scelte"; render(); });
+document.getElementById("copy").addEventListener("click", async () => {
+  const txt = [...chosen].sort((a, b) => a - b).map(id => `${id}. ${P[id - 201][1]}`).join("\n");
+  const toast = document.getElementById("toast");
+  try { await navigator.clipboard.writeText(txt || "(nessuna scelta)"); toast.textContent = chosen.size ? `Copiate ${chosen.size} proposte` : "Nessuna proposta scelta"; }
+  catch (e) { toast.textContent = "Copia non riuscita"; }
+  toast.classList.add("on"); setTimeout(() => toast.classList.remove("on"), 1600);
+});
+render();
+</script>
+</body>
+</html>

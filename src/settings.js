@@ -9,11 +9,13 @@
   const STATS_KEY = "tinycrime.statistiche";
 
   const DEFAULTS = {
-    audio: { enabled: true, master: 0.8, engine: 0.8, tires: 0.8, effects: 0.8, city: 0.5 },
+    audio: { enabled: true, master: 0.6, engine: 0.7, tires: 0.6, effects: 0.6, city: 0.3 },
     assists: { manual: false, abs: true, traction: true, counterSteer: 0.3 },
-    look: { modelId: "utilitaria", color: "#c8161b", plate: "TC 001 AB" },
-    hud: { speedo: "digitale", compass: true, minimap: true },
-    world: { timeMode: "reale", hour: 12, weather: "sereno", traffic: 0.5, pedestrians: 0.5, police: true },
+    look: { modelId: "utilitaria", color: "#c8161b", plate: "TC 001 AB", finish: "lucida", rims: "3 razze", livery: { stripes: "nessuna", number: "", sticker: false } },
+    setup: { springs: 0.5, arb: 0.5, height: 0.5, lsd: 0.5 },
+    hud: { speedo: "digitale", compass: true, minimap: true, newRoads: true, hints: true },
+    world: { timeMode: "reale", hour: 12, weather: "sereno", traffic: 0.5, pedestrians: 0.5, police: true, fuel: true },
+    resume: true,
     start: { name: "Duomo di Milano", lng: 9.19, lat: 45.4642, heading: 0 },
   };
 
@@ -29,6 +31,10 @@
     escapes: 0,
     arrests: 0,
     bestParkingS: 0,
+    bestLapS: 0,
+    missionsOk: 0,
+    missionsKo: 0,
+    races: 0,
     routes: 0,
     bestRouteTimes: {},
   };

@@ -4,11 +4,15 @@
 // se mancano si disegnano qui; nebbia con setFog), superficie sotto le ruote (asfalto, pavé delle zone pedonali, prato,
 // sterrato), ostacoli in più dai dati della mappa (recinzioni, siepi, muri,
 // acqua) e gallerie, fari sulla strada di notte.
-// Dati: sorgente vettoriale mapbox-streets-v8 già caricata per i palazzi.
+// Dati: sorgente vettoriale mapbox-streets-v8 già caricata per i palazzi;
+// punti d'interesse (poi_label) per monumenti, distributori e ospedali;
+// curve di livello ogni 10 m (mapbox-terrain-v2, vettoriale) per le salite.
+// Il sole: posizione calcolata dall'ora (formula astronomica approssimata).
 // ============================================================================
 
 (function () {
   const SRC = "collision-buildings-src";
+  const TERRAIN_SRC = "terrain-contours-src";
   const HEADLIGHT_SRC = "headlights";
 
   function pointInPolygon(px, py, poly) {
@@ -55,6 +59,24 @@
     }
   }
 
+  // Altezza e direzione del sole (radianti): az da nord in senso orario.
+  // Formula approssimata (declinazione e angolo orario), ora dell'Europa
+  // centrale: basta per ombre e riflessi, non per l'astronomia.
+  function sunPosition(hour, latDeg, lngDeg) {
+    const now = new Date();
+    const start = new Date(now.getFullYear(), 0, 0);
+    const day = Math.floor((now - start) / 86400000);
+    const rad = Math.PI / 180;
+    const decl = 23.44 * rad * Math.sin(((2 * Math.PI) / 365) * (284 + day));
+    const solar = hour - 1 + lngDeg / 15; // ora solare da ora dell'Europa centrale
+    const H = (solar - 12) * 15 * rad;
+    const lat = latDeg * rad;
+    const sinEl = Math.sin(lat) * Math.sin(decl) + Math.cos(lat) * Math.cos(decl) * Math.cos(H);
+    const el = Math.asin(Math.max(-1, Math.min(1, sinEl)));
+    const az = Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(lat) - Math.tan(decl) * Math.cos(lat)) + Math.PI;
+    return { az, el };
+  }
+
   function presetFor(hour) {
     if (hour < 5.5 || hour >= 21) return "night";
     if (hour < 7.5) return "dawn";
@@ -88,7 +110,11 @@
       signals: [], // [x, y] semafori
       crossings: [], // [x, y] strisce pedonali
       rails: [], // {pts, type}
+      pois: [], // {name, maki, cls, x, y} punti d'interesse
+      contours: [], // {pts, ele} curve di livello
     };
+    const broken = new Set(); // recinzioni sfondate (non tornano a ogni lettura)
+    let buildingsNear = null;
 
     function thinQuad(ax, ay, bx, by, half) {
       const dx = bx - ax;
@@ -100,9 +126,11 @@
     }
 
     // Rilegge i dati vicini all'auto (chiamata insieme alla cache dei palazzi).
-    function refresh(radius) {
+    function refresh(radius, cx0, cy0) {
       if (!map.getSource(SRC)) return;
-      const near = (x, y) => Math.abs(x - car.x) < radius && Math.abs(y - car.y) < radius;
+      const cx = cx0 === undefined ? car.x : cx0;
+      const cy = cy0 === undefined ? car.y : cy0;
+      const near = (x, y) => Math.abs(x - cx) < radius && Math.abs(y - cy) < radius;
       const CU = window.CollisionUtils;
       const obstacles = [];
       const grass = [];
@@ -110,6 +138,8 @@
       const signals = [];
       const crossings = [];
       const rails = [];
+      const pois = [];
+      const contours = [];
       let feats;
       try {
         feats = map.querySourceFeatures(SRC, { sourceLayer: "structure" });
@@ -130,7 +160,10 @@
               const [bx, by] = pts[i + 1];
               if (!near(ax, ay) && !near(bx, by)) continue;
               const ring = thinQuad(ax, ay, bx, by, cls === "hedge" ? 0.4 : 0.15);
-              obstacles.push({ ring, bbox: CU.bboxOf(ring), kind: cls });
+              const key = `${Math.round(ax * 2)},${Math.round(ay * 2)},${Math.round(bx * 2)},${Math.round(by * 2)}`;
+              if (broken.has(key)) continue;
+              const kind = cls === "hedge" ? "siepe" : cls === "fence" ? "recinzione" : "muro";
+              obstacles.push({ ring, bbox: CU.bboxOf(ring), kind, key });
             }
           }
         }
@@ -157,7 +190,7 @@
           for (const r of ringsOf(f.geometry)) {
             const ring = r.map(([lng, lat]) => origin.toLocal(lng, lat));
             const bbox = CU.bboxOf(ring);
-            if (CU.bboxIntersects(bbox, { minX: car.x - radius, minY: car.y - radius, maxX: car.x + radius, maxY: car.y + radius }, 0)) grass.push({ ring, bbox });
+            if (CU.bboxIntersects(bbox, { minX: cx - radius, minY: cy - radius, maxX: cx + radius, maxY: cy + radius }, 0)) grass.push({ ring, bbox });
           }
         }
         feats = map.querySourceFeatures(SRC, { sourceLayer: "water" });
@@ -165,14 +198,55 @@
           for (const r of ringsOf(f.geometry)) {
             const ring = r.map(([lng, lat]) => origin.toLocal(lng, lat));
             const bbox = CU.bboxOf(ring);
-            if (CU.bboxIntersects(bbox, { minX: car.x - radius, minY: car.y - radius, maxX: car.x + radius, maxY: car.y + radius }, 0)) obstacles.push({ ring, bbox, kind: "acqua" });
+            if (CU.bboxIntersects(bbox, { minX: cx - radius, minY: cy - radius, maxX: cx + radius, maxY: cy + radius }, 0)) obstacles.push({ ring, bbox, kind: "acqua" });
+          }
+        }
+        feats = map.querySourceFeatures(SRC, { sourceLayer: "poi_label" });
+        const seenPoi = new Set();
+        for (const f of feats) {
+          if (f.geometry.type !== "Point") continue;
+          const [x, y] = origin.toLocal(...f.geometry.coordinates);
+          if (!near(x, y)) continue;
+          const name = f.properties.name_it || f.properties.name;
+          const k = `${name}|${Math.round(x)}|${Math.round(y)}`;
+          if (!name || seenPoi.has(k)) continue;
+          seenPoi.add(k);
+          pois.push({ name, maki: f.properties.maki, cls: f.properties.class, x, y });
+        }
+        if (map.getSource(TERRAIN_SRC)) {
+          // Nelle curve di livello di Mapbox ogni quota è un'area (tutto ciò
+          // che sta sopra quella quota), tagliata ai bordi delle tessere: i
+          // lati dritti in longitudine o latitudine sono bordi di tessera e
+          // non contano come curva.
+          for (const f of map.querySourceFeatures(TERRAIN_SRC, { sourceLayer: "contour" })) {
+            const ele = Number(f.properties.ele);
+            if (!isFinite(ele)) continue;
+            const polys = f.geometry.type === "Polygon" ? [f.geometry.coordinates] : f.geometry.type === "MultiPolygon" ? f.geometry.coordinates : [];
+            for (const poly of polys) {
+              const rings = poly.map((ring) => ring.map(([lng, lat]) => origin.toLocal(lng, lat)));
+              const segs = [];
+              poly.forEach((ring, ri) => {
+                for (let i = 0; i < ring.length - 1; i++) {
+                  const [lng1, lat1] = ring[i];
+                  const [lng2, lat2] = ring[i + 1];
+                  if (lng1 === lng2 || lat1 === lat2) continue; // bordo di tessera
+                  segs.push([rings[ri][i], rings[ri][i + 1]]);
+                }
+              });
+              const bbox = CU.bboxOf(rings[0]);
+              if (CU.bboxIntersects(bbox, { minX: cx - 2000, minY: cy - 2000, maxX: cx + 2000, maxY: cy + 2000 }, 0)) contours.push({ ele, rings, segs, bbox });
+            }
           }
         }
       } catch (e) {
         return;
       }
       if (roads.length || obstacles.length) {
-        Object.assign(data, { obstacles, grass, roads, signals: dedupe(signals), crossings, rails });
+        Object.assign(data, { obstacles, grass, roads, signals: dedupe(signals), crossings, rails, pois });
+        if (contours.length) {
+          data.contours = contours;
+          elevCache.clear();
+        }
       }
     }
 
@@ -219,10 +293,20 @@
         grip = 0.9;
         roll = 0.01 * car.mass * 9.81;
       }
-      const wet = weather === "pioggia" ? 0.8 : weather === "neve" ? 0.6 : 1;
+      // 4x4: fuori strada perde molto meno
+      if (car.offroad && (name === "prato" || name === "sterrato")) grip = 1 - (1 - grip) * 0.35;
+      // neve: strada scivolosa; all'alba e di notte gela (ghiaccio)
+      let wet = weather === "pioggia" ? 0.8 : 1;
+      if (weather === "neve") {
+        const h = hourNow();
+        const cold = h < 8.5 || h >= 20;
+        wet = cold ? 0.35 : 0.45;
+        if (cold && weatherLevel > 0.5) name = name === "asfalto" ? "ghiaccio" : name;
+      }
       const k = 1 - (1 - wet) * weatherLevel;
       car.surfaceGrip = grip * k;
       car.surfaceRoll = roll;
+      car.surfaceName = name;
       audio.setSurface(name);
       world.surface = name;
     }
@@ -345,8 +429,29 @@
       }
     }
 
-    // Fari: un cono di luce sulla strada davanti all'auto, solo col buio.
+    // Fari: luce sulla strada davanti all'auto, solo col buio. Più chiara
+    // vicino e sfumata lontano; dove un palazzo la ferma, si ferma anche lei
+    // (e lì il gioco disegna la luce sul muro: headlightHits).
     let lightsAdded = false;
+    let headlightHits = [];
+    function rayHit(x0, y0, dx, dy, maxD) {
+      if (!buildingsNear) return maxD;
+      let best = maxD;
+      const bb = { minX: Math.min(x0, x0 + dx * maxD), minY: Math.min(y0, y0 + dy * maxD), maxX: Math.max(x0, x0 + dx * maxD), maxY: Math.max(y0, y0 + dy * maxD) };
+      for (const b of buildingsNear(bb)) {
+        const r = b.ring;
+        for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+          const ex = r[i][0] - r[j][0];
+          const ey = r[i][1] - r[j][1];
+          const den = dx * ey - dy * ex;
+          if (Math.abs(den) < 1e-9) continue;
+          const t = ((r[j][0] - x0) * ey - (r[j][1] - y0) * ex) / den;
+          const u = ((r[j][0] - x0) * dy - (r[j][1] - y0) * dx) / den;
+          if (t > 0 && t < best && u >= 0 && u <= 1) best = t;
+        }
+      }
+      return best;
+    }
     function updateHeadlights() {
       const dark = preset === "night" || preset === "dusk";
       if (!lightsAdded) {
@@ -357,14 +462,15 @@
           type: "fill",
           source: HEADLIGHT_SRC,
           slot: "middle",
-          paint: { "fill-color": "#fff1c2", "fill-opacity": 0.22, "fill-emissive-strength": 1 },
+          paint: { "fill-color": "#fff1c2", "fill-opacity": ["get", "o"], "fill-emissive-strength": 1 },
         });
         lightsAdded = true;
       }
       const src = map.getSource(HEADLIGHT_SRC);
       if (!src) return;
-      if (!dark) {
+      if (!dark || world.lightsOff) {
         src.setData({ type: "FeatureCollection", features: [] });
+        headlightHits = [];
         return;
       }
       const s = car.getShape();
@@ -374,15 +480,77 @@
       const ry = s.right[1];
       const bx = car.x + fx * car.halfLength;
       const by = car.y + fy * car.halfLength;
-      const ring = [
-        [bx - rx * 0.8, by - ry * 0.8],
-        [bx + rx * 0.8, by + ry * 0.8],
-        [bx + fx * 28 + rx * 7, by + fy * 28 + ry * 7],
-        [bx + fx * 32, by + fy * 32],
-        [bx + fx * 28 - rx * 7, by + fy * 28 - ry * 7],
-      ].map(([x, y]) => origin.toLngLat(x, y));
-      ring.push(ring[0]);
-      src.setData({ type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [ring] } });
+      const RAYS = 9;
+      const SPREAD = 0.36;
+      const MAXD = 34;
+      const ends = [];
+      headlightHits = [];
+      for (let i = 0; i < RAYS; i++) {
+        const a = -SPREAD + (2 * SPREAD * i) / (RAYS - 1);
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        const dx = fx * ca + rx * sa;
+        const dy = fy * ca + ry * sa;
+        const d = rayHit(bx, by, dx, dy, MAXD * (1 - 0.12 * Math.abs(a / SPREAD)));
+        ends.push([dx, dy, d]);
+        if (d < MAXD * 0.85) headlightHits.push({ x: bx + dx * d, y: by + dy * d, d, nx: -dx, ny: -dy });
+      }
+      const features = [];
+      for (const [frac, o] of [[1, 0.09], [0.62, 0.1], [0.3, 0.12]]) {
+        const ring = [[bx - rx * 0.8, by - ry * 0.8], [bx + rx * 0.8, by + ry * 0.8]];
+        for (let i = ends.length - 1; i >= 0; i--) {
+          const [dx, dy, d] = ends[i];
+          const dd = Math.min(d, MAXD * frac);
+          ring.push([bx + dx * dd, by + dy * dd]);
+        }
+        const ll = ring.map(([x, y]) => origin.toLngLat(x, y));
+        ll.push(ll[0]);
+        features.push({ type: "Feature", properties: { o }, geometry: { type: "Polygon", coordinates: [ll] } });
+      }
+      src.setData({ type: "FeatureCollection", features });
+    }
+
+    // Quota del terreno (m) dalle curve di livello: la quota più alta la cui
+    // area contiene il punto, più una parte dei 10 m successivi secondo la
+    // distanza dalle due curve vicine. null se mancano i dati.
+    function insideArea(c, x, y) {
+      if (x < c.bbox.minX || x > c.bbox.maxX || y < c.bbox.minY || y > c.bbox.maxY) return false;
+      if (!pointInPolygon(x, y, c.rings[0])) return false;
+      for (let i = 1; i < c.rings.length; i++) if (pointInPolygon(x, y, c.rings[i])) return false;
+      return true;
+    }
+    function distToLevel(ele, x, y) {
+      let best = Infinity;
+      for (const c of data.contours) {
+        if (c.ele !== ele) continue;
+        for (const [a, b] of c.segs) {
+          if (Math.abs(a[0] - x) > 1500 && Math.abs(b[0] - x) > 1500) continue;
+          const d = distToSegment(x, y, a[0], a[1], b[0], b[1]);
+          if (d < best) best = d;
+        }
+      }
+      return best;
+    }
+    // quote già calcolate, a celle di 4 m (si svuota a ogni nuova lettura)
+    const elevCache = new Map();
+    function elevation(x, y) {
+      const key = `${Math.round(x / 4)},${Math.round(y / 4)}`;
+      if (elevCache.has(key)) return elevCache.get(key);
+      const v = elevationRaw(x, y);
+      if (elevCache.size > 4000) elevCache.clear();
+      elevCache.set(key, v);
+      return v;
+    }
+    function elevationRaw(x, y) {
+      let E = -Infinity;
+      for (const c of data.contours) if (c.ele > E && insideArea(c, x, y)) E = c.ele;
+      if (E === -Infinity) return null;
+      const step = 10;
+      const dDown = distToLevel(E, x, y);
+      const dUp = distToLevel(E + step, x, y);
+      if (!isFinite(dUp) || !isFinite(dDown)) return E + step / 2;
+      if (dDown + dUp < 1e-6) return E; // sul bordo di due curve insieme: niente 0/0
+      return E + (step * dDown) / (dDown + dUp);
     }
 
     const world = {
@@ -408,6 +576,30 @@
         return !!nearestRoad(car.x, car.y, 8, (r) => r.structure === "bridge");
       },
       nearestRoad,
+      elevation,
+      setBuildingsProvider(fn) {
+        buildingsNear = fn;
+      },
+      get headlightHits() {
+        return headlightHits;
+      },
+      lightsOff: false,
+      // recinzione sfondata: non torna più per questa partita
+      breakObstacle(o) {
+        if (o.key) broken.add(o.key);
+        const i = data.obstacles.indexOf(o);
+        if (i >= 0) data.obstacles.splice(i, 1);
+      },
+      sun() {
+        return sunPosition(hourNow(), origin.lat0 !== undefined ? origin.lat0 : 45.46, origin.lng0 !== undefined ? origin.lng0 : 9.19);
+      },
+      get preset() {
+        return preset;
+      },
+      get weatherLevel() {
+        return weatherLevel;
+      },
+      TERRAIN_SRC,
       update(dt) {
         updateLight(dt);
         updateWeather(dt);

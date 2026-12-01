@@ -8,7 +8,7 @@
   const CAR_MODELS = {
     utilitaria: {
       name: "Utilitaria",
-      measured: { vmaxKmh: 218, zeroTo100S: 6.8 }, // misurati nel gioco
+      measured: { vmaxKmh: 218, zeroTo100S: 6.6 }, // misurati nel gioco
       body: {
         style: "berlina",
         L: 4.0,
@@ -32,12 +32,14 @@
         halfWidth: 0.88,
         a: 1.1,
         wheelbase: 2.6,
+        cgHeight: 0.55,
+        yawInertia: 1,
       },
       color: "#c8161b",
     },
     sportiva: {
       name: "Sportiva",
-      measured: { vmaxKmh: 278, zeroTo100S: 5.7 },
+      measured: { vmaxKmh: 278, zeroTo100S: 5.6 },
       body: {
         style: "coupe",
         L: 4.4,
@@ -61,6 +63,8 @@
         halfWidth: 0.95,
         a: 1.25,
         wheelbase: 2.84,
+        cgHeight: 0.46,
+        yawInertia: 0.75, // nervosa
       },
       color: "#f2b705",
     },
@@ -90,8 +94,78 @@
         halfWidth: 1.0,
         a: 1.45,
         wheelbase: 3.3,
+        cgHeight: 0.8,
+        yawInertia: 1.6, // pigro
+        sideArea: 1.9, // fiancate alte: il vento lo sposta di più
       },
       color: "#f4f4f2",
+    },
+    fuoristrada: {
+      name: "Fuoristrada 4x4",
+      measured: { vmaxKmh: 185, zeroTo100S: 9.3 }, // misurati nel gioco
+      body: {
+        style: "suv",
+        L: 4.5,
+        W: 1.9,
+        sillY: 0.42,
+        beltY: 1.12,
+        roofY: 1.85,
+        wheelR: 0.4,
+        wheelW: 0.27,
+        axleFromEnd: 0.8,
+        cabinLen: 0.66,
+        cabinShift: -0.25,
+      },
+      physics: {
+        mass: 1900,
+        maxEngineForce: 10500,
+        gearTopKmh: [40, 70, 100, 130, 160, 185],
+        corneringGrip: 1.3,
+        dragCoeff: 0.9,
+        halfLength: 2.25,
+        halfWidth: 0.97,
+        a: 1.4,
+        wheelbase: 2.8,
+        cgHeight: 0.72,
+        yawInertia: 1.3,
+        sideArea: 1.5,
+        drivetrain: "awd",
+        offroad: 1, // su prato e sterrato perde molto meno
+      },
+      color: "#1f7a3a",
+    },
+    moto: {
+      name: "Moto",
+      measured: { vmaxKmh: 238, zeroTo100S: 3.6 },
+      body: {
+        style: "moto",
+        L: 2.1,
+        W: 0.8,
+        sillY: 0.3,
+        beltY: 0.85,
+        roofY: 1.4,
+        wheelR: 0.31,
+        wheelW: 0.16,
+        axleFromEnd: 0.32,
+        cabinLen: 0,
+        cabinShift: 0,
+      },
+      physics: {
+        mass: 290, // moto con chi guida
+        maxEngineForce: 3900,
+        gearTopKmh: [70, 110, 145, 180, 210, 240],
+        corneringGrip: 1.25,
+        dragCoeff: 0.32,
+        halfLength: 1.05,
+        halfWidth: 0.4,
+        a: 0.7,
+        wheelbase: 1.45,
+        cgHeight: 0.6,
+        yawInertia: 0.7,
+        sideArea: 0.6,
+        isBike: true,
+      },
+      color: "#c8161b",
     },
   };
 
@@ -126,6 +200,16 @@
     car.maxBrakeForce = 0.95 * car.tireMu * car.mass * g;
     car.rollingResistance = 0.013 * car.mass * g;
     car.engineBraking = 0.06 * car.mass * g;
+    car.cgHeightBase = p.cgHeight || 0.55;
+    car.yawInertia = p.yawInertia || 1;
+    car.sideArea = p.sideArea || 1;
+    car.drivetrain = p.drivetrain || "rwd";
+    car.offroad = p.offroad || 0;
+    car.isBike = !!p.isBike;
+    if (!car.isBike) {
+      car.fallen = false;
+      car.lean = 0;
+    }
     if (car.gear > car.gearTopKmh.length) car.gear = car.gearTopKmh.length;
   }
 
