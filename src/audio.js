@@ -455,6 +455,28 @@
     }
 
     // Fischietto del vigile: due fischi brevi.
+    // Campanello di una bici (due "dring" leggeri), più piano se lontana.
+    playBell(dist) {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      const lv = clamp(0.05 * (12 / Math.max(12, dist)), 0.005, 0.05);
+      for (const st of [0, 0.16]) {
+        for (const f of [2350, 3120]) {
+          const o = ctx.createOscillator();
+          o.type = "sine";
+          o.frequency.value = f;
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0, t + st);
+          g.gain.linearRampToValueAtTime(lv, t + st + 0.005);
+          g.gain.exponentialRampToValueAtTime(0.0005, t + st + 0.35);
+          o.connect(g).connect(this.bus.city);
+          o.start(t + st);
+          o.stop(t + st + 0.4);
+        }
+      }
+    }
+
     // Colpo sordo della cassa su dossi, tombini e cordoli.
     playThump(strength) {
       if (!this.started || !this.enabled || this.paused) return;

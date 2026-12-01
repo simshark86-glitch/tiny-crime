@@ -186,14 +186,18 @@
       let mass = MASS[kind] || 1200;
       if (kind === "auto") {
         const model = (extra && extra.model) || (Math.random() < 0.15 ? "furgone" : Math.random() < 0.12 ? "sportiva" : "utilitaria");
-        const color = (extra && extra.color) || pick(window.CarModels.CAR_COLORS).hex;
+        // colori come nelle strade vere: tanti grigi, bianchi e neri
+        const REAL = ["#b9bdc2", "#b9bdc2", "#8a8f96", "#f4f4f2", "#f4f4f2", "#1b1b1d", "#1b1b1d", "#5a5f66"];
+        const color = (extra && extra.color) || (Math.random() < 0.7 ? pick(REAL) : pick(window.CarModels.CAR_COLORS).hex);
         const plate = (extra && extra.plate) || `${String.fromCharCode(65 + Math.floor(Math.random() * 26))}${String.fromCharCode(65 + Math.floor(Math.random() * 26))} ${100 + Math.floor(Math.random() * 900)}`;
-        mesh = M.car(model, color, plate);
-        const m = window.CarModels.CAR_MODELS[model];
+        const variant = extra && extra.model ? null : Math.random();
+        mesh = variant !== null && variant < 0.07 ? M.taxi() : variant !== null && variant < 0.13 ? M.deliveryVan() : M.car(model, color, plate);
+        const realModel = variant !== null && variant < 0.07 ? "utilitaria" : variant !== null && variant < 0.13 ? "furgone" : model;
+        const m = window.CarModels.CAR_MODELS[realModel];
         len = m.body.L;
         width = m.body.W;
         mass = m.physics.mass;
-        look = { modelId: model, color, plate };
+        look = { modelId: realModel, color: mesh.parts && mesh.parts.paint ? "#" + mesh.parts.paint.color.getHexString() : color, plate };
       } else if (kind === "bus") {
         mesh = M.bus();
         len = 12;
@@ -209,6 +213,11 @@
         len = 1.8;
         width = 0.6;
         vmax = 5;
+      } else if (kind === "scooter") {
+        mesh = M.bike(true, true);
+        len = 1.8;
+        width = 0.7;
+        vmax = 11;
       } else if (kind === "fattorino") {
         mesh = M.bike(true, true);
         len = 1.8;
@@ -231,7 +240,7 @@
         {
           id: nextId++, kind, mesh, len, width, vmax, mass, look, free: null,
           edge: at.e, dir: at.dir, s: at.s, speed: vmax * 0.6,
-          driver: rnd(0.85, 1.12), distracted: Math.random() < 0.03,
+          driver: rnd(0.85, 1.12) * (world.night ? 1.08 : 1), distracted: Math.random() < (world.night ? 0.06 : 0.03),
           lane: kind === "tram" ? 0 : kind === "bici" || kind === "fattorino" ? 2.9 : at.e.oneway ? 0 : 1.75,
           x: 0, y: 0, hx: 0, hy: 1, stopTimer: 0, hazard: false, crashed: false, crashTimer: 0,
           blockedTimer: 0, honk: 0, siren: kind === "ambulanza", path: null, pathAge: 99, busStop: rnd(150, 400),
@@ -277,9 +286,12 @@
         let nx = null;
         if (v.path && v.path.length) {
           nx = v.path.shift();
+        } else if (v.planned && v.planned.from === v.edge) {
+          nx = v.planned;
         } else {
           nx = RG().nextEdge(node, v.edge, [v.hx, v.hy], null, allowedFor(v));
         }
+        v.planned = null;
         if (!nx) return false;
         v.s -= v.edge.len;
         v.edge = nx.e;
@@ -324,10 +336,31 @@
       return true;
     }
 
+    // Sceglie in anticipo la strada del prossimo incrocio (per frecce e frenata).
+    function planNext(v) {
+      if (v.planned && v.planned.from === v.edge) return;
+      if (v.path && v.path.length) {
+        v.planned = null;
+        return;
+      }
+      const node = v.dir > 0 ? v.edge.b : v.edge.a;
+      const nx = RG().nextEdge(node, v.edge, [v.hx, v.hy], null, allowedFor(v));
+      if (!nx) {
+        v.planned = null;
+        return;
+      }
+      const end = RG().pointAt(v.edge, v.edge.len, v.dir);
+      const nxt = RG().pointAt(nx.e, Math.min(6, nx.e.len), nx.dir);
+      // angolo di svolta: + a destra
+      const turn = Math.atan2(end.hx * nxt.hy - end.hy * nxt.hx, end.hx * nxt.hx + end.hy * nxt.hy) * -1;
+      v.planned = { e: nx.e, dir: nx.dir, from: v.edge, turn };
+    }
+
     // Distanza libera davanti (veicoli, auto del giocatore, pedoni sulla strada).
     function gapAhead(v) {
       let gap = Infinity;
       let isPlayer = false;
+      let who = null;
       const rx = v.hy;
       const ry = -v.hx;
       const check = (x, y, len, player) => {
@@ -340,13 +373,24 @@
           if (g < gap) {
             gap = g;
             isPlayer = player;
+            who = cur;
           }
         }
       };
-      for (const o of vehicles) if (o !== v) check(o.x, o.y, o.len, false);
+      let cur = null;
+      for (const o of vehicles) {
+        if (o === v) continue;
+        cur = o;
+        check(o.x, o.y, o.len, false);
+      }
+      cur = null;
       check(car.x, car.y, car.halfLength * 2, true);
-      for (const p of peds) if (!p.fallen) check(p.x, p.y, 0.5, false);
-      return { gap, isPlayer };
+      for (const p of peds) {
+        if (p.fallen) continue;
+        cur = p;
+        check(p.x, p.y, 0.5, false);
+      }
+      return { gap, isPlayer, who };
     }
 
     // Dopo un urto il veicolo scivola e gira finché l'attrito lo ferma; poi
@@ -437,7 +481,7 @@
       }
       // ambulanza vicina con la sirena: ci si accosta
       if (!v.siren && v.kind !== "tram") {
-        const amb = vehicles.find((o) => o.siren && o.kind !== "polizia" && Math.hypot(o.x - v.x, o.y - v.y) < 45) || (ctx.playerSiren && ctx.playerSiren() && Math.hypot(car.x - v.x, car.y - v.y) < 45 ? car : null);
+        const amb = vehicles.find((o) => o.siren && o !== v && !o.block && Math.hypot(o.x - v.x, o.y - v.y) < 45 && (o.hx * (v.x - o.x) + o.hy * (v.y - o.y)) > 0) || (ctx.playerSiren && ctx.playerSiren() && Math.hypot(car.x - v.x, car.y - v.y) < 45 ? car : null);
         if (amb) {
           target = Math.min(target, 1);
           v.lane = Math.min((v.edge.oneway ? 0 : 1.75) + 1.6, v.lane + dt * 2);
@@ -447,7 +491,24 @@
         }
       }
       const ahead = gapAhead(v);
-      if (ahead.gap < Infinity) target = Math.min(target, Math.max(0, (ahead.gap - 2.5) * 0.9));
+      // dietro una bici: si sorpassa larghi (verso il centro), non si resta incollati
+      const behindBike = ahead.who && (ahead.who.kind === "bici") && ahead.gap < 14 && v.kind === "auto" && !v.edge.oneway;
+      if (behindBike) v.lane += (0.3 - v.lane) * Math.min(1, dt * 1.5);
+      // distanza di sicurezza che cresce con la velocità
+      if (ahead.gap < Infinity && !(behindBike && v.lane < 0.8)) target = Math.min(target, Math.max(0, (ahead.gap - 2.5 - v.speed * 0.6) * 0.9));
+      // curva o svolta più avanti: rallenta e mette la freccia
+      planNext(v);
+      v.indicator = 0;
+      if (v.planned && v.kind !== "tram") {
+        const left = v.edge.len - v.s;
+        if (left < 30) {
+          const turn = v.planned.turn;
+          if (Math.abs(turn) > 0.5) {
+            v.indicator = turn > 0 ? 1 : -1;
+            target = Math.min(target, 4 + left * 0.35 + (1 - Math.min(1, Math.abs(turn) / 1.6)) * 6);
+          }
+        }
+      }
       // bloccati dall'auto del giocatore: clacson
       if (ahead.isPlayer && ahead.gap < 8 && v.speed < 1 && car.speedKmh < 3 && v.kind !== "tram") {
         v.blockedTimer += dt;
@@ -463,8 +524,13 @@
         v.honk -= dt;
         if (v.honk <= 0) audio.setVoice(`h${v.id}`, null, false);
       }
-      const accel = target > v.speed ? 2.2 : 6;
-      v.speed += Math.max(-accel * dt, Math.min(accel * dt, target - v.speed));
+      // accelerazione dolce: si parte piano e si arriva piano (niente scatti)
+      const wantAcc = Math.max(-6, Math.min(2.2, (target - v.speed) * 1.5));
+      v.acc = (v.acc || 0) + Math.max(-12 * dt, Math.min(3 * dt, wantAcc - (v.acc || 0)));
+      if (target < v.speed - 3) v.acc = Math.min(v.acc, wantAcc);
+      const prev = v.speed;
+      v.speed = Math.max(0, v.speed + v.acc * dt);
+      v.braking = v.speed < prev - 0.01 * dt || v.speed < 0.5;
       if (!advance(v, v.speed * dt)) removeVehicle(v);
     }
 
@@ -884,12 +950,18 @@
     }
 
     // --- Pedoni, ciclisti a piedi, vigile, piccioni ---
-    function addPed(at) {
+    function addPed(at, mate) {
       const mesh = window.Meshes.person();
-      const p = { mesh, edge: at.e, dir: at.dir, s: at.s, speed: rnd(1.1, 1.6), side: rnd(-1.2, 1.2), x: 0, y: 0, hx: 0, hy: 1, dodge: 0, dodgeX: 0, dodgeY: 0, fallen: 0, sorry: false };
+      const p = {
+        mesh, edge: at.e, dir: at.dir, s: at.s, speed: mate ? mate.speed : rnd(1.1, 1.6), side: mate ? mate.side + 0.7 : rnd(-1.2, 0.5),
+        x: 0, y: 0, hx: 0, hy: 1, dodge: 0, dodgeX: 0, dodgeY: 0, fallen: 0, sorry: false,
+        st: {}, pause: 0, nextPause: rnd(15, 60), cheer: 0, run: 0, crossCool: rnd(5, 20),
+      };
       placePed(p);
       scene.add(mesh.root);
       peds.push(p);
+      // a volte si cammina in due, affiancati
+      if (!mate && Math.random() < 0.25) addPed(at, p);
     }
 
     function placePed(p) {
@@ -904,9 +976,103 @@
       const dx = p.x - car.x;
       const dy = p.y - car.y;
       const d = Math.hypot(dx, dy);
+      const st = p.st;
+      st.fall = p.fallen > 0;
+      st.rain = world.weather === "pioggia";
+      st.run = false;
+      st.cheer = false;
+      st.wait = false;
+      st.sit = false;
+      // guarda l'auto quando è vicina o suona il clacson
+      const hornNear = ctx.hornOn && ctx.hornOn() && d < 40;
+      if (d < 15 || hornNear) {
+        const ang = Math.atan2(car.x - p.x, car.y - p.y) - Math.atan2(p.hx, p.hy);
+        st.look = Math.atan2(Math.sin(ang), Math.cos(ang));
+      } else {
+        st.look = 0;
+      }
       if (p.fallen > 0) {
         p.fallen -= dt;
         return;
+      }
+      // seduto sulla panchina
+      if (p.sitT > 0) {
+        p.sitT -= dt;
+        st.sit = true;
+        if (p.sitT <= 0) {
+          p.bench.taken = false;
+          p.bench = null;
+        }
+        return;
+      }
+      // esulta se fai una bella derapata lì vicino
+      if (d < 30 && Math.abs(car.slipAngleDeg) > 20 && car.speedKmh > 30) p.cheer = 2;
+      if (p.cheer > 0) {
+        p.cheer -= dt;
+        st.cheer = true;
+        p.hx = -dx / (d || 1);
+        p.hy = -dy / (d || 1);
+        return;
+      }
+      // auto che sbanda vicino: si scappa
+      if (d < 14 && car.speedKmh > 30 && Math.abs(car.slipAngleDeg) > 15) p.run = 1.5;
+      if (p.run > 0) {
+        p.run -= dt;
+        st.run = true;
+        const l = d || 1;
+        p.x += (dx / l) * 4 * dt;
+        p.y += (dy / l) * 4 * dt;
+        p.hx = dx / l;
+        p.hy = dy / l;
+        return;
+      }
+      // attraversa sulle strisce (aspetta il rosso per le auto se c'è un semaforo)
+      if (p.cross) {
+        const c = p.cross;
+        if (c.wait) {
+          st.wait = true;
+          const cl = clusters.find((k) => Math.hypot(k.x - p.x, k.y - p.y) < 30);
+          if (!cl || lightFor(cl, c.roadHeading) === "rosso") c.wait = false;
+          c.waited += dt;
+          if (c.waited > 45) c.wait = false;
+          return;
+        }
+        const tx = c.to[0] - p.x;
+        const ty = c.to[1] - p.y;
+        const l = Math.hypot(tx, ty);
+        const sp = p.speed * (st.rain ? 1.3 : 1.15);
+        if (l < 0.3) {
+          p.cross = null;
+          p.crossCool = rnd(20, 50);
+          // si riprende a camminare dal marciapiede più vicino, senza salti
+          const n2 = footGraph && RG().nearestNode(footGraph, p.x, p.y);
+          if (n2 && n2.edges.length) {
+            p.edge = n2.edges[Math.floor(Math.random() * n2.edges.length)];
+            p.dir = p.edge.a === n2 ? 1 : -1;
+            p.s = 0;
+            p.side = 0;
+            const q = RG().pointAt(p.edge, 0, p.dir);
+            p.dodgeX = p.x - q.x;
+            p.dodgeY = p.y - q.y;
+          }
+        } else {
+          p.hx = tx / l;
+          p.hy = ty / l;
+          p.x += p.hx * sp * dt;
+          p.y += p.hy * sp * dt;
+          return;
+        }
+      }
+      // pausa: al telefono o davanti a una vetrina
+      p.nextPause -= dt;
+      if (p.pause > 0) {
+        p.pause -= dt;
+        st.wait = true;
+        return;
+      }
+      if (p.nextPause <= 0) {
+        p.nextPause = rnd(30, 90);
+        p.pause = rnd(3, 8);
       }
       if (p.calling) {
         p.hx = -dx / (d || 1);
@@ -939,15 +1105,67 @@
       // contatto: inciampa e si siede per terra qualche secondo
       if (d < car.halfWidth + 0.3 && Math.abs(along) < car.halfLength + 0.2 && car.speedKmh > 4) {
         p.fallen = 3;
-        p.mesh.root.rotation.z = Math.PI / 2.4;
-        infraction("Pedone urtato", 1, false);
+          infraction("Pedone urtato", 1, false);
         car.u *= 0.85;
         return;
       }
-      p.mesh.root.rotation.z = 0;
+      if (p.dodge > 0) {
+        p.dodge -= dt;
+        st.run = true; // salto di lato
+      }
       p.dodgeX *= 1 - Math.min(1, dt * 0.3);
       p.dodgeY *= 1 - Math.min(1, dt * 0.3);
-      p.s += p.speed * dt;
+      // panchina libera vicino: ci si siede per un po'
+      if (ctx.benches && Math.random() < dt * 0.05) {
+        for (const b of ctx.benches()) {
+          if (b.taken || Math.hypot(b.x - p.x, b.y - p.y) > 4) continue;
+          b.taken = true;
+          p.bench = b;
+          p.sitT = rnd(15, 40);
+          p.x = b.x;
+          p.y = b.y;
+          p.hx = Math.sin(b.heading);
+          p.hy = Math.cos(b.heading);
+          return;
+        }
+      }
+      // strisce pedonali vicine: si attraversa
+      p.crossCool -= dt;
+      if (p.crossCool <= 0) {
+        p.crossCool = rnd(4, 10);
+        for (const [cx, cy] of world.data.crossings) {
+          if (Math.hypot(cx - p.x, cy - p.y) > 6 || Math.random() < 0.5) continue;
+          const road = world.nearestRoad(cx, cy, 8, (r) => graph && r.cls !== "path" && r.cls !== "footway" && r.cls !== "pedestrian");
+          if (!road) break;
+          let best = 0;
+          let dir = [0, 1];
+          for (let i = 0; i < road.pts.length - 1; i++) {
+            const [ax, ay] = road.pts[i];
+            const [bx, by] = road.pts[i + 1];
+            const dd = window.World.distToSegment(cx, cy, ax, ay, bx, by);
+            if (i === 0 || dd < best) {
+              best = dd;
+              const l = Math.hypot(bx - ax, by - ay) || 1;
+              dir = [(bx - ax) / l, (by - ay) / l];
+            }
+          }
+          const n = [dir[1], -dir[0]];
+          const sideNow = (p.x - cx) * n[0] + (p.y - cy) * n[1] > 0 ? 1 : -1;
+          const half = 4.5;
+          p.cross = { to: [cx - n[0] * sideNow * half, cy - n[1] * sideNow * half], roadHeading: Math.atan2(dir[0], dir[1]), wait: clusters.some((k) => Math.hypot(k.x - cx, k.y - cy) < 30), waited: 0 };
+          return;
+        }
+      }
+      // evita chi gli viene addosso
+      for (const o of peds) {
+        if (o === p || o.fallen > 0) continue;
+        const ox = o.x - p.x;
+        const oy = o.y - p.y;
+        const od = Math.hypot(ox, oy);
+        if (od < 0.9 && ox * p.hx + oy * p.hy > 0) p.side += (p.side > o.side ? 1 : -1) * dt * 0.8;
+      }
+      p.side = Math.max(-1.6, Math.min(1.6, p.side));
+      p.s += p.speed * (world.weather === "pioggia" ? 1.25 : 1) * dt;
       if (p.s > p.edge.len) {
         const node = p.dir > 0 ? p.edge.b : p.edge.a;
         const nx = RG().nextEdge(node, p.edge, [p.hx, p.hy], null, null);
@@ -1093,7 +1311,7 @@
 
     // --- Disegno: tutto relativo all'auto ---
     function render(dt, pose) {
-      const night = world.night;
+      const night = world.night || world.preset === "dusk"; // fari accesi già al tramonto
       updateGlows(dt, pose);
       // auto incidentate: un filo di fumo dal cofano
       smokeAge += dt;
@@ -1104,13 +1322,47 @@
       }
       for (const v of vehicles) {
         v.mesh.root.position.set(v.x - pose.x, 0, v.y - pose.y);
-        v.mesh.root.rotation.set(0, Math.atan2(v.hx, v.hy), 0);
-        if (v.mesh.anim) v.mesh.anim(dt, v.free ? 0 : v.speed, { night, braking: v.speed < 2 && !v.crashed, hazard: v.hazard, siren: v.siren, crashed: v.crashed });
+        const head = Math.atan2(v.hx, v.hy);
+        v.mesh.root.rotation.set(0, head, 0);
+        // velocità di rotazione: sterzo, rollio, piega delle bici
+        const dh = v.prevHead === undefined ? 0 : Math.atan2(Math.sin(head - v.prevHead), Math.cos(head - v.prevHead));
+        v.prevHead = head;
+        const yaw = dt > 0 ? dh / dt : 0;
+        v.yawS = (v.yawS || 0) + (yaw - (v.yawS || 0)) * Math.min(1, dt * 6);
+        const sp = v.free ? 0 : v.speed;
+        const latAcc = sp * v.yawS;
+        const two = v.kind === "bici" || v.kind === "fattorino" || v.kind === "scooter";
+        if (v.mesh.anim) v.mesh.anim(dt, sp, {
+          night, braking: (v.braking || v.speed < 2) && !v.crashed, hazard: v.hazard, siren: v.siren, crashed: v.crashed,
+          indicator: v.indicator || 0,
+          steer: Math.max(-0.5, Math.min(0.5, sp > 0.5 ? (v.yawS * 2.6) / sp : 0)),
+          pitch: Math.max(-0.04, Math.min(0.04, -(v.acc || 0) * 0.006)),
+          roll: Math.max(-0.05, Math.min(0.05, -latAcc * 0.008)),
+          lean: two ? Math.max(-0.6, Math.min(0.6, Math.atan2(latAcc, 9.81))) : 0,
+          accel: (v.acc || 0) > 0.8,
+          fallen: two && v.crashed,
+          look: 0,
+        });
+        // campanello delle bici vicino ai pedoni
+        if (v.kind === "bici" && sp > 2 && (!v.bellT || clock - v.bellT > 8)) {
+          const ahead = peds.find((p2) => {
+            const ddx = p2.x - v.x;
+            const ddy = p2.y - v.y;
+            const al = ddx * v.hx + ddy * v.hy;
+            return al > 0 && al < 7 && Math.abs(ddx * v.hy - ddy * v.hx) < 1.2;
+          });
+          if (ahead && Math.hypot(v.x - car.x, v.y - car.y) < 40) {
+            v.bellT = clock;
+            if (audio.playBell) audio.playBell(Math.hypot(v.x - car.x, v.y - car.y));
+          }
+        }
       }
       for (const p of peds) {
         p.mesh.root.position.set(p.x - pose.x, 0, p.y - pose.y);
         p.mesh.root.rotation.y = Math.atan2(p.hx, p.hy);
-        if (p.fallen <= 0) p.mesh.anim(dt, p.calling ? 0 : p.flee > 0 ? 4.5 : p.speed);
+        const moving = p.calling || p.sitT > 0 || p.pause > 0 || p.cheer > 0 || (p.cross && p.cross.wait) ? 0 : p.flee > 0 || p.run > 0 ? 4.5 : p.speed;
+        if (p.flee > 0) p.st.run = true;
+        p.mesh.anim(dt, moving, p.st);
       }
       for (const b of birds) {
         b.mesh.root.position.set(b.x - pose.x, b.h, b.y - pose.y);
@@ -1119,9 +1371,22 @@
       }
       if (vigile) {
         vigile.mesh.root.position.set(vigile.x - pose.x, 0, vigile.y - pose.y);
+        // gesti che cambiano: avanti / stop col palmo / girarsi
         const t = clock * 2;
-        vigile.mesh.arms[0].rotation.z = -1.2 - 0.3 * Math.sin(t);
-        vigile.mesh.arms[1].rotation.x = -1.4 + 0.4 * Math.sin(t * 1.3);
+        const phaseV = Math.floor(clock / 4) % 3;
+        const arms = vigile.mesh.arms;
+        if (phaseV === 0) {
+          arms[0].rotation.set(0, 0, -1.2 - 0.3 * Math.sin(t));
+          arms[1].rotation.set(-1.4 + 0.4 * Math.sin(t * 1.3), 0, 0);
+        } else if (phaseV === 1) {
+          arms[0].rotation.set(-1.6, 0, 0); // braccio teso: alt
+          arms[1].rotation.set(0, 0, 0.2);
+          vigile.mesh.elbows[0].rotation.x = 0;
+        } else {
+          arms[0].rotation.set(0, 0, -0.2);
+          arms[1].rotation.set(0, 0, 1.5 + 0.4 * Math.sin(t * 2)); // fa cenno di passare
+        }
+        vigile.mesh.root.rotation.y = phaseV === 2 ? Math.PI / 2 : 0;
       }
       if (event) for (const m of event.meshes) {
         m.root.position.set(m.root.userData.x - pose.x, 0, m.root.userData.y - pose.y);
@@ -1182,9 +1447,22 @@
       } else if ((counts.tram || 0) < 2 && tramGraph && tramGraph.edges.length) {
         const at = spawnPointOn(tramGraph);
         if (at) addVehicle("tram", at);
+      } else if ((counts.scooter || 0) < Math.round(2 * w.traffic * k)) {
+        const at = spawnPointOn(graph, (e) => e.cls !== "motorway");
+        if (at) addVehicle("scooter", at);
       } else if ((counts.bici || 0) < Math.round(4 * w.pedestrians * k) && bikeGraph && bikeGraph.edges.length) {
         const at = spawnPointOn(bikeGraph);
         if (at) addVehicle("bici", at);
+      }
+      // ogni tanto un'auto in doppia fila con le quattro frecce
+      if (!vehicles.some((v) => v.doubleParked) && Math.random() < dt * 0.02) {
+        const at = spawnPointOn(graph, (e) => e.cls === "street" && e.len > 30 && !e.oneway);
+        if (at) {
+          const v2 = addVehicle("auto", at, { update: () => {}, hazard: true, doubleParked: true });
+          v2.lane = 3.0;
+          v2.speed = 0;
+          placeOnEdge(v2);
+        }
       }
       ambulanceTimer -= dt;
       if (ambulanceTimer <= 0) {
@@ -1314,6 +1592,15 @@
     // Urto del giocatore con un veicolo (masse vere): lo spinge e lo fa girare.
     function hitVehicle(v, res, mtv, point) {
       if (v.kind === "tram") return;
+      if ((v.kind === "bici" || v.kind === "fattorino" || v.kind === "scooter") && Math.hypot(res.dv[0], res.dv[1]) > 1) {
+        v.crashed = true;
+        v.crashTimer = 20;
+      }
+      if (point && v.mesh.dent && Math.hypot(res.dv[0], res.dv[1]) > 2) {
+        const ox = point[0] - v.x;
+        const oy = point[1] - v.y;
+        v.mesh.dent(ox * v.hy - oy * v.hx, ox * v.hx + oy * v.hy, Math.min(3, Math.hypot(res.dv[0], res.dv[1]) / 2));
+      }
       const share = res.share;
       v.x -= mtv[0] * (1 - share);
       v.y -= mtv[1] * (1 - share);

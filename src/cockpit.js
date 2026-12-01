@@ -320,8 +320,14 @@
           lastH = h;
         }
         if (car) {
-          // il volante gira circa 14 volte l'angolo delle ruote
-          parts.wheel.rotation.z = car.steer * 14; // a destra = orario per chi guida
+          // Volante: al massimo 135° per lato a ruote tutte sterzate, mosso
+          // con calma (al più ~1 giro al secondo) e senza scatti.
+          const frac = Math.max(-1, Math.min(1, car.steer / (car.maxSteerAngle || 0.58)));
+          const want = frac * 2.35; // a destra = orario per chi guida
+          const cur = parts.wheel.rotation.z;
+          const maxStep = 6 * (dt || 0.016);
+          const step = Math.max(-maxStep, Math.min(maxStep, (want - cur) * Math.min(1, 12 * (dt || 0.016))));
+          parts.wheel.rotation.z = cur + step;
           dialAge += dt || 0;
           if (dialAge > 0.06) {
             dialAge = 0;

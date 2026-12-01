@@ -111,7 +111,7 @@
               const k = `p${gx},${gy}`;
               seen.add(k);
               if (!items.has(k)) {
-                const kind = h < 0.14 ? "lampione" : "cartello";
+                const kind = h < 0.14 ? (["primary", "trunk", "secondary"].includes(r.cls) && h < 0.07 ? "lampione doppio" : "lampione") : "cartello";
                 const o = add(k, { type: "palo", kind, x: x + nx * (hw + 0.7), y: y + ny * (hw + 0.7), heading: Math.atan2(-nx, -ny), radius: 0.15, fallen: false, fallAngle: 0, fallDir: 0, mesh: M.pole(kind) });
                 o.solid = true;
               }
@@ -133,6 +133,46 @@
                     seen.add(ck);
                     if (!items.has(ck)) add(ck, dyn("cono", M.cone(), 4, x + nx * (hw - 1.2) + dx * c * 1.6, y + ny * (hw - 1.2) + dy * c * 1.6, 0));
                   }
+                }
+              }
+            }
+            // arredo del marciapiede: panchine, cestini, fioriere, idranti,
+            // parchimetri, rastrelliere, pensiline, campane, edicole
+            if (r.cls !== "motorway" && r.cls !== "trunk") {
+              const h7 = hash(gx, gy, 13);
+              const k7 = `a${gx},${gy}`;
+              const fx2 = (off) => [x - nx * (hw + off), y - ny * (hw + off)]; // lato opposto ai pali
+              const face = Math.atan2(nx, ny); // guarda verso la strada
+              if (h7 < 0.3) seen.add(k7);
+              if (h7 < 0.3 && !items.has(k7)) {
+                if (h7 < 0.05) {
+                  const [bx2, by2] = fx2(1.8);
+                  const o = add(k7, dyn("panchina", M.bench(), 110, bx2, by2, face));
+                  o.bench = true;
+                } else if (h7 < 0.11) {
+                  const [bx2, by2] = fx2(0.5);
+                  add(k7, dyn("cestino", M.litterBin(), 15, bx2, by2, face));
+                } else if (h7 < 0.135) {
+                  const [bx2, by2] = fx2(1.2);
+                  add(k7, dyn("fioriera", M.planter(), 450, bx2, by2, 0));
+                } else if (h7 < 0.165) {
+                  const [bx2, by2] = fx2(0.4);
+                  add(k7, { type: "solido", x: bx2, y: by2, heading: face, radius: 0.15, solid: true, mesh: M.hydrant() });
+                } else if (h7 < 0.2 && (r.cls === "street" || r.cls === "street_limited" || r.cls === "tertiary")) {
+                  const [bx2, by2] = fx2(0.4);
+                  add(k7, { type: "solido", x: bx2, y: by2, heading: face, radius: 0.12, solid: true, mesh: M.parkingMeter() });
+                } else if (h7 < 0.225) {
+                  const [bx2, by2] = fx2(1.6);
+                  add(k7, { type: "arredo", x: bx2, y: by2, heading: face + Math.PI / 2, mesh: M.bikeRack() });
+                } else if (h7 < 0.25 && ["primary", "secondary", "tertiary"].includes(r.cls)) {
+                  const [bx2, by2] = fx2(2.3);
+                  add(k7, { type: "arredo", x: bx2, y: by2, heading: face + Math.PI, mesh: M.busShelter() });
+                } else if (h7 < 0.265 && (r.cls === "street" || r.cls === "tertiary")) {
+                  const [bx2, by2] = fx2(1.6);
+                  add(k7, dyn("campane", M.recycling(), 600, bx2, by2, face + Math.PI / 2));
+                } else if (h7 < 0.272) {
+                  const [bx2, by2] = fx2(3.2);
+                  add(k7, { type: "solido", x: bx2, y: by2, heading: face, radius: 1.4, solid: true, mesh: M.kiosk() });
                 }
               }
             }
@@ -199,6 +239,58 @@
         const m = window.Meshes.speedBump(hw * 2);
         add(k, { type: "dosso", x: cx, y: cy, heading: Math.atan2(dir[0], dir[1]), dir, hw, mesh: m, hitAt: -10 });
       }
+      // paletti ai lati delle strisce, ringhiere vicino ai semafori
+      for (const [cx, cy] of world.data.crossings) {
+        if (Math.hypot(cx - car.x, cy - car.y) > NEAR) continue;
+        const road = world.nearestRoad(cx, cy, 8, (rr) => DRIVABLE.has(rr.cls));
+        if (!road) continue;
+        const dir = roadDirAt(road, cx, cy);
+        const hw = HALF_WIDTH[road.cls];
+        for (const side of [-1, 1]) {
+          for (const along of [-1.6, 1.6]) {
+            const k = `b${Math.round(cx)},${Math.round(cy)},${side},${along}`;
+            seen.add(k);
+            if (items.has(k)) continue;
+            const bx2 = cx + dir[1] * side * (hw + 0.5) + dir[0] * along;
+            const by2 = cy - dir[0] * side * (hw + 0.5) + dir[1] * along;
+            add(k, { type: "solido", x: bx2, y: by2, heading: 0, radius: 0.1, solid: true, mesh: window.Meshes.bollard() });
+          }
+        }
+      }
+      for (const [sx2, sy2] of world.data.signals) {
+        if (Math.hypot(sx2 - car.x, sy2 - car.y) > NEAR) continue;
+        if (hash(Math.round(sx2), Math.round(sy2), 22) > 0.5) continue;
+        const k = `g${Math.round(sx2)},${Math.round(sy2)}`;
+        seen.add(k);
+        if (items.has(k)) continue;
+        const road = world.nearestRoad(sx2, sy2, 10, (rr) => DRIVABLE.has(rr.cls));
+        if (!road) continue;
+        const dir = roadDirAt(road, sx2, sy2);
+        add(k, { type: "arredo", x: sx2 - dir[0] * 4, y: sy2 - dir[1] * 4, heading: Math.atan2(dir[1], -dir[0]) + Math.PI / 2, mesh: window.Meshes.railing(4) });
+      }
+      // tavolini all'aperto davanti a bar, caffè e ristoranti
+      for (const p of world.data.pois || []) {
+        if (p.cls !== "food_and_drink") continue;
+        if (Math.hypot(p.x - car.x, p.y - car.y) > NEAR) continue;
+        if (hash(Math.round(p.x), Math.round(p.y), 23) > 0.45) continue;
+        const road = world.nearestRoad(p.x, p.y, 40, (rr) => DRIVABLE.has(rr.cls) || rr.cls === "pedestrian");
+        if (!road) continue;
+        const q = nearestOn(road, p.x, p.y);
+        const away = [p.x - q[0], p.y - q[1]];
+        const l = Math.hypot(away[0], away[1]) || 1;
+        const hw = HALF_WIDTH[road.cls] || 2;
+        if (l < hw + 1.5) continue;
+        for (let t = 0; t < 2; t++) {
+          const k = `c${Math.round(p.x)},${Math.round(p.y)},${t}`;
+          seen.add(k);
+          if (items.has(k)) continue;
+          const dist = Math.min(l - 1, hw + 2.2);
+          const along = (t - 0.5) * 2.2;
+          const tx = q[0] + (away[0] / l) * dist + (-away[1] / l) * along;
+          const ty = q[1] + (away[1] / l) * dist + (away[0] / l) * along;
+          add(k, dyn("tavolino", window.Meshes.cafeTable(), 30, tx, ty, Math.atan2(away[0], away[1])));
+        }
+      }
       // distributori e ospedali veri, se nei dati della mappa ci sono
       for (const p of world.data.pois || []) {
         if (p.maki !== "fuel" && p.maki !== "hospital") continue;
@@ -239,7 +331,8 @@
     }
 
     function dyn(kind, mesh, mass, x, y, heading) {
-      return { type: "mobile", kind, mesh, mass, x, y, heading, vx: 0, vy: 0, spin: 0, tipped: false, radius: mesh.radius };
+      const radius = mesh.radius || { tavolino: 0.5, campane: 1.9 }[kind] || 0.5;
+      return { type: "mobile", kind, mesh, mass, x, y, heading, vx: 0, vy: 0, spin: 0, tipped: false, radius };
     }
 
     function roadDirAt(road, x, y) {
@@ -320,7 +413,7 @@
           const sp = Math.hypot(o.vx, o.vy);
           o.spin += (Math.random() - 0.5) * sp * (o.kind === "cassonetto" ? 0.3 : 1.5);
           if (o.kind === "cono" && sp > 1.5) o.tipped = true;
-          if (o.kind === "bidone" && sp > 4) o.tipped = true;
+          if ((o.kind === "bidone" || o.kind === "cestino" || o.kind === "tavolino") && sp > 3) o.tipped = true;
           car.setImpactPoint(c.px, c.py);
           remember(o);
         } else if (o.type === "palo") {
@@ -600,6 +693,12 @@
         return DEFAULT_LIMIT[cls] || 50;
       },
       halfWidth: (cls) => HALF_WIDTH[cls] || 0,
+      // panchine vicine (per i pedoni che si siedono)
+      benches() {
+        const out = [];
+        for (const o of items.values()) if (o.bench && !o.tipped) out.push(o);
+        return out;
+      },
       DRIVABLE,
       minimapDots() {
         const colors = { nascondiglio: "#8a4fd0", vernice: "#f06a14", benzina: "#19a974", ospedale: "#ffffff" };

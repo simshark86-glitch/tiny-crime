@@ -839,6 +839,7 @@
 
   window.Car3D = {
     buildCarMesh,
+    dentMesh: dent,
     FINISHES,
     RIMS: ["3 razze", "5 razze", "multirazze", "pieni"],
     attach(map, originLng, originLat) {

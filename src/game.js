@@ -1124,6 +1124,7 @@
   let indicator = 0; // -1 sinistra, 1 destra, 2 quattro frecce
   let indicatorArmed = false; // la freccia si spegne da sola finita la curva
   let indicatorTime = 0;
+  let autoHazard = 0;
   let smokeAcc = 0;
   let sparkAcc = 0;
   let lastFxImpact = 0;
@@ -1135,8 +1136,24 @@
     st.steer = car.steer;
     st.wheelSpinRate = car.u / wheelR + (car.wheelSpin > 0 ? Math.sign(car.u || 1) * car.wheelSpin * 40 : 0);
     if (car.wheelsLocked) st.wheelSpinRate = 0;
-    st.pitch = Math.max(-0.05, Math.min(0.05, -car.ax * 0.007));
-    st.roll = Math.max(-0.06, Math.min(0.06, car.ay * 0.006));
+    // molle morbide = più beccheggio e rollio; furgone (baricentro alto) rolla
+    // di più; la moto si impenna un poco in partenza e affonda in frenata;
+    // sui dossi la cassa beccheggia
+    const soft = 1.4 - 0.8 * car.setup.springs;
+    const tall = car.cgHeight / 0.55;
+    const pk = car.isBike ? 0.02 : 0.007;
+    const pmax = car.isBike ? 0.15 : 0.05;
+    st.pitch = Math.max(-pmax, Math.min(pmax, -car.ax * pk * soft - car.heaveVel * 0.02));
+    st.roll = Math.max(-0.09, Math.min(0.09, car.ay * 0.006 * soft * tall));
+    // frenata d'emergenza: quattro frecce per qualche secondo
+    if (car.ax < -7 && car.speedKmh > 55 && indicator === 0) {
+      indicator = 2;
+      autoHazard = 3;
+    }
+    if (autoHazard > 0) {
+      autoHazard -= dt;
+      if (autoHazard <= 0 && indicator === 2) indicator = 0;
+    }
     st.brake = input.brake > 0.05 || input.handbrake || (car.gear === 0 && input.throttle === 0 && car.u < -0.3);
     indicatorTime = indicator === -1 || indicator === 1 ? indicatorTime + dt : 0;
     if (indicatorTime > 12) indicator = 0;
@@ -1284,6 +1301,8 @@
     hidden: () => hiddenNow,
     inTunnel: () => inTunnel,
     playerSiren: () => playerSiren,
+    hornOn: () => carAudio.hornOn,
+    benches: () => (props ? props.benches() : []),
     onHelp() {
       const r = C.reward(25, 60, conditions());
       toast(`Hai aiutato un automobilista: +${r.money} €`);

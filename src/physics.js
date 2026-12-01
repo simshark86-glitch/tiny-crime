@@ -153,6 +153,13 @@ class CarPhysics {
     this.wheelDamage = [0, 0, 0, 0]; // 0..1
     this.punctured = [false, false, false, false];
 
+    // Temperature: freni (si scaldano frenando forte e a lungo) e gomme
+    // (fredde alla partenza, si scaldano guidando)
+    this.brakeTemp = 0; // 0..1
+    this.tireTemp = 0.6; // 0,6 fredde … 1 in temperatura
+    this.downforce = 0; // deportanza (sportiva): più aderenza in velocità
+    this.lastDv = [0, 0];
+
     // Moto
     this.lean = 0; // rad, + = piegata a destra
     this.fallen = false;
@@ -207,8 +214,11 @@ class CarPhysics {
     if (!this.assists.manual && this.gear > 0 && this.shiftTimer === 0) {
       if (this.rpmInGear(this.gear, kmh) > this.upshiftRpm && this.gear < this.gearTopKmh.length) {
         this.shiftUp();
-      } else if (this.gear > 1 && this.rpmInGear(this.gear, kmh) < this.downshiftRpm) {
+      } else if (this.gear > 1 && this.rpmInGear(this.gear, kmh) < this.downshiftRpm && Math.abs(this.ay) < 4) {
+        // in curva il cambio automatico non scala (non scompone l'auto)
         if (this.rpmInGear(this.gear - 1, kmh) < this.upshiftRpm - 600) this.shiftDown();
+      } else if (this.gear > 1 && throttle > 0.95 && this.rpmInGear(this.gear, kmh) < 3200 && this.rpmInGear(this.gear - 1, kmh) < this.upshiftRpm - 300) {
+        this.shiftDown(); // kick-down: gas a fondo, una marcia in meno
       }
     }
 
@@ -310,10 +320,14 @@ class CarPhysics {
       (this.wheelDamage[1] - this.wheelDamage[0]) * 0.05 +
       (this.punctured[1] || this.punctured[3] ? 0.015 : 0) -
       (this.punctured[0] || this.punctured[2] ? 0.015 : 0);
-    const maxSteer = this.maxSteerAngle * (1 - 0.25 * Math.min(1, frontDmg));
+    // a velocità alta la sterzata massima cala (come un servosterzo vero)
+    const speedK = 1 - 0.45 * Math.min(1, Math.abs(this.u) / 40);
+    const maxSteer = this.maxSteerAngle * (1 - 0.25 * Math.min(1, frontDmg)) * speedK;
     this.steerTarget = input.steer * maxSteer + pull * Math.min(1, Math.abs(this.u) / 8);
     const steerDiff = this.steerTarget - this.steer;
-    const maxStep = (this.steerSpeed / Math.sqrt(this.yawInertia)) * dt;
+    // lasciato lo sterzo, il volante torna al centro più svelto; in retro è più lento
+    const centering = Math.abs(input.steer) < 0.05 ? 1.8 : 1;
+    const maxStep = ((this.steerSpeed * centering * (this.gear === 0 ? 0.7 : 1)) / Math.sqrt(this.yawInertia)) * dt;
     this.steer += Math.max(-maxStep, Math.min(maxStep, steerDiff));
 
     this.handbrake = !!input.handbrake;
@@ -323,7 +337,10 @@ class CarPhysics {
 
     // Aderenza della strada: superficie, acqua sotto le gomme, salto
     if (this.bumpTimer > 0) this.bumpTimer -= dt;
-    let grip = this.surfaceGrip * (1 - 0.75 * this.aquaplane) * (this.bumpTimer > 0 ? 0.6 : 1);
+    // gomme: si scaldano guidando (circa mezzo minuto), si raffreddano da ferme
+    this.tireTemp = Math.max(0.6, Math.min(1, this.tireTemp + (absU > 3 ? 0.013 : -0.004) * dt));
+    const aero = 1 + this.downforce * 0.25 * Math.min(1, (absU / 60) * (absU / 60));
+    let grip = this.surfaceGrip * (1 - 0.75 * this.aquaplane) * (this.bumpTimer > 0 ? 0.6 : 1) * (0.9 + 0.1 * this.tireTemp) * aero;
     const punctures = this.punctured.filter(Boolean).length;
     grip *= 1 - 0.12 * punctures;
 
@@ -478,7 +495,7 @@ class CarPhysics {
     // motore a gas rilasciato, attrito delle gomme che tengono la curva,
     // freno di servizio (4 ruote) e freno a mano (solo posteriore: circa il
     // 42% del peso su ruote bloccate che strisciano, ~0,35 g).
-    let brakeForce = this.rollingResistance + this.surfaceRoll * (1 - 0.6 * this.offroad) + punctures * 0.04 * this.mass * G;
+    let brakeForce = this.rollingResistance * (1 + Math.abs(this.u) / 45) + this.surfaceRoll * (1 - 0.6 * this.offroad) + punctures * 0.04 * this.mass * G;
     // Freno motore: più forte nelle marce basse e ad alti giri
     if (Math.abs(input.throttle) < 0.02 && this.engineOn) {
       const rpmN = clamp((this.rpm - this.idleRpm) / (this.maxRpm - this.idleRpm), 0, 1);
@@ -488,7 +505,10 @@ class CarPhysics {
     const latAccel = Math.min(Math.abs(this.u * this.r), this.tireMu * G * grip * this.corneringGrip);
     brakeForce += this.corneringDrag * (1 - 0.7 * d) * this.mass * latAccel;
     // Ruote bloccate strisciano: frenano un po' meno di quelle che girano
-    brakeForce += input.brake * this.maxBrakeForce * Math.min(1, grip + 0.1) * (this.wheelsLocked ? 0.85 : 1);
+    // freni caldi dopo frenate lunghe e forti: frenano meno (si raffreddano piano)
+    this.brakeTemp = Math.max(0, Math.min(1, this.brakeTemp + input.brake * Math.abs(this.u) * 0.0025 * dt - 0.04 * dt));
+    const fade = 1 - 0.35 * Math.max(0, this.brakeTemp - 0.6) / 0.4;
+    brakeForce += input.brake * this.maxBrakeForce * Math.min(1, grip + 0.1) * (this.wheelsLocked ? 0.85 : 1) * fade;
     // Freno a mano: posteriore bloccato. In derapata frena meno (la coda
     // scivola di lato), da dritto frena sulle ruote posteriori (~0,35 g).
     if (this.handbrake) {
@@ -821,6 +841,8 @@ class CarPhysics {
       if (this.isBike && felt > 4) this.fall();
     }
 
+    const before = this.worldVelocity();
+    this.lastDv = [worldVx - before[0], worldVy - before[1]];
     // Torna al riferimento auto
     this.setWorldVelocity(worldVx, worldVy);
     this.collisionCooldown = 0.12;
@@ -837,6 +859,14 @@ class CarPhysics {
   // ruota più vicina se l'urto è forte.
   setImpactPoint(x, y) {
     this.lastImpactPoint = [x, y];
+    // urto lontano dal centro: l'auto gira (come una spinta su uno spigolo)
+    const lx = x - this.x;
+    const ly = y - this.y;
+    const [dvx, dvy] = this.lastDv;
+    const cross = lx * dvy - ly * dvx; // + = antiorario nel mondo
+    const k = this.halfLength * this.halfLength * 0.9 + 0.5;
+    this.r = Math.max(-3, Math.min(3, this.r - (cross / k) * 0.6));
+    this.lastDv = [0, 0];
   }
 
   // Ruota più vicina a un punto del mondo (0..3).

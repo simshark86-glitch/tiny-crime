@@ -8,7 +8,7 @@
   const CAR_MODELS = {
     utilitaria: {
       name: "Utilitaria",
-      measured: { vmaxKmh: 218, zeroTo100S: 6.6 }, // misurati nel gioco
+      measured: { vmaxKmh: 212, zeroTo100S: 6.8 }, // misurati nel gioco
       body: {
         style: "berlina",
         L: 4.0,
@@ -39,7 +39,7 @@
     },
     sportiva: {
       name: "Sportiva",
-      measured: { vmaxKmh: 278, zeroTo100S: 5.6 },
+      measured: { vmaxKmh: 269, zeroTo100S: 5.8 },
       body: {
         style: "coupe",
         L: 4.4,
@@ -65,12 +65,13 @@
         wheelbase: 2.84,
         cgHeight: 0.46,
         yawInertia: 0.75, // nervosa
+        downforce: 1, // alettone: più aderenza in velocità
       },
       color: "#f2b705",
     },
     furgone: {
       name: "Furgone",
-      measured: { vmaxKmh: 174, zeroTo100S: 10.5 },
+      measured: { vmaxKmh: 175, zeroTo100S: 10.7 },
       body: {
         style: "furgone",
         L: 4.9,
@@ -102,7 +103,7 @@
     },
     fuoristrada: {
       name: "Fuoristrada 4x4",
-      measured: { vmaxKmh: 185, zeroTo100S: 9.3 }, // misurati nel gioco
+      measured: { vmaxKmh: 185, zeroTo100S: 9.4 }, // misurati nel gioco
       body: {
         style: "suv",
         L: 4.5,
@@ -136,7 +137,7 @@
     },
     moto: {
       name: "Moto",
-      measured: { vmaxKmh: 238, zeroTo100S: 3.6 },
+      measured: { vmaxKmh: 235, zeroTo100S: 3.9 },
       body: {
         style: "moto",
         L: 2.1,
@@ -206,6 +207,7 @@
     car.drivetrain = p.drivetrain || "rwd";
     car.offroad = p.offroad || 0;
     car.isBike = !!p.isBike;
+    car.downforce = p.downforce || 0;
     if (!car.isBike) {
       car.fallen = false;
       car.lean = 0;
