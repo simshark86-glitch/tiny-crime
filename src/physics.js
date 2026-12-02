@@ -178,6 +178,22 @@ class CarPhysics {
     this.tcActive = false; // controllo di trazione che sta lavorando
     this.liftOffTimer = 0; // s di sovrasterzo da rilascio
     this.prevThrottle = 0;
+
+    // 0.8.0 — motore, usura, assetto e fondo (tutti facoltativi per chi legge)
+    this.throttleLag = 0.08; // s di risposta dell'acceleratore (diesel e turbo più lenti)
+    this.throttleEff = 0; // acceleratore "sentito" dal motore, con il ritardo
+    this.engineInertia = 1; // >1 volano pesante (sale e scende di giri piano)
+    this.engineTemp = 0; // 0 motore freddo … 1 in temperatura (minimo più alto da freddo)
+    this.hillHold = 0; // s di partenza assistita in salita ancora attivi
+    this.loadSlope = 0; // componente della pendenza "sentita" dalle sospensioni (m/s²)
+    this.launchPrep = false; // fermi col freno a mano e gas: giri liberi, frizione aperta
+    this.launchTimer = 0; // s di partenza "a frizione lasciata" dopo il freno a mano
+    this.tireWear = 0; // 0..1 usura delle gomme (strisciando si consumano)
+    this.brakeWear = 0; // 0..1 usura delle pastiglie
+    this.roughness = 0; // 0..1 vibrazione del fondo (pavé, sterrato, ruote storte)
+    this.pitch = 0; // rad, beccheggio della cassa (+ = muso su, in accelerazione)
+    this.bodyRoll = 0; // rad, rollio della cassa (+ = lato destro più basso)
+    this.surfaceWet = 0; // 0..1 quanto il fondo è bagnato (stimato dall'aderenza)
   }
 
   // Forza alle ruote di una marcia: rapporto più corto = più spinta.
@@ -215,38 +231,77 @@ class CarPhysics {
   // Marcia e giri; restituisce la forza motrice (N) prima del limite di trazione.
   updateDrivetrain(dt, input) {
     const kmh = Math.abs(this.u) * 3.6;
-    const throttle = this.engineOn ? input.throttle : 0;
+    // comando del pilota (per marce e retro) e acceleratore "sentito" dal
+    // motore: la farfalla e il turbo rispondono con un piccolo ritardo, più
+    // lungo sul furgone diesel, quasi nullo sulla moto. Al rilascio è più svelto.
+    const cmd = this.engineOn ? input.throttle : 0;
+    if (!Number.isFinite(this.throttleEff)) this.throttleEff = 0;
+    const lag = Math.max(0.01, this.throttleLag || 0.08);
+    const rising = Math.abs(cmd) > Math.abs(this.throttleEff) && Math.sign(cmd) !== -Math.sign(this.throttleEff);
+    this.throttleEff += (cmd - this.throttleEff) * Math.min(1, ((rising ? 1 : 2.5) / lag) * dt);
+    if (Math.abs(this.throttleEff - cmd) < 0.002) this.throttleEff = cmd;
+    const throttle = this.throttleEff;
     if (this.shiftTimer > 0) this.shiftTimer = Math.max(0, this.shiftTimer - dt);
 
     // Retromarcia: si inserisce da fermi tenendo il freno/retro
-    if (throttle < 0 && this.u < 0.5) {
+    if (cmd < 0 && this.u < 0.5) {
       this.gear = 0;
-    } else if (this.gear === 0 && (throttle > 0 || this.u > 0.5)) {
+    } else if (this.gear === 0 && (cmd > 0 || this.u > 0.5)) {
       this.gear = 1;
     }
 
+    // Cambio automatico che sente la pendenza: in salita col gas tiene la
+    // marcia più a lungo e scala prima (non si "siede"); in discesa senza gas
+    // o frenando tiene la marcia bassa per avere freno motore.
+    const grade = Number.isFinite(this.grade) ? this.grade : 0;
+    const climb = grade > 0.04 && cmd > 0.4;
+    const descend = grade < -0.04 && (input.brake > 0.1 || cmd < 0.05);
+    const upRpm = climb ? Math.min(this.maxRpm - 250, this.upshiftRpm + 400) : descend ? this.maxRpm - 200 : this.upshiftRpm;
+    const downRpm = climb ? this.downshiftRpm + 700 : descend && input.brake > 0.1 ? this.downshiftRpm + 900 : this.downshiftRpm;
     if (!this.assists.manual && this.gear > 0 && this.shiftTimer === 0) {
-      if (this.rpmInGear(this.gear, kmh) > this.upshiftRpm && this.gear < this.gearTopKmh.length) {
+      if (this.rpmInGear(this.gear, kmh) > upRpm && this.gear < this.gearTopKmh.length) {
         this.shiftUp();
-      } else if (this.gear > 1 && this.rpmInGear(this.gear, kmh) < this.downshiftRpm && Math.abs(this.ay) < 4) {
+      } else if (this.gear > 1 && this.rpmInGear(this.gear, kmh) < downRpm && Math.abs(this.ay) < 4) {
         // in curva il cambio automatico non scala (non scompone l'auto)
         if (this.rpmInGear(this.gear - 1, kmh) < this.upshiftRpm - 600) this.shiftDown();
-      } else if (this.gear > 1 && throttle > 0.95 && this.rpmInGear(this.gear, kmh) < 3200 && this.rpmInGear(this.gear - 1, kmh) < this.upshiftRpm - 300) {
+      } else if (this.gear > 1 && cmd > 0.95 && this.rpmInGear(this.gear, kmh) < 3200 && this.rpmInGear(this.gear - 1, kmh) < this.upshiftRpm - 300) {
         this.shiftDown(); // kick-down: gas a fondo, una marcia in meno
       }
     }
 
+    // Partenza col freno a mano: da fermi, freno a mano (o freno) e gas, la
+    // frizione resta aperta e il motore sale di giri libero; lasciato il
+    // freno a mano si parte "a frizione lasciata" da quei giri.
+    const prep = this.gear >= 1 && kmh < 2 && cmd > 0.1 && (this.handbrake || input.brake > 0.3);
+    if (this.launchPrep && !prep && cmd > 0.5 && kmh < 5) this.launchTimer = 0.6;
+    this.launchPrep = prep;
+    if (this.launchTimer > 0) this.launchTimer = Math.max(0, this.launchTimer - dt);
+    if (prep) this.clutch = 0;
+
+    // Motore che si scalda: da freddo il minimo è più alto (circa un minuto
+    // e mezzo, più svelto tirando le marce)
+    if (this.engineOn && this.engineTemp < 1) this.engineTemp = Math.min(1, this.engineTemp + (1 + Math.abs(throttle)) * dt / 150);
+    if (!Number.isFinite(this.engineTemp)) this.engineTemp = 1;
+    const idle = this.idleRpm + 350 * (1 - this.engineTemp);
+
     // Giri: dalle ruote, con la frizione che slitta in partenza
     const absThrottle = Math.abs(throttle);
-    let target = Math.max(this.rpmInGear(this.gear, kmh), this.idleRpm);
+    let target = Math.max(this.rpmInGear(this.gear, kmh), idle);
     if (this.gear <= 1 && kmh < 18) {
       const k = kmh / 18;
-      target = Math.max(target, (this.idleRpm + absThrottle * 2400) * (1 - k) + target * k);
+      target = Math.max(target, (idle + absThrottle * 2400) * (1 - k) + target * k);
     }
     target += this.wheelSpin * 1800 + this.drift * absThrottle * 900;
+    // frizione aperta (fermi, in partenza): il motore gira libero col gas
+    const free = prep || (this.clutch < 0.3 && kmh < 2);
+    if (free) target = idle + absThrottle * (0.72 * this.maxRpm - idle);
     target = Math.min(target, this.maxRpm + 150);
     if (!this.engineOn) target = 0;
-    const rate = target > this.rpm ? 10 : 7;
+    // Inerzia del motore: un volano leggero sale e scende di giri svelto
+    // (sportiva, moto), uno pesante è più pigro (furgone); senza carico
+    // sale più in fretta, e senza gas scende più piano (il volano gira ancora).
+    const inertia = Math.max(0.3, this.engineInertia || 1);
+    const rate = (target > this.rpm ? (free ? 14 : 10) : free ? 5 : 7) / inertia;
     this.rpm += (target - this.rpm) * Math.min(1, rate * dt);
 
     // Limitatore a impulsi: toccato il regime massimo taglia per 60 ms, poi
@@ -264,14 +319,17 @@ class CarPhysics {
 
     // Frizione: da fermi si innesta in circa due decimi (partenza morbida,
     // senza strappo); in marcia è sempre innestata.
-    if (this.gear <= 1 && kmh < 12) {
-      if (absThrottle > 0.05) this.clutch = Math.min(1, this.clutch + 5.5 * dt);
+    // (dopo la partenza col freno a mano la frizione si chiude più in fretta)
+    if (prep) {
+      this.clutch = 0;
+    } else if (this.gear <= 1 && kmh < 12) {
+      if (absThrottle > 0.05) this.clutch = Math.min(1, this.clutch + (this.launchTimer > 0 ? 8 : 5.5) * dt);
       else if (kmh < 1) this.clutch = Math.max(0, this.clutch - 8 * dt);
     } else {
       this.clutch = 1;
     }
 
-    if (this.shiftTimer > 0 || this.limiter) return 0;
+    if (prep || this.shiftTimer > 0 || this.limiter) return 0;
     return throttle * this.maxEngineForce * this.torqueAt(this.rpm) * this.gearForceFactor(this.gear) * this.powerFactor * (0.4 + 0.6 * this.clutch);
   }
 
@@ -308,9 +366,24 @@ class CarPhysics {
     this.loadAy += (this.tireLatAcc - this.loadAy) * rate;
     if (!Number.isFinite(this.loadAx)) this.loadAx = 0;
     if (!Number.isFinite(this.loadAy)) this.loadAy = 0;
+    // 0.8.0 — Pendenza: in salita le gomme spingono anche contro il peso e il
+    // carico va dietro (la trazione posteriore si arrampica meglio); in
+    // discesa frenando si carica ancora di più l'avantreno.
+    const slope = Number.isFinite(this.slopeAcc) ? this.slopeAcc : 0;
+    this.loadSlope += (slope - this.loadSlope) * rate;
+    if (!Number.isFinite(this.loadSlope)) this.loadSlope = 0;
+    const longAcc = this.loadAx - this.loadSlope;
     const aero = this.aeroLoad;
-    const front = (m * G * this.b) / L - (m * this.loadAx * h) / L + aero * 0.45;
-    const rear = (m * G * this.a) / L + (m * this.loadAx * h) / L + aero * 0.55;
+    const front = (m * G * this.b) / L - (m * longAcc * h) / L + aero * 0.45;
+    const rear = (m * G * this.a) / L + (m * longAcc * h) / L + aero * 0.55;
+    // Assetto della cassa (solo da leggere: modello 3D, camera): si siede
+    // dietro accelerando, affonda davanti frenando e si inclina in curva;
+    // molle e barre rigide la tengono più piatta, il baricentro alto la fa
+    // inclinare di più. La moto non rolla: si piega.
+    const soft = 1.4 - 0.8 * this.setup.springs;
+    const hK = h / 0.55;
+    this.pitch = clamp(longAcc * 0.0045 * soft * hK, -0.07, 0.07);
+    this.bodyRoll = this.isBike ? 0 : clamp(-this.loadAy * 0.006 * (soft - 0.3 * (this.setup.arb - 0.5)) * hK, -0.09, 0.09);
     // + = verso sinistra (curva a destra); la moto si piega e non trasferisce
     const latTotal = this.isBike ? 0 : (m * this.loadAy * h) / t;
     const fShare = 0.5 + 0.25 * (this.setup.arb - 0.5) * 2;
@@ -328,10 +401,19 @@ class CarPhysics {
 
   // Quota del grip laterale massimo in funzione dell'angolo di deriva:
   // sale fino a ~7°, poi cala verso l'82% (gomma che scivola).
+  //
+  // 0.8.0: la curva dipende dal fondo. Su prato e sterrato la gomma "ara" il
+  // terreno smosso: il picco arriva più tardi e dopo cala poco (derapate
+  // lunghe e controllabili, da rally); sul ghiaccio oltre il picco crolla.
   gripCurve(slipAbs) {
-    const peak = 0.12;
+    const name = this.surfaceName;
+    const loose = name === "prato" || name === "sterrato";
+    const ice = name === "ghiaccio";
+    const peak = loose ? 0.17 : 0.12;
     if (slipAbs <= peak) return 1;
-    return 0.82 + 0.18 * Math.exp(-(slipAbs - peak) / 0.15);
+    const floor = loose ? 0.9 : ice ? 0.72 : 0.82;
+    const fall = loose ? 0.25 : ice ? 0.1 : 0.15;
+    return floor + (1 - floor) * Math.exp(-(slipAbs - peak) / fall);
   }
 
   // input: { throttle: 0..1, brake: 0..1, steer: -1..1, handbrake: bool }
@@ -351,8 +433,12 @@ class CarPhysics {
     // Anche gli stati "secondari" (imbardata, sterzo, cassa, moto) non
     // devono mai portarsi dietro un NaN: tornano a riposo.
     if (!Number.isFinite(this.theta)) this.theta = this.safe && Number.isFinite(this.safe.theta) ? this.safe.theta : 0;
-    for (const k of ["r", "steer", "lean", "roll", "rollRate", "heave", "heaveVel", "ax", "ay", "tireLatAcc", "wheelie", "wheelieRate", "drift", "wheelSpin"]) {
+    for (const k of ["r", "steer", "lean", "roll", "rollRate", "heave", "heaveVel", "ax", "ay", "tireLatAcc", "wheelie", "wheelieRate", "drift", "wheelSpin", "throttleEff", "pitch", "bodyRoll", "loadSlope", "hillHold", "launchTimer", "surfaceWet", "roughness"]) {
       if (!Number.isFinite(this[k])) this[k] = 0;
+    }
+    for (const k of ["tireWear", "brakeWear"]) {
+      if (!Number.isFinite(this[k])) this[k] = 0;
+      this[k] = clamp(this[k], 0, 1);
     }
     if (!Number.isFinite(this.rpm)) this.rpm = this.idleRpm;
     if (!Number.isFinite(this.tireTemp)) this.tireTemp = 0.6;
@@ -382,8 +468,14 @@ class CarPhysics {
     this.steerTarget = input.steer * maxSteer + pull * Math.min(1, Math.abs(this.u) / 8);
     const steerDiff = this.steerTarget - this.steer;
     // lasciato lo sterzo, il volante torna al centro più svelto; in retro è più lento
-    const centering = Math.abs(input.steer) < 0.05 ? 1.8 : 1;
-    const maxStep = ((this.steerSpeed * centering * (this.gear === 0 ? 0.7 : 1)) / Math.sqrt(this.yawInertia)) * dt;
+    // 0.8.0: il ritorno al centro viene dalle gomme (coppia di
+    // autoallineamento): forte in velocità, debole da quasi fermi. In
+    // manovra (sotto i 15 km/h) il servosterzo è leggero e il volante gira
+    // più svelto, così si parcheggia senza fatica.
+    const spdAbs = Math.abs(this.u);
+    const centering = Math.abs(input.steer) < 0.05 ? 1.1 + 0.8 * Math.min(1, spdAbs / 12) : 1;
+    const parking = 1 + 0.6 * clamp(1 - spdAbs / 4, 0, 1);
+    const maxStep = ((this.steerSpeed * centering * parking * (this.gear === 0 ? 0.7 : 1)) / Math.sqrt(this.yawInertia)) * dt;
     this.steer += Math.max(-maxStep, Math.min(maxStep, steerDiff));
 
     this.handbrake = !!input.handbrake;
@@ -401,6 +493,27 @@ class CarPhysics {
     this.surfaceRollEff += (this.surfaceRoll - this.surfaceRollEff) * surfK;
     if (!Number.isFinite(this.surfaceGripEff)) this.surfaceGripEff = 1;
     if (!Number.isFinite(this.surfaceRollEff)) this.surfaceRollEff = 0;
+    // 0.8.0 — Fondo bagnato: il gioco abbassa l'aderenza della superficie
+    // quando piove; dal confronto con quella da asciutto si capisce quanto
+    // è bagnato. Su prato e sterrato bagnati si scivola sul fango: si perde
+    // ancora un po' di aderenza (il 4x4 molto meno) e si affonda di più.
+    const name = this.surfaceName;
+    const loose = name === "prato" || name === "sterrato";
+    let dryGrip = name === "prato" ? 0.55 : name === "sterrato" ? 0.7 : name === "pavé" ? 0.9 : 1;
+    if (this.offroad && loose) dryGrip = 1 - (1 - dryGrip) * 0.35;
+    const wetNow = name === "ghiaccio" ? 0 : clamp((1 - this.surfaceGrip / dryGrip) / 0.2, 0, 1);
+    this.surfaceWet += ((Number.isFinite(wetNow) ? wetNow : 0) - this.surfaceWet) * Math.min(1, dt / 0.5);
+    const mud = loose ? this.surfaceWet * (1 - 0.6 * this.offroad) : 0;
+    // Vibrazione del fondo (si legge per suoni e camera; muove un poco la
+    // cassa): pavé, sterrato e prato vibrano più dell'asfalto, e così una
+    // ruota storta o forata.
+    const roughBase = name === "pavé" ? 0.45 : name === "sterrato" ? 0.6 : name === "prato" ? 0.5 : name === "ghiaccio" ? 0.04 : 0.08;
+    const dmgSum = this.wheelDamage[0] + this.wheelDamage[1] + this.wheelDamage[2] + this.wheelDamage[3];
+    const nPunct = this.punctured.filter(Boolean).length;
+    this.roughness = clamp(roughBase * Math.min(1, absU / 20) + (dmgSum * 0.15 + nPunct * 0.2) * Math.min(1, absU / 15), 0, 1);
+    if (this.roughness > 0.05 && absU > 1) {
+      this.heaveVel += (Math.random() - 0.5) * this.roughness * 30 * dt;
+    }
     // Gomme: si scaldano guidando (circa mezzo minuto) fino alla temperatura
     // giusta; oltre si scaldano solo strisciando (derapate, pattinamenti,
     // ruote bloccate) e lì si surriscaldano e tengono meno. L'aria le
@@ -413,11 +526,17 @@ class CarPhysics {
     tt += slideHeat * dt;
     this.tireTemp = clamp(tt, 0.6, 1.3);
     const tempGrip = this.tireTemp <= 1 ? 0.9 + 0.1 * this.tireTemp : 1 - 0.25 * (this.tireTemp - 1);
+    // 0.8.0 — Usura delle gomme: strisciando (derapate, pattinamenti, ruote
+    // bloccate) si consumano in qualche minuto di guida cattiva; guidando
+    // pulito molto più piano. Consumate del tutto tengono l'8% in meno.
+    // Si rimettono nuove con la riparazione completa.
+    this.tireWear = Math.min(1, this.tireWear + (slideHeat * 0.035 + absU * 1.5e-6) * dt);
+    const wearGrip = 1 - 0.08 * this.tireWear;
     // Deportanza (sportiva): in N sulle ruote, 25% del peso a 216 km/h
     const aeroK = this.downforce * Math.min(1, (absU / 60) * (absU / 60));
     this.aeroLoad = aeroK * 0.25 * this.mass * G;
     const aero = 1 + aeroK * 0.25;
-    let grip = this.surfaceGripEff * (1 - 0.75 * this.aquaplane) * (this.bumpTimer > 0 ? 0.6 : 1) * tempGrip * aero;
+    let grip = this.surfaceGripEff * (1 - 0.75 * this.aquaplane) * (this.bumpTimer > 0 ? 0.6 : 1) * tempGrip * aero * wearGrip * (1 - 0.15 * mud);
     const punctures = this.punctured.filter(Boolean).length;
     grip *= 1 - 0.12 * punctures;
 
@@ -583,6 +702,14 @@ class CarPhysics {
     const uBefore = this.u;
     let drive = this.updateDrivetrain(dt, input);
     if (input.throttle < 0 && this.u < -this.maxReverseSpeed) drive = 0; // la retro ha un limite
+    // 0.8.0 — In retro la spinta cala nell'ultimo metro al secondo prima del
+    // limite (come un motore che arriva in fondo alla retromarcia), invece
+    // di accendersi e spegnersi sul limite.
+    if (drive < 0) {
+      const band = Math.min(1.2, this.maxReverseSpeed * 0.4);
+      const over = -this.u - (this.maxReverseSpeed - band);
+      if (over > 0) drive *= clamp(1 - over / band, 0, 1);
+    }
     // Moto e anti-impennata: con il controllo di trazione la spinta resta
     // sotto quella che solleverebbe la ruota davanti (a ≈ g·b/h).
     if (this.isBike && this.assists.traction && drive > 0) {
@@ -600,7 +727,15 @@ class CarPhysics {
     else if (this.drivetrain === "awd") driven = (1 - lsd) * 2 * (Math.min(L[0], L[1]) + Math.min(L[2], L[3])) * 0.85 + lsd * (L[0] + L[1] + L[2] + L[3]);
     else driven = (1 - lsd) * 2 * Math.min(L[2], L[3]) + lsd * (L[2] + L[3]);
     // (la deportanza è già nel carico delle ruote: qui non si conta due volte)
-    const tractionLimit = this.tireMu * (grip / aero) * driven * 1.1;
+    let tractionLimit = this.tireMu * (grip / aero) * driven * 1.1;
+    // 0.8.0 — Cerchio d'aderenza: una gomma che sta già tenendo la curva al
+    // limite ha meno presa da dare alla spinta (dolce: al massimo la metà).
+    // Sulla moto conta la piega: tutta inclinata, il gas fa scivolare dietro.
+    if (this.isBike) tractionLimit *= 1 - 0.35 * clamp((Math.abs(this.lean) - 0.3) / 0.6, 0, 1);
+    else tractionLimit *= 1 - 0.4 * clamp((this.gripUse - 0.65) / 0.35, 0, 1);
+    // Partenza "a frizione lasciata" senza controllo di trazione: le ruote
+    // motrici pattinano e fumano per qualche decimo
+    if (this.launchTimer > 0 && !this.assists.traction && drive > 0) tractionLimit *= 0.7;
     this.tcActive = false;
     if (Math.abs(drive) > tractionLimit) {
       if (this.assists.traction) {
@@ -624,7 +759,14 @@ class CarPhysics {
     this.u += (fx / this.mass) * dt;
     // Pendenza: in salita si rallenta, in discesa si prende velocità. Da fermi
     // col freno (o il freno a mano) l'auto resta dove è.
-    if (this.slopeAcc && !(Math.abs(this.u) < 0.3 && (input.brake > 0.1 || this.handbrake))) {
+    // 0.8.0 — Partenza in salita assistita: lasciato il freno da fermi in
+    // pendenza (oltre il 3%), i freni tengono ancora per 0,8 s, il tempo di
+    // passare al gas; poi, senza gas, l'auto comincia a scendere.
+    const heldNow = Math.abs(this.u) < 0.3 && (input.brake > 0.1 || this.handbrake);
+    if (heldNow && Math.abs(this.grade) > 0.03) this.hillHold = 0.8;
+    else if (this.hillHold > 0) this.hillHold = Math.abs(this.u) > 1.5 ? 0 : Math.max(0, this.hillHold - dt);
+    const hillHeld = this.hillHold > 0 && Math.abs(this.u) < 0.3;
+    if (this.slopeAcc && !heldNow && !hillHeld) {
       this.u += this.slopeAcc * dt;
     }
 
@@ -635,6 +777,9 @@ class CarPhysics {
     let brakeForce = this.rollingResistance * (1 + Math.abs(this.u) / 45) + this.surfaceRollEff * (1 - 0.6 * this.offroad) + punctures * 0.04 * this.mass * G;
     // Acqua sotto le gomme: il velo d'acqua frena (fino a ~0,08 g)
     brakeForce += clamp(this.aquaplane, 0, 1) * 0.08 * this.mass * G;
+    // 0.8.0 — Ruote storte strisciano (fino a ~0,06 g con tutte e quattro
+    // piegate); nel fango bagnato le gomme affondano e frenano di più.
+    brakeForce += dmgSum * 0.015 * this.mass * G + mud * this.surfaceRollEff * 0.4;
     // Freno motore: più forte nelle marce basse e ad alti giri. Entra in modo
     // progressivo man mano che si alza il piede (niente gradino a gas zero)
     // e si stacca da quasi fermi, quando la frizione si apre.
@@ -656,7 +801,14 @@ class CarPhysics {
     // ABS: sull'asfalto lavora quasi al limite; sul fondo scivoloso, per non
     // bloccare, deve rilasciare più spesso e frena un po' meno.
     const absEff = this.absActive ? 0.9 + 0.1 * clamp((grip - 0.4) / 0.5, 0, 1) : 1;
-    brakeForce += input.brake * this.maxBrakeForce * Math.min(1, grip + 0.1) * (this.wheelsLocked ? 0.85 : 1) * fade * absEff;
+    // 0.8.0 — Pastiglie consumate: frenano fino all'8% in meno. Si consumano
+    // con l'energia delle frenate, di più quando i freni sono caldi.
+    this.brakeWear = Math.min(1, this.brakeWear + input.brake * Math.abs(this.u) * 5e-5 * (1 + this.brakeTemp) * dt);
+    const padK = 1 - 0.08 * this.brakeWear;
+    // Moto: frenare forte in piega ruba aderenza alla curva. La frenata in
+    // piega è più dolce (come un ABS da curva) e la moto si raddrizza.
+    const bikeLeanK = this.isBike ? 1 - 0.45 * Math.sin(Math.min(1.2, Math.abs(this.lean))) : 1;
+    brakeForce += input.brake * this.maxBrakeForce * Math.min(1, grip + 0.1) * (this.wheelsLocked ? 0.85 : 1) * fade * absEff * padK * bikeLeanK;
     // Freno a mano: posteriore bloccato. In derapata frena meno (la coda
     // scivola di lato), da dritto frena sulle ruote posteriori (~0,35 g).
     if (this.handbrake) {
@@ -711,13 +863,38 @@ class CarPhysics {
 
   // Cordolo: salto della ruota, un po' di velocità persa; preso di traverso
   // può bucare la gomma o far ribaltare.
+  //
+  // 0.8.0: conta l'angolo. Salito di striscio il cordolo dà un colpo leggero
+  // e toglie poca velocità; preso di petto il colpo è pieno, la ruota davanti
+  // viene tirata verso il cordolo (volante e muso), si perde più velocità e
+  // un colpo forte storta la ruota (l'auto poi tira da un lato). La moto,
+  // presa di traverso forte, cade.
   curbHit(side, lateralSpeed) {
     const speed = Math.hypot(this.u, this.v);
-    this.bump(0.5 + Math.min(1.2, speed / 25));
-    this.u *= 0.97;
+    const lat = Number.isFinite(lateralSpeed) ? Math.max(0, lateralSpeed) : 0;
+    const sd = side > 0 ? 1 : -1;
+    const angle = speed > 0.5 ? clamp(lat / speed, 0, 1) : 0;
+    this.bump((0.4 + Math.min(1.2, speed / 25)) * (0.6 + 0.4 * Math.min(1, angle * 4)));
+    this.u *= 1 - (0.02 + 0.1 * angle);
     this.bumpTimer = Math.max(this.bumpTimer, 0.25);
+    // la ruota davanti che sale tira verso il cordolo
+    const kick = Math.min(0.25, lat * 0.04) * Math.min(1, speed / 8);
+    this.r = clamp(this.r + sd * kick, -3, 3);
+    this.steer += sd * Math.min(0.05, lat * 0.01);
+    if (lat > 4) {
+      const w = sd > 0 ? 1 : 0;
+      this.wheelDamage[w] = Math.min(1, this.wheelDamage[w] + (lat - 4) * 0.03);
+    }
     const out = { puncture: -1 };
-    if (speed * 3.6 > 45 && Math.random() < 0.35 + lateralSpeed * 0.05) {
+    if (this.isBike && lat > 6) {
+      this.fall();
+      return out;
+    }
+    // 0.8.0: si fora solo con un colpo violento di traverso (oltre 7 m/s
+    // verso il cordolo e oltre 60 km/h), e anche lì di rado (al massimo
+    // 15%). Strisciare o salire sul marciapiede guidando non fora mai.
+    const punctureChance = lat > 7 && speed * 3.6 > 60 ? Math.min(0.15, 0.05 + (lat - 7) * 0.02) : 0;
+    if (punctureChance > 0 && Math.random() < punctureChance) {
       const i = side > 0 ? (Math.random() < 0.5 ? 1 : 3) : Math.random() < 0.5 ? 0 : 2;
       if (!this.punctured[i]) {
         this.punctured[i] = true;
@@ -816,7 +993,9 @@ class CarPhysics {
     const latRef = 0.5 * wanted + 0.5 * this.tireLatAcc;
     const gripNow = this.surfaceGripEff * (1 - 0.75 * clamp(this.aquaplane, 0, 1));
     const maxLean = Math.min(0.95, Math.atan(this.tireMu * gripNow * this.corneringGrip) + 0.05);
-    const target = clamp(Math.atan2(latRef, G), -maxLean, maxLean);
+    // 0.8.0: frenando forte la moto tende a raddrizzarsi (allarga un poco)
+    const brakeUp = 1 - 0.25 * clamp(input.brake || 0, 0, 1);
+    const target = clamp(Math.atan2(latRef, G), -maxLean, maxLean) * brakeUp;
     const leanRate = 8 / (1 + speed / 40);
     this.lean += (target - this.lean) * Math.min(1, leanRate * dt);
 
@@ -843,7 +1022,11 @@ class CarPhysics {
     }
 
     const tooMuch = Math.abs(slip) > 0.32 && speed > 5;
-    const locked = this.wheelsLocked && Math.abs(this.steer) > 0.15 && speed > 6;
+    // 0.8.0: senza ABS sulla moto si blocca prima la ruota dietro (il grosso
+    // della frenata è davanti): la coda scoda un poco ma si resta in piedi;
+    // si cade solo bloccando in piega o sterzando forte.
+    if (this.wheelsLocked && speed > 6) this.r += (Math.sign(this.lean || this.v) || 1) * 0.6 * Math.min(1, speed / 20) * dt;
+    const locked = this.wheelsLocked && (Math.abs(this.lean) > 0.35 || Math.abs(this.steer) > 0.25) && speed > 6;
     if (tooMuch || locked) this.fall();
   }
 
@@ -868,12 +1051,20 @@ class CarPhysics {
     this.drift = 0;
     this.wheelSpin = 0;
     this.liftOffTimer = 0;
+    this.hillHold = 0;
+    this.launchPrep = false;
+    this.launchTimer = 0;
+    this.throttleEff = 0;
+    this.pitch = 0;
+    this.bodyRoll = 0;
   }
 
-  // Ripara tutto (respawn, officina).
+  // Ripara tutto (respawn, officina): anche gomme e pastiglie nuove.
   repairAll() {
     this.wheelDamage = [0, 0, 0, 0];
     this.punctured = [false, false, false, false];
+    this.tireWear = 0;
+    this.brakeWear = 0;
     this.rightUp();
   }
 

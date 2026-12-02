@@ -93,7 +93,26 @@
     return list;
   }
 
-  function lightBar(root, y, z, width) {
+  // Mozzo grigio a otto lati sulle ruote grandi (bus, tram): si vede girare,
+  // le ruote non sembrano più cilindri neri pieni. Gira con la ruota.
+  function hubCaps(wheels, r, w) {
+    const geo = cachedGeo("mozzo" + r3(r) + "|" + r3(w), () => new THREE.CylinderGeometry(r * 0.56, r * 0.56, w + 0.02, 8));
+    const m = mat(0x9aa0a6, { shininess: 70 });
+    for (const wh of wheels) wh.add(new THREE.Mesh(geo, m));
+  }
+
+  // Finestrini di bus e tram: di notte le luci accese dentro li rendono
+  // chiari e caldi. Un materiale per tutti (la notte è uguale per tutti).
+  let transitGlass = null;
+  function transitGlassMat() {
+    if (!transitGlass) transitGlass = new THREE.MeshPhongMaterial({ color: 0x1c2833, shininess: 120, emissive: 0xffdfa0, emissiveIntensity: 0 });
+    return transitGlass;
+  }
+
+  // Lampeggianti blu. Con glowParent anche il riflesso blu sull'asfalto
+  // attorno al mezzo, che passa da un lato all'altro col lampeggio (più
+  // forte col buio).
+  function lightBar(root, y, z, width, glowParent) {
     const blue = new THREE.MeshPhongMaterial({ color: 0x1030a0, emissive: 0x2050ff, emissiveIntensity: 0 });
     const blue2 = blue.clone();
     const a = box(width / 2 - 0.02, 0.1, 0.2, blue);
@@ -101,12 +120,29 @@
     const b = box(width / 2 - 0.02, 0.1, 0.2, blue2);
     b.position.set(width / 4, y, z);
     root.add(a, b);
+    let glow = null;
+    if (glowParent) {
+      glow = new THREE.Mesh(
+        cachedGeo("plane1", () => new THREE.PlaneGeometry(1, 1)),
+        new THREE.MeshBasicMaterial({ color: 0x2a5cff, map: glowTexRound(), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending })
+      );
+      glow.rotation.x = -Math.PI / 2;
+      glow.scale.set(6.5, 6.5, 1);
+      glow.position.y = 0.04;
+      glow.visible = false;
+      glowParent.add(glow);
+    }
     let t = 0;
-    return (dt, on) => {
+    return (dt, on, night) => {
       t += dt;
       const ph = Math.floor(t * 6) % 2;
       blue.emissiveIntensity = on && ph ? 3 : 0;
       blue2.emissiveIntensity = on && !ph ? 3 : 0;
+      if (glow) {
+        glow.visible = !!on;
+        glow.material.opacity = night ? 0.5 : 0.15;
+        glow.position.x = ph ? -0.8 : 0.8;
+      }
     };
   }
 
@@ -137,6 +173,7 @@
     root.add(glow);
     return (dt, speed, opts) => {
       const night = opts && opts.night;
+      if (transitGlass) transitGlass.emissiveIntensity = night ? 0.5 : 0;
       head.emissiveIntensity = night ? 2.5 : 0.4;
       tail.emissiveIntensity = opts && opts.braking ? 2.2 : night ? 0.9 : 0.4;
       glow.visible = !!night;
@@ -178,27 +215,51 @@
     const stripe = box(1.74, 0.12, 3.2, mat(0xf2f2f2));
     stripe.position.set(0, 0.62, 0);
     c.parts.body.add(stripe);
-    const bar = lightBar(c.parts.body, 1.52, -0.2, 1.0);
+    const bar = lightBar(c.parts.body, 1.52, -0.2, 1.0, c.root);
     sidePanels(c.parts.body, "POLIZIA", "#1b2a5e", "#ffffff", 1.76, 0.5, -0.1, 1.4, 0.2);
     const base = c.anim;
     c.anim = (dt, speed, opts) => {
       base(dt, speed, opts);
-      bar(dt, opts && opts.siren);
+      bar(dt, opts && opts.siren, opts && opts.night);
     };
     return c;
   }
 
   function ambulance() {
     const c = car("furgone", "#f7f7f5", "AMBUL");
-    const stripe = box(1.97, 0.18, 4.6, mat(0xd01818));
+    const body = c.parts.body;
+    const red = mat(0xd01818);
+    const stripe = box(1.97, 0.18, 4.6, red);
     stripe.position.set(0, 1.0, -0.1);
-    c.parts.body.add(stripe);
-    const bar = lightBar(c.parts.body, 2.27, 1.6, 1.3);
-    sidePanels(c.parts.body, "AMBULANZA", "#f7f7f5", "#d01818", 1.95, 1.5, -0.4, 2.2, 0.36);
+    body.add(stripe);
+    const bar = lightBar(body, 2.27, 1.6, 1.3, c.root);
+    sidePanels(body, "AMBULANZA", "#f7f7f5", "#d01818", 1.95, 1.5, -0.4, 2.2, 0.36);
+    // croce rossa sul tetto (si vede dall'alto) e porte dietro con i vetri
+    // e una croce per anta; misure prese dal furgone
+    const fb = window.CarModels.CAR_MODELS.furgone.body;
+    const rearZ = fb.cabinShift - (fb.L * fb.cabinLen) / 2 - 0.008;
+    const roofTop = fb.roofY - 0.04;
+    const rA = box(0.9, 0.02, 0.26, red);
+    rA.position.set(0, roofTop + 0.01, -0.8);
+    const rB = box(0.26, 0.02, 0.9, red);
+    rB.position.set(0, roofTop + 0.01, -0.8);
+    body.add(rA, rB);
+    const glassM = mat(0x1c2833, { shininess: 120 });
+    for (const sx of [1, -1]) {
+      const win = box(0.55, 0.42, 0.012, glassM);
+      win.position.set(sx * 0.45, fb.beltY + 0.66, rearZ);
+      const cA = box(0.26, 0.08, 0.012, red);
+      cA.position.set(sx * 0.45, fb.beltY + 0.18, rearZ);
+      const cB = box(0.08, 0.26, 0.012, red);
+      cB.position.set(sx * 0.45, fb.beltY + 0.18, rearZ);
+      body.add(win, cA, cB);
+    }
+    // le parti nuove si fondono con quelle già fuse (stesso materiale)
+    fuse(body, new Set([c.parts.lower, ...c.parts.detachable.map((d) => d.mesh)]));
     const base = c.anim;
     c.anim = (dt, speed, opts) => {
       base(dt, speed, opts);
-      bar(dt, opts && opts.siren);
+      bar(dt, opts && opts.siren, opts && opts.night);
     };
     return c;
   }
@@ -296,6 +357,8 @@
         c.lights.indL.emissiveIntensity = blink && left ? 2.5 : 0;
         c.lights.indR.emissiveIntensity = blink && right ? 2.5 : 0;
         if (c.lights.stop) c.lights.stop.emissiveIntensity = o.braking && !o.crashed ? 2.4 : 0;
+        // col buio gli stop accesi arrossano l'asfalto dietro
+        if (c.brakeGlow) c.brakeGlow.visible = !!o.night && !!o.braking && !o.crashed;
         if (c.sheen) c.sheen.opacity = o.night ? 0.05 : 0.2;
         // chi guida guarda verso la curva; dopo un urto si guarda intorno
         const nk = c.driver && c.driver.userData.neck;
@@ -320,6 +383,12 @@
       if (sz < 0) l.rotation.y = Math.PI;
       c.parts.body.add(l);
     }
+    // l'insegna si accende col buio
+    const base = c.anim;
+    c.anim = (dt, speed, opts) => {
+      base(dt, speed, opts);
+      sign.material.emissiveIntensity = opts && opts.night ? 1.7 : 0.4;
+    };
     return c;
   }
 
@@ -338,7 +407,7 @@
     const paint = mat(0xf0a500, { shininess: 60 });
     const body = box(W, 2.6, L, paint);
     body.position.y = 1.65;
-    const glass = box(W + 0.02, 0.9, L - 1.2, mat(0x1c2833, { shininess: 120 }));
+    const glass = box(W + 0.02, 0.9, L - 1.2, transitGlassMat()); // accesi di notte
     glass.position.set(0, 2.1, -0.2);
     const front = box(W - 0.2, 1.4, 0.05, mat(0x1c2833, { shininess: 120 }));
     front.position.set(0, 2.0, L / 2 + 0.01);
@@ -392,6 +461,7 @@
       root.add(slat);
     }
     const wheels = wheelsAt(root, [[W / 2 - 0.15, 3.8], [-W / 2 + 0.15, 3.8], [W / 2 - 0.15, -3.6], [-W / 2 + 0.15, -3.6]], 0.5, 0.35);
+    hubCaps(wheels, 0.5, 0.35);
     const lights = vehicleLights(root, W, L, 0.75);
     fuse(root, new Set(wheels));
     return {
@@ -412,7 +482,7 @@
     for (const [z, len] of [[L / 4 + 0.2, L / 2 - 0.4], [-L / 4 - 0.2, L / 2 - 0.4]]) {
       const body = box(W, 2.6, len, paint);
       body.position.set(0, 1.75, z);
-      const glass = box(W + 0.02, 1.0, len - 1, mat(0x1c2833, { shininess: 120 }));
+      const glass = box(W + 0.02, 1.0, len - 1, transitGlassMat()); // accesi di notte
       glass.position.set(0, 2.15, z);
       const skirt = box(W + 0.02, 0.35, len, mat(0x2a2a2a));
       skirt.position.set(0, 0.55, z);
@@ -458,13 +528,30 @@
     signB.rotation.y = Math.PI;
     root.add(signB);
     const wheels = wheelsAt(root, [[W / 2 - 0.2, 9], [-W / 2 + 0.2, 9], [W / 2 - 0.2, -9], [-W / 2 + 0.2, -9], [W / 2 - 0.2, 0.9], [-W / 2 + 0.2, 0.9]], 0.35, 0.2);
+    hubCaps(wheels, 0.35, 0.2);
     const lights = vehicleLights(root, W, L, 0.9);
     fuse(root, new Set(wheels));
+    // scintilla azzurra tra strisciante e filo: scatta ogni tanto in marcia
+    // (si nota soprattutto col buio)
+    const arc = new THREE.Mesh(
+      sphereGeo(0.12, 6, 4),
+      new THREE.MeshBasicMaterial({ color: 0xbfe4ff, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending })
+    );
+    arc.position.set(0, 4.24, 4.35);
+    arc.visible = false;
+    root.add(arc);
     return {
       root, length: L, width: W,
       anim(dt, speed, opts) {
         lights(dt, speed, opts);
         for (const w of wheels) w.rotation.x += (speed / 0.35) * dt;
+        const night = !!(opts && opts.night);
+        const fl = speed > 1.5 && Math.random() < (night ? 0.1 : 0.04);
+        arc.visible = fl;
+        if (fl) {
+          arc.position.x = (Math.random() - 0.5) * 1.1;
+          arc.scale.setScalar(0.5 + Math.random() * (night ? 1.2 : 0.6));
+        }
       },
     };
   }
@@ -539,7 +626,8 @@
     head.position.y = 0.12;
     neck.add(head);
     if (style === "corti" || style === "lunghi" || style === "coda") {
-      const hair = new THREE.Mesh(sphereGeo(0.135, 12, 10, Math.PI * (0.45 + Math.random() * 0.15)), hairM);
+      // frangia mai sotto gli occhi
+      const hair = new THREE.Mesh(sphereGeo(0.135, 12, 10, Math.PI * (0.45 + Math.random() * 0.1)), hairM);
       hair.position.y = 0.13;
       hair.rotation.x = -0.25;
       neck.add(hair);
@@ -571,6 +659,17 @@
       beard.position.set(0, 0.04, 0.075);
       neck.add(beard);
     }
+    // occhi e naso: la faccia non è più una palla liscia e si capisce dove
+    // guarda (a metà testa, sotto la frangia e la visiera del berretto)
+    const eyeM = mat(0x161616, { shininess: 90 });
+    for (const sx of [-1, 1]) {
+      const eye = box(0.026, 0.028, 0.014, eyeM);
+      eye.position.set(sx * 0.045, 0.115, 0.119);
+      neck.add(eye);
+    }
+    const nose = box(0.028, 0.04, 0.03, skin);
+    nose.position.set(0, 0.095, 0.128);
+    neck.add(nose);
     inner.add(neck);
     // borsa o zaino
     const extra = rider ? 1 : Math.random();
@@ -644,6 +743,13 @@
       hm.position.y = 0.14;
       neck.add(hm);
     }
+    // testa, naso, occhi e capelli: una mesh per materiale
+    fuse(neck);
+    // telefono nella mano destra: si vede solo durante una chiamata
+    const phoneMesh = box(0.05, 0.1, 0.014, mat(0x101114, { shininess: 90 }));
+    phoneMesh.position.set(0, -0.34, 0.05);
+    phoneMesh.visible = false;
+    elbows[1].add(phoneMesh);
     // ombrello (si apre con la pioggia)
     const umbrella = new THREE.Group();
     const canopy = new THREE.Mesh(
@@ -686,6 +792,7 @@
         speedS += (speed - speedS) * Math.min(1, dt * 5);
         const sp = speedS;
         umbrella.visible = !!state.rain && !state.sit && !state.cheer;
+        phoneMesh.visible = !!state.phone && !state.fall;
         // caduta: a terra, poi seduto, poi in piedi
         if (state.fall) {
           if (fallT < 0) fallT = 0;
@@ -787,6 +894,7 @@
       // al telefono (testimone che chiama)
       phone(on) {
         state.phone = on;
+        phoneMesh.visible = !!on;
         arms[1].rotation.x = on ? -0.4 : 0;
         arms[1].rotation.z = on ? -0.25 : 0;
         elbows[1].rotation.x = on ? -2.3 : -0.25;
@@ -834,6 +942,12 @@
     const wGeo = cachedGeo("ruotaBici" + R, () => new THREE.TorusGeometry(R, delivery ? 0.06 : 0.035, 6, 20));
     const spokeMat = mat(0xb8bcc2);
     const lm = bikeLightMats();
+    // In velocità i raggi spariscono e resta un disco velato: niente effetto
+    // stroboscopico delle razze che sembrano ferme o girare al contrario.
+    const blurM = mat(0x8a8f96, { transparent: true, opacity: 0.32, side: THREE.DoubleSide, depthWrite: false });
+    const blurGeo = cachedGeo("discoBici" + R, () => new THREE.CircleGeometry(R * 0.96, 16));
+    const wheelParts = [];
+    let lastFast = false;
     function wheel(z) {
       const g = new THREE.Group();
       g.position.set(0, R + 0.02, z);
@@ -845,7 +959,13 @@
         sp.rotation.x = (i * Math.PI) / (delivery ? 3 : 6);
         g.add(sp);
       }
-      return fuse(g, new Set([t]));
+      const blur = new THREE.Mesh(blurGeo, blurM);
+      blur.rotation.y = Math.PI / 2;
+      blur.visible = false;
+      g.add(blur);
+      fuse(g, new Set([t, blur]));
+      wheelParts.push({ blur, spokes: g.children.filter((ch) => ch !== t && ch !== blur) });
+      return g;
     }
     const wF = wheel(0.55);
     const wR = wheel(-0.55);
@@ -1003,6 +1123,14 @@
         fork.rotation.y = steerS;
         wF.rotation.x += (speed / R) * dt;
         wR.rotation.x += (speed / R) * dt;
+        const fast = speed > 4.5;
+        if (fast !== lastFast) {
+          lastFast = fast;
+          for (const wp of wheelParts) {
+            wp.blur.visible = fast;
+            for (const s2 of wp.spokes) s2.visible = !fast;
+          }
+        }
         // pedalata (bici) o piedi sulla pedana (motorino)
         if (!delivery) phase += (speed / 2.2) * dt * Math.PI * 2;
         crank.rotation.x = phase;
@@ -1060,16 +1188,36 @@
 
   function pigeon() {
     const root = new THREE.Group();
-    const b = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 6), mat(0x8a8f99));
+    const b = new THREE.Mesh(sphereGeo(0.12, 8, 6), mat(0x8a8f99));
     b.scale.set(1, 0.8, 1.5);
     b.position.y = 0.14;
-    const h = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), mat(0x5f6670));
+    const headM = mat(0x5f6670);
+    const h = new THREE.Mesh(sphereGeo(0.06, 8, 6), headM);
     h.position.set(0, 0.25, 0.13);
+    // becco scuro (segue la testa quando becca)
+    const beak = box(0.022, 0.018, 0.05, mat(0x3a3434));
+    beak.position.set(0, -0.008, 0.07);
+    h.add(beak);
+    // collo cangiante verde e viola, coda a ventaglio, zampe rosa
+    const collar = new THREE.Mesh(sphereGeo(0.068, 8, 6), mat(0x4f7a64, { shininess: 90, specular: 0x9a6ab0 }));
+    collar.scale.set(1, 0.85, 1);
+    collar.position.set(0, 0.2, 0.1);
+    const tail = box(0.1, 0.02, 0.16, headM);
+    tail.position.set(0, 0.15, -0.22);
+    tail.rotation.x = -0.2;
+    root.add(collar, tail);
+    const legM = mat(0xc4645a);
+    for (const sx of [-1, 1]) {
+      const leg = box(0.015, 0.06, 0.015, legM);
+      leg.position.set(sx * 0.04, 0.03, 0.02);
+      root.add(leg);
+    }
     const wingL = box(0.25, 0.02, 0.14, mat(0x7a808a));
     wingL.position.set(-0.15, 0.18, 0);
     const wingR = wingL.clone();
     wingR.position.x = 0.15;
     root.add(b, h, wingL, wingR);
+    fuse(root, new Set([wingL, wingR, h]));
     let t = Math.random() * 6;
     return {
       root,
@@ -1078,7 +1226,11 @@
         const f = flying ? Math.sin(t * 30) * 0.8 : 0;
         wingL.rotation.z = f;
         wingR.rotation.z = -f;
-        if (!flying) h.position.y = 0.25 + Math.max(0, Math.sin(t * 4)) * -0.06;
+        // a terra becca: la testa scende avanti e il becco punta in basso
+        const pk = flying ? 0 : Math.max(0, Math.sin(t * 4));
+        h.position.y = 0.25 - pk * 0.06;
+        h.position.z = 0.13 + pk * 0.04;
+        h.rotation.x = pk * 0.6;
       },
     };
   }
@@ -1110,11 +1262,25 @@
     head.position.y = 3.25;
     root.add(pole, head);
     const colors = [0xff2a1a, 0xffb000, 0x22dd55];
+    // alone attorno alla lampada accesa (molto più visibile col buio)
+    const halos = [];
     const lamps = colors.map((c, i) => {
       const m = new THREE.MeshPhongMaterial({ color: 0x222222, emissive: c, emissiveIntensity: 0 });
       const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 8), m);
       lamp.position.set(0, 3.55 - i * 0.3, 0.15);
       root.add(lamp);
+      const hm = new THREE.MeshBasicMaterial({ color: c, map: glowTexRound(), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+      const list = [];
+      for (const sz of single ? [1] : [1, -1]) {
+        const halo = new THREE.Mesh(cachedGeo("plane1", () => new THREE.PlaneGeometry(1, 1)), hm);
+        halo.scale.setScalar(0.62);
+        halo.position.set(0, 3.55 - i * 0.3, sz * 0.21);
+        if (sz < 0) halo.rotation.y = Math.PI;
+        halo.visible = false;
+        root.add(halo);
+        list.push(halo);
+      }
+      halos.push({ mat: hm, list });
       // lato opposto: si vede da entrambe le direzioni dello stesso asse
       if (!single) {
         const back = lamp.clone();
@@ -1135,6 +1301,11 @@
         lamps[0].emissiveIntensity = state === "rosso" ? on : 0;
         lamps[1].emissiveIntensity = state === "giallo" ? on : 0;
         lamps[2].emissiveIntensity = state === "verde" ? on : 0;
+        ["rosso", "giallo", "verde"].forEach((name, i) => {
+          const lit = state === name;
+          halos[i].mat.opacity = night ? 0.85 : 0.3;
+          for (const hl of halos[i].list) hl.visible = lit;
+        });
       },
     };
   }

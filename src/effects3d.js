@@ -1,7 +1,8 @@
 // ============================================================================
 // EFFETTI 3D — fumo delle gomme e del motore rotto, scintille, spruzzi
-// d'acqua, foglie e fogli che volano, detriti degli incidenti, polvere, nella
-// stessa scena dell'auto.
+// d'acqua e nebbiolina, foglie e fogli che volano, detriti degli incidenti,
+// polvere, lampi delle scintille, braci del motore in fiamme, anello di
+// polvere negli urti forti, nella stessa scena dell'auto.
 // Le particelle stanno ferme nel mondo: la scena è centrata sull'auto, quindi
 // ogni particella si ridisegna a (posizione nel mondo − posizione dell'auto).
 // Assi della scena: x = est, y = alto, z = nord (metri).
@@ -82,6 +83,56 @@
       scene.add(m);
       debris.push({ mesh: m, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0, moving: false, age: 0, used: false, rx: 0, rz: 0, bounces: 0 });
     }
+    // --- Lampo dove nascono le scintille: bagliore caldo che dura un attimo ---
+    const FLASH_MAX = 8;
+    const flashGeo = new THREE.IcosahedronGeometry(0.25, 1);
+    const flashes = [];
+    for (let i = 0; i < FLASH_MAX; i++) {
+      const m = new THREE.Mesh(flashGeo, new THREE.MeshBasicMaterial({ color: 0xffe2a0, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+      m.visible = false;
+      scene.add(m);
+      flashes.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0 });
+    }
+    // --- Nebbiolina d'acqua dietro le ruote, sul bagnato e in velocità ---
+    const MIST_MAX = 40;
+    const mistGeo = new THREE.IcosahedronGeometry(0.5, 1);
+    const mist = [];
+    for (let i = 0; i < MIST_MAX; i++) {
+      const m = new THREE.Mesh(mistGeo, new THREE.MeshLambertMaterial({ color: 0xe6edf3, transparent: true, opacity: 0, depthWrite: false }));
+      m.visible = false;
+      scene.add(m);
+      mist.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, size: 1, alpha: 0 });
+    }
+    // --- Braci: dal motore in fiamme (fumo nero e denso) salgono puntini
+    // arancioni che ondeggiano, si raffreddano e si spengono ---
+    const EMBER_MAX = 40;
+    const emberGeo = new THREE.BoxGeometry(0.035, 0.035, 0.035);
+    const emberMats = [0xffe08a, 0xffa030, 0xff5a10, 0x9a2008].map((c) => new THREE.MeshBasicMaterial({ color: c }));
+    const embers = [];
+    for (let i = 0; i < EMBER_MAX; i++) {
+      const m = new THREE.Mesh(emberGeo, emberMats[0]);
+      m.visible = false;
+      scene.add(m);
+      embers.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0, h: 0, vx: 0, vy: 0, vh: 0, ph: 0 });
+    }
+    // --- Anello di polvere che si allarga a terra negli urti forti ---
+    const RING_MAX = 6;
+    const ringGeo = new THREE.RingGeometry(0.82, 1, 28);
+    const rings = [];
+    for (let i = 0; i < RING_MAX; i++) {
+      const m = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0xd8d0c2, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
+      m.rotation.x = -Math.PI / 2;
+      m.visible = false;
+      scene.add(m);
+      rings.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0 });
+    }
+    let flashNext = 0;
+    let mistNext = 0;
+    let emberNext = 0;
+    let ringNext = 0;
+    // luminosità di un colore 0xRRGGBB (0..1)
+    const lum = (c) => (((c >> 16) & 255) * 0.3 + ((c >> 8) & 255) * 0.59 + (c & 255) * 0.11) / 255;
+
     let smokeNext = 0;
     let sparkNext = 0;
     let sprayNext = 0;
@@ -116,6 +167,21 @@
       // Sbuffo di fumo nel punto (x, y) del mondo; amount 0..1
       puff(x, y, amount, driftX, driftY, color, height) {
         smokeAt(x, y, amount, driftX, driftY, color, height);
+        // fumo nero e denso = motore in fiamme: qualche brace sale
+        if (color !== undefined && amount > 0.6 && lum(color) < 0.25 && Math.random() < 0.5) {
+          const e = embers[emberNext];
+          emberNext = (emberNext + 1) % EMBER_MAX;
+          e.life = e.max = 0.8 + Math.random() * 0.8;
+          e.wx = x + (Math.random() - 0.5) * 0.4;
+          e.wy = y + (Math.random() - 0.5) * 0.4;
+          e.h = (height || 0.25) + 0.1;
+          e.vx = (driftX || 0) * 0.3 + (Math.random() - 0.5) * 0.6;
+          e.vy = (driftY || 0) * 0.3 + (Math.random() - 0.5) * 0.6;
+          e.vh = 1.2 + Math.random() * 1.6;
+          e.ph = Math.random() * 6;
+          e.mesh.material = emberMats[0];
+          e.mesh.visible = true;
+        }
       },
       // Polvere sollevata sullo sterrato o sull'erba: bassa, larga, color
       // terra, ricade presto. amount 0..1
@@ -129,6 +195,22 @@
       },
       // Spruzzo di scintille dal punto (x, y) a mezza altezza
       sparks(x, y, count, dirX, dirY) {
+        if (count >= 4) {
+          const f = flashes[flashNext];
+          flashNext = (flashNext + 1) % FLASH_MAX;
+          f.life = f.max = 0.1 + Math.min(0.08, count * 0.003);
+          f.wx = x;
+          f.wy = y;
+          f.mesh.visible = true;
+        }
+        if (count >= 20) {
+          const r = rings[ringNext];
+          ringNext = (ringNext + 1) % RING_MAX;
+          r.life = r.max = 0.7;
+          r.wx = x;
+          r.wy = y;
+          r.mesh.visible = true;
+        }
         for (let i = 0; i < count; i++) {
           const p = sparks[sparkNext];
           sparkNext = (sparkNext + 1) % SPARK_MAX;
@@ -159,6 +241,21 @@
         p.size = 0.6 + Math.min(1.5, speed / 15);
         p.splat = 0;
         p.mesh.visible = true;
+        // sopra i 12 m/s le ruote alzano anche una nebbiolina
+        if (speed > 12 && Math.random() < 0.3) {
+          const q = mist[mistNext];
+          mistNext = (mistNext + 1) % MIST_MAX;
+          q.life = q.max = 0.7 + Math.random() * 0.4;
+          q.wx = x + (Math.random() - 0.5) * 0.3;
+          q.wy = y + (Math.random() - 0.5) * 0.3;
+          q.h = 0.25;
+          q.vx = (driftX || 0) * 0.6 + (Math.random() - 0.5) * 0.8;
+          q.vy = (driftY || 0) * 0.6 + (Math.random() - 0.5) * 0.8;
+          q.size = 0.6 + Math.min(1, speed / 30);
+          q.alpha = 0.12 * Math.min(1, (speed - 12) / 14);
+          q.mesh.material.opacity = 0;
+          q.mesh.visible = true;
+        }
       },
       // Foglia o foglio di carta che si solleva dal bordo strada
       leaf(x, y, windX, windY) {
@@ -201,6 +298,67 @@
         }
       },
       update(dt, pose) {
+        for (const f of flashes) {
+          if (f.life <= 0) continue;
+          f.life -= dt;
+          if (f.life <= 0) {
+            f.mesh.visible = false;
+            continue;
+          }
+          const k = f.life / f.max; // 1 → 0
+          f.mesh.scale.setScalar(1 + (1 - k) * 2.5);
+          f.mesh.material.opacity = 0.85 * k;
+          f.mesh.position.set(f.wx - pose.x, 0.45, f.wy - pose.y);
+        }
+        for (const r of rings) {
+          if (r.life <= 0) continue;
+          r.life -= dt;
+          if (r.life <= 0) {
+            r.mesh.visible = false;
+            continue;
+          }
+          const age = 1 - r.life / r.max;
+          const s = 0.8 + (1 - (1 - age) * (1 - age)) * 5;
+          r.mesh.scale.set(s, s, 1);
+          r.mesh.material.opacity = 0.32 * (1 - age);
+          r.mesh.position.set(r.wx - pose.x, 0.04, r.wy - pose.y);
+        }
+        for (const q of mist) {
+          if (q.life <= 0) continue;
+          q.life -= dt;
+          if (q.life <= 0) {
+            q.mesh.visible = false;
+            continue;
+          }
+          const age = 1 - q.life / q.max;
+          q.wx += q.vx * dt;
+          q.wy += q.vy * dt;
+          q.h += 0.15 * dt;
+          q.vx *= 1 - 1.2 * dt;
+          q.vy *= 1 - 1.2 * dt;
+          const s = q.size * (1 + age * 2.5);
+          q.mesh.scale.set(s, s * 0.6, s);
+          q.mesh.position.set(q.wx - pose.x, q.h, q.wy - pose.y);
+          q.mesh.material.opacity = q.alpha * Math.min(1, age / 0.15) * Math.pow(1 - age, 1.5);
+        }
+        for (const e of embers) {
+          if (e.life <= 0) continue;
+          e.life -= dt;
+          if (e.life <= 0) {
+            e.mesh.visible = false;
+            continue;
+          }
+          const k = e.life / e.max; // 1 → 0
+          e.ph += dt * 7;
+          e.vh *= 1 - 0.8 * dt; // sale frenando
+          e.wx += (e.vx + Math.sin(e.ph) * 0.35) * dt;
+          e.wy += (e.vy + Math.cos(e.ph * 0.8) * 0.35) * dt;
+          e.h += e.vh * dt;
+          e.mesh.material = emberMats[k > 0.75 ? 0 : k > 0.5 ? 1 : k > 0.25 ? 2 : 3];
+          e.mesh.scale.setScalar(0.4 + k * 0.8);
+          e.mesh.rotation.y += dt * 5;
+          e.mesh.position.set(e.wx - pose.x, e.h, e.wy - pose.y);
+        }
         for (const p of spray) {
           if (p.life <= 0) continue;
           p.life -= dt;

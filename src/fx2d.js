@@ -8,6 +8,9 @@
 //   nella nebbia, occhi che si abituano al buio della galleria, riflesso del
 //   sole che compare e sparisce piano, telemetria con il cerchio
 //   dell'aderenza (g laterali e longitudinali) e i picchi.
+// 0.8: lampi dei temporali, luci della galleria che passano sopra,
+//   riflesso del sole basso sull'asfalto bagnato, velo chiaro della foschia
+//   del mattino all'orizzonte, gocce che di notte prendono le luci della città.
 // ============================================================================
 
 (function () {
@@ -47,6 +50,20 @@
     const history = []; // telemetria: ultimi 6 s
     const gTrail = []; // punti del cerchio dell'aderenza
     const peaks = { lat: 0, lon: 0, brake: 0, kmh: 0 };
+    let tunnelPhase = 0; // luci della galleria: dove siamo tra una lampada e l'altra
+    let tunnelK = 0;
+    let hazeK = 0;
+
+    // Il mondo (world.js) per i dati facoltativi: lampo, strada bagnata, foschia.
+    function worldNum(name) {
+      const W = window.World && window.World.current;
+      if (!W) return 0;
+      try {
+        return num(W[name], 0);
+      } catch (e) {
+        return 0;
+      }
+    }
 
     function newStreak(anywhere) {
       const a = Math.random() * Math.PI * 2;
@@ -143,7 +160,10 @@
           g.beginPath();
           g.arc(px, py, d.r, 0.2 * Math.PI, 0.8 * Math.PI);
           g.stroke();
-          g.fillStyle = `rgba(255,255,255,${0.45 * a})`;
+          // di notte la goccia prende le luci della città (lampioni, fanali, insegne)
+          if (d.tone === undefined) d.tone = Math.random();
+          const hl = !info.night ? "255,255,255" : d.tone < 0.5 ? "255,205,130" : d.tone < 0.7 ? "255,120,100" : d.tone < 0.85 ? "150,210,255" : "255,255,255";
+          g.fillStyle = `rgba(${hl},${(info.night ? 0.6 : 0.45) * a})`;
           g.beginPath();
           g.arc(px - d.r * 0.3, py - d.r * 0.35, Math.max(0.6, d.r * 0.22), 0, Math.PI * 2);
           g.fill();
@@ -244,6 +264,59 @@
           }
         }
 
+        // --- Riflesso del sole sull'asfalto bagnato: una scia di luce che
+        // scende dal sole verso l'auto (solo col sole basso davanti) ---
+        const wetRoad = worldNum("roadWet");
+        if (sunK > 0.01 && info.sunScreen && wetRoad > 0.2 && info.view !== "alto" && info.view !== "elicottero") {
+          const k = sunK * Math.min(1, (wetRoad - 0.2) / 0.5);
+          const top = Math.max(0, sy + 30);
+          if (top < h) {
+            const grd = g.createLinearGradient(0, top, 0, h);
+            grd.addColorStop(0, `rgba(255,235,190,${(0.32 * k).toFixed(3)})`);
+            grd.addColorStop(0.5, `rgba(255,220,170,${(0.14 * k).toFixed(3)})`);
+            grd.addColorStop(1, "rgba(255,210,160,0)");
+            g.fillStyle = grd;
+            g.beginPath();
+            g.moveTo(sx - 18, top);
+            g.lineTo(sx + 18, top);
+            g.lineTo(sx + 140, h);
+            g.lineTo(sx - 140, h);
+            g.closePath();
+            g.fill();
+          }
+        }
+
+        // --- Foschia del mattino: velo chiaro sull'orizzonte (le cose
+        // lontane sbiadiscono, quelle vicine no) ---
+        const hazeTarget = !info.inTunnel && info.view !== "alto" && info.view !== "elicottero" && info.weather === "sereno" ? Math.min(1, worldNum("mist")) : 0;
+        hazeK += (hazeTarget - hazeK) * Math.min(1, dt * 0.5);
+        if (hazeK > 0.02) {
+          const grd = g.createLinearGradient(0, h * 0.25, 0, h * 0.7);
+          grd.addColorStop(0, "rgba(236,234,232,0)");
+          grd.addColorStop(0.45, `rgba(236,234,232,${(0.22 * hazeK).toFixed(3)})`);
+          grd.addColorStop(1, "rgba(236,234,232,0)");
+          g.fillStyle = grd;
+          g.fillRect(0, h * 0.25, w, h * 0.45);
+        }
+
+        // --- Luci della galleria: lampade ogni 12 m sopra la strada; in
+        // corsa passano sopra a ritmo (oltre 4 passaggi al secondo il ritmo
+        // si attenua: niente sfarfallio) ---
+        tunnelK += ((info.inTunnel && info.view !== "alto" && info.view !== "elicottero" ? 1 : 0) - tunnelK) * Math.min(1, dt * 3);
+        if (tunnelK > 0.02) {
+          const v = speedKmh / 3.6;
+          const rate = v / 12; // lampade al secondo
+          tunnelPhase = (tunnelPhase + rate * dt) % 1;
+          const depth = Math.max(0, 1 - Math.max(0, rate - 2) / 3); // quanto si sente il ritmo
+          const pulse = 0.65 + 0.35 * depth * Math.cos(tunnelPhase * Math.PI * 2);
+          const a = 0.16 * tunnelK * pulse;
+          const grd = g.createRadialGradient(w / 2, -h * 0.1, h * 0.05, w / 2, -h * 0.1, h * 0.75);
+          grd.addColorStop(0, `rgba(255,190,110,${a.toFixed(3)})`);
+          grd.addColorStop(1, "rgba(255,170,90,0)");
+          g.fillStyle = grd;
+          g.fillRect(0, 0, w, h * 0.65);
+        }
+
         // --- Gocce, bordi scuri e brina ---
         windshield(info, dt, w, h);
         edges(info, dt, w, h, fast);
@@ -267,6 +340,13 @@
         glareLevel = Math.max(0, glareLevel - dt * 0.8);
         const tunnelDark = info.inTunnel ? (info.night ? 0.15 : 0.25 + 0.3 * Math.max(0, 1 - tunnelTime / 2.5)) : 0;
         darkLevel += (tunnelDark - darkLevel) * Math.min(1, dt * 3);
+        // --- Lampo dei fulmini (non in galleria): tutto lo schermo si
+        // schiarisce per un attimo, di più di notte ---
+        const bolt = info.inTunnel ? 0 : Math.max(0, Math.min(1, worldNum("lightning")));
+        if (bolt > 0.01) {
+          g.fillStyle = `rgba(235,240,255,${((info.night ? 0.55 : 0.3) * bolt).toFixed(3)})`;
+          g.fillRect(0, 0, w, h);
+        }
         glare.style.background = glareLevel > darkLevel ? `rgba(255,252,240,${glareLevel.toFixed(3)})` : `rgba(0,0,0,${darkLevel.toFixed(3)})`;
       },
 

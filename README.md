@@ -6,7 +6,7 @@ Cinque mezzi (utilitaria, sportiva, furgone, fuoristrada 4x4, moto), danni,
 benzina, soldi e livelli del gioco, cartoline dei monumenti, si può scendere a
 piedi e prendere un'altra auto.
 
-Versione 0.7.4.
+Versione 0.8.0.
 
 ## Cosa serve
 
@@ -59,6 +59,8 @@ Il gioco è su <http://localhost:8732>.
 | G | cambio automatico / manuale (X su, Z giù) |
 | Q / E | frecce (insieme: quattro frecce) |
 | L | regolatore di velocità (freno o L per toglierlo) |
+| + / − | regolatore acceso: 5 km/h in più o in meno |
+| K | modalità foto (nasconde l'interfaccia) |
 | H | clacson |
 | C | cambia visuale |
 | M | mappa, ricerca e percorso GPS |

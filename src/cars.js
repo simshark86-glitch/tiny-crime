@@ -39,6 +39,9 @@
         shiftTime: 0.2,
         steerSpeed: 3.2,
         maxSteerDeg: 33,
+        // 0.8.0: risposta del motore
+        throttleLag: 0.08, // s di ritardo dell'acceleratore
+        engineInertia: 1, // volano di serie
       },
       color: "#c8161b",
     },
@@ -75,6 +78,8 @@
         steerSpeed: 3.6, // sterzo diretto
         maxSteerDeg: 31,
         downforce: 1, // alettone: più aderenza in velocità
+        throttleLag: 0.05, // farfalla pronta
+        engineInertia: 0.75, // volano leggero: sale di giri svelta
       },
       color: "#f2b705",
     },
@@ -111,6 +116,8 @@
         steerSpeed: 2.8,
         maxSteerDeg: 36, // sterza stretto per le manovre
         sideArea: 1.9, // fiancate alte: il vento lo sposta di più
+        throttleLag: 0.22, // diesel turbo: il turbo ci mette un attimo
+        engineInertia: 1.4, // volano pesante, pigro
       },
       color: "#f4f4f2",
     },
@@ -149,6 +156,8 @@
         sideArea: 1.5,
         drivetrain: "awd",
         offroad: 1, // su prato e sterrato perde molto meno
+        throttleLag: 0.15,
+        engineInertia: 1.25,
       },
       color: "#1f7a3a",
     },
@@ -186,6 +195,9 @@
         maxSteerDeg: 30,
         sideArea: 0.6,
         isBike: true,
+        throttleLag: 0.03, // comando del gas diretto
+        engineInertia: 0.6, // motore leggero, gira altissimo
+        reverseMaxKmh: 6, // niente retromarcia: si spinge coi piedi
       },
       color: "#c8161b",
     },
@@ -234,6 +246,10 @@
     car.offroad = p.offroad || 0;
     car.isBike = !!p.isBike;
     car.downforce = p.downforce || 0;
+    // 0.8.0: risposta del motore e retromarcia del mezzo
+    car.throttleLag = p.throttleLag || 0.08;
+    car.engineInertia = p.engineInertia || 1;
+    car.maxReverseSpeed = (p.reverseMaxKmh || 25) / 3.6;
     if (!car.isBike) {
       car.fallen = false;
       car.lean = 0;

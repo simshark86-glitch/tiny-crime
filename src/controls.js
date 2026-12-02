@@ -124,6 +124,16 @@
       get padConnected() {
         return pad.active;
       },
+      // Vibrazione del joystick (urti, cordoli): strength 0..1, ms durata.
+      // Solo se il joystick la supporta (vibrationActuator del browser).
+      rumble(strength, ms) {
+        const list = navigator.getGamepads ? navigator.getGamepads() : [];
+        const gp = Array.from(list || []).find((g) => g && g.connected);
+        const act = gp && gp.vibrationActuator;
+        if (!act || typeof act.playEffect !== "function") return;
+        const k = Math.max(0, Math.min(1, strength));
+        act.playEffect("dual-rumble", { duration: ms || 150, strongMagnitude: k, weakMagnitude: Math.min(1, k * 1.3) }).catch(() => {});
+      },
       shown: () => !!wrap && document.body.classList.contains("touch"),
     };
   }

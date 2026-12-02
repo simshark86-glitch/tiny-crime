@@ -3,7 +3,7 @@
 // mappa, sempre negli stessi punti (si calcolano dalla posizione):
 //   coni, bidoni e cassonetti da spingere, lampioni e cartelli che si
 //   piegano, tombini e dossi (sobbalzi), pozzanghere dopo la pioggia,
-//   autovelox, zone di velocità con record, e i posti speciali: nascondigli,
+//   zone di velocità con record, e i posti speciali: nascondigli,
 //   carrozzerie, distributori e ospedali. Distributori e ospedali veri si
 //   usano se ci sono nei dati della mappa (poi_label); altrimenti li mette
 //   il gioco. Nessun dato di questi oggetti viene dalla realtà: sono del gioco.
@@ -12,6 +12,13 @@
 //   tra loro e si rovesciano secondo il peso; idranti, parchimetri e paletti
 //   che si piegano (l'idrante butta acqua); pozzanghere che crescono,
 //   schizzano e gelano.
+// 0.8: arredo, pali, bidoni e tavolini mai nella carreggiata di un'altra
+//   strada né dentro un palazzo, e mai creati sotto gli occhi del giocatore;
+//   ringhiere dei semafori sul marciapiede (prima di traverso in mezzo alla
+//   strada); lampioni che si accendono uno alla volta al crepuscolo, aloni
+//   più ampi, riflesso allungato sul bagnato, doppio alone per i doppi.
+// 0.8: gli autovelox non ci sono più (erano messi a caso dal gioco, non
+//   corrispondevano a quelli veri): niente autovelox né multe.
 // ============================================================================
 
 (function () {
@@ -40,7 +47,6 @@
     let scanAge = Infinity;
     let wetness = 0; // quanto è bagnata la strada (resta dopo la pioggia)
     let zoneRun = null;
-    let cameraCooldown = 0;
     let lastPlaceMsg = "";
 
     function ensureScene() {
@@ -66,6 +72,7 @@
       if (!o) return;
       if (o.mesh) scene.remove(o.mesh.root);
       if (o.glow) scene.remove(o.glow.root);
+      if (o.glow2) scene.remove(o.glow2.root);
       items.delete(key);
     }
 
@@ -101,6 +108,41 @@
         }
       }
       return false;
+    }
+    // 0.8: un oggetto nuovo si mette solo se il punto è libero: non nella
+    // carreggiata di un'altra strada (vie parallele vicine, curve, rampe),
+    // non dentro un palazzo, e non davanti al giocatore entro 70 m (niente
+    // oggetti che compaiono sotto gli occhi: arriveranno quando il punto è
+    // alle spalle o lontano). `own` è la strada lungo cui si mette, `clear`
+    // il margine dal bordo delle altre carreggiate.
+    let scansDone = 0;
+    function freeSpot(x, y, own, clear, anySight) {
+      if (!isFinite(x) || !isFinite(y)) return false;
+      for (const r of world.data.roads) {
+        if (r === own || !DRIVABLE.has(r.cls) || r.structure === "tunnel") continue;
+        const hw = HALF_WIDTH[r.cls] + clear;
+        const b = r.bbox;
+        if (b && (x < b.minX - hw || x > b.maxX + hw || y < b.minY - hw || y > b.maxY + hw)) continue;
+        for (let i = 0; i < r.pts.length - 1; i++) {
+          if (window.World.distToSegment(x, y, r.pts[i][0], r.pts[i][1], r.pts[i + 1][0], r.pts[i + 1][1]) < hw) return false;
+        }
+      }
+      if (ctx.buildingsNear) {
+        for (const b of ctx.buildingsNear({ minX: x - 0.5, minY: y - 0.5, maxX: x + 0.5, maxY: y + 0.5 })) {
+          if (window.World.pointInPolygon(x, y, b.ring)) return false;
+        }
+      }
+      return anySight || !inSight(x, y);
+    }
+    function inSight(x, y) {
+      if (scansDone < 2) return false; // all'inizio della partita lo schermo è ancora al buio
+      const dx = x - car.x;
+      const dy = y - car.y;
+      if (Math.abs(dx) > 70 || Math.abs(dy) > 70) return false;
+      const d = Math.hypot(dx, dy);
+      if (d > 70) return false;
+      const f = car.getShape().fwd;
+      return dx * f[0] + dy * f[1] > -8; // davanti o di fianco (la camera sta dietro)
     }
     function nearCrossing(x, y, R) {
       for (const [cx, cy] of world.data.crossings) if (Math.abs(cx - x) < R && Math.abs(cy - y) < R) return true;
@@ -157,7 +199,7 @@
       for (const r of roads) {
         if (!DRIVABLE.has(r.cls) || r.structure === "tunnel") continue;
         const hw = HALF_WIDTH[r.cls];
-        // sui ponti niente arredo, bidoni, posti e autovelox (solo pali)
+        // sui ponti niente arredo, bidoni e posti (solo pali)
         const bridge = r.structure === "bridge";
         // marciapiedi più larghi lungo le strade importanti
         const walk = ["primary", "secondary", "trunk"].includes(r.cls) ? 0.4 : 0;
@@ -198,10 +240,12 @@
             // lampioni e cartelli sul marciapiede
             if (h < 0.2) {
               const k = `p${gx},${gy}`;
-              seen.add(k);
-              if (!items.has(k)) {
+              const px0 = x + nx * (hw + 0.7);
+              const py0 = y + ny * (hw + 0.7);
+              if (items.has(k) || freeSpot(px0, py0, r, 0.3)) seen.add(k);
+              if (seen.has(k) && !items.has(k)) {
                 const kind = h < 0.14 ? (["primary", "trunk", "secondary"].includes(r.cls) && h < 0.07 ? "lampione doppio" : "lampione") : "cartello";
-                const o = add(k, { type: "palo", kind, x: x + nx * (hw + 0.7), y: y + ny * (hw + 0.7), heading: Math.atan2(-nx, -ny), radius: 0.15, fallen: false, fallAngle: 0, fallDir: 0, mesh: M.pole(kind) });
+                const o = add(k, { type: "palo", kind, x: px0, y: py0, heading: Math.atan2(-nx, -ny), radius: 0.15, fallen: false, fallAngle: 0, fallDir: 0, mesh: M.pole(kind) });
                 o.solid = true;
               }
             }
@@ -209,8 +253,8 @@
             const h2 = hash(gx, gy, 3);
             if (h2 < 0.08 && r.cls !== "motorway" && r.cls !== "trunk" && !bridge && !nearJunction(x, y, 9)) {
               const k = `o${gx},${gy}`;
-              seen.add(k);
-              if (!items.has(k)) {
+              if (items.has(k) || items.has(`${k}c0`) || freeSpot(x + nx * (hw - 0.6), y + ny * (hw - 0.6), r, 0.2)) seen.add(k);
+              if (seen.has(k) && !items.has(k)) {
                 if (h2 < 0.045) {
                   add(k, dyn("bidone", M.bin(), 22, x + nx * (hw - 0.2), y + ny * (hw - 0.2), heading));
                 } else if (h2 < 0.06 && (r.cls === "street" || r.cls === "tertiary" || r.cls === "street_limited")) {
@@ -219,8 +263,10 @@
                   // tre coni di un cantiere a bordo strada
                   for (let c = 0; c < 3; c++) {
                     const ck = `${k}c${c}`;
-                    seen.add(ck);
-                    if (!items.has(ck)) add(ck, dyn("cono", M.cone(), 4, x + nx * (hw - 1.2) + dx * c * 1.6, y + ny * (hw - 1.2) + dy * c * 1.6, 0));
+                    const cx2 = x + nx * (hw - 1.2) + dx * c * 1.6;
+                    const cy2 = y + ny * (hw - 1.2) + dy * c * 1.6;
+                    if (items.has(ck) || freeSpot(cx2, cy2, r, 0.2)) seen.add(ck);
+                    if (seen.has(ck) && !items.has(ck)) add(ck, dyn("cono", M.cone(), 4, x + nx * (hw - 1.2) + dx * c * 1.6, y + ny * (hw - 1.2) + dy * c * 1.6, 0));
                   }
                 }
               }
@@ -236,7 +282,10 @@
               const fx2 = (off) => [x - nx * (hw + walk + off), y - ny * (hw + walk + off)]; // lato opposto ai pali
               const face = Math.atan2(nx, ny); // guarda verso la strada
               const kind7 = h7 < 0.4 ? furnitureFor(zoneAt(x, y), h7) : null;
-              const free = kind7 && (items.has(k7) || (!nearJunction(x, y, 9) && !nearCrossing(x, y, 5)));
+              // distanza dal bordo per tipo (come sotto), per controllare il punto
+              const OFF7 = { panchina: 1.8, cestino: 0.5, fioriera: 1.2, idrante: 0.4, parchimetro: 0.4, rastrelliera: 1.6, pensilina: 2.3, campane: 1.6, edicola: 3.2 };
+              const spot7 = kind7 ? fx2(OFF7[kind7] || 1) : null;
+              const free = kind7 && (items.has(k7) || (!nearJunction(x, y, 9) && !nearCrossing(x, y, 5) && freeSpot(spot7[0], spot7[1], r, 0.4 + (kind7 === "edicola" ? 1.4 : kind7 === "pensilina" || kind7 === "campane" ? 1 : 0.3))));
               if (free) seen.add(k7);
               if (free && !items.has(k7)) {
                 const street = r.cls === "street" || r.cls === "street_limited" || r.cls === "tertiary";
@@ -291,23 +340,13 @@
                 add(k, { type: "pozza", x: x + nx * (hw - 1.4), y: y + ny * (hw - 1.4), heading, w, l: w * (1.4 + hash(gx, gy, 8)), mesh: M.puddle(w, w * 1.6) });
               }
             }
-            // autovelox sulle strade principali
-            const h5 = hash(gx, gy, 10);
-            if (h5 < 0.02 && !bridge && ["primary", "secondary", "trunk", "motorway", "tertiary"].includes(r.cls) && !nearJunction(x, y, 15)) {
-              const k = `v${gx},${gy}`;
-              seen.add(k);
-              if (!items.has(k)) {
-                const o = add(k, { type: "autovelox", x: x + nx * (hw + 1.2), y: y + ny * (hw + 1.2), heading: Math.atan2(-dx, -dy), roadDir: [dx, dy], cls: r.cls, radius: 0.2, solid: true, flash: 0, mesh: M.speedCamera() });
-                o.mesh.root.userData.flash = o.mesh.flash;
-              }
-            }
             // posti speciali (rari): nascondiglio, carrozzeria, distributore, ospedale
             const h6 = hash(gx, gy, 11);
             if (h6 < 0.012 && !bridge) {
               const kind = h6 < 0.004 ? "nascondiglio" : h6 < 0.007 ? "vernice" : h6 < 0.0105 ? "benzina" : "ospedale";
               const k = `s${gx},${gy}`;
-              seen.add(k);
-              if (!items.has(k)) {
+              if (items.has(k) || freeSpot(x + nx * (hw + 3.5), y + ny * (hw + 3.5), r, 0, true)) seen.add(k);
+              if (seen.has(k) && !items.has(k)) {
                 const px = x + nx * (hw + 3.5);
                 const py = y + ny * (hw + 3.5);
                 const o = add(k, { type: "posto", kind, x: px, y: py, heading: Math.atan2(-nx, -ny), mesh: M.placeMarker(kind), name: null });
@@ -331,10 +370,11 @@
         for (const side of [-1, 1]) {
           for (const along of [-1.6, 1.6]) {
             const k = `b${Math.round(cx)},${Math.round(cy)},${side},${along}`;
-            seen.add(k);
-            if (items.has(k)) continue;
             const bx2 = cx + dir[1] * side * (hw + 0.5) + dir[0] * along;
             const by2 = cy - dir[0] * side * (hw + 0.5) + dir[1] * along;
+            if (!items.has(k) && !freeSpot(bx2, by2, road, 0.2)) continue;
+            seen.add(k);
+            if (items.has(k)) continue;
             add(k, { type: "solido", kind: "paletto", breakable: true, x: bx2, y: by2, heading: 0, radius: 0.1, solid: true, fallen: false, fallDir: 0, mesh: window.Meshes.bollard() });
           }
         }
@@ -348,7 +388,18 @@
         const road = world.nearestRoad(sx2, sy2, 10, (rr) => DRIVABLE.has(rr.cls));
         if (!road) continue;
         const dir = roadDirAt(road, sx2, sy2);
-        add(k, { type: "arredo", x: sx2 - dir[0] * 4, y: sy2 - dir[1] * 4, heading: Math.atan2(dir[1], -dir[0]) + Math.PI / 2, mesh: window.Meshes.railing(4) });
+        // 0.8: la ringhiera sta sul bordo del marciapiede, parallela alla
+        // strada, 4 m prima del semaforo (prima era sull'asse della strada,
+        // di traverso: sembrava una sbarra in mezzo alla carreggiata)
+        const sideR = hash(Math.round(sx2), Math.round(sy2), 24) < 0.5 ? 1 : -1;
+        const hwR = HALF_WIDTH[road.cls] + 0.45;
+        const rx2 = sx2 - dir[0] * 4 + dir[1] * sideR * hwR;
+        const ry2 = sy2 - dir[1] * 4 - dir[0] * sideR * hwR;
+        if (!freeSpot(rx2, ry2, road, 0.3) || !freeSpot(rx2 + dir[0] * 2, ry2 + dir[1] * 2, road, 0.3, true) || !freeSpot(rx2 - dir[0] * 2, ry2 - dir[1] * 2, road, 0.3, true)) {
+          seen.delete(k);
+          continue;
+        }
+        add(k, { type: "arredo", x: rx2, y: ry2, heading: Math.atan2(-dir[1], dir[0]), mesh: window.Meshes.railing(4) });
       }
       // tavolini all'aperto davanti a bar, caffè e ristoranti
       for (const p of world.data.pois || []) {
@@ -370,6 +421,10 @@
           const along = (t - 0.5) * 2.2;
           const tx = q[0] + (away[0] / l) * dist + (-away[1] / l) * along;
           const ty = q[1] + (away[1] / l) * dist + (away[0] / l) * along;
+          if (!freeSpot(tx, ty, road, 0.5)) {
+            seen.delete(k);
+            continue;
+          }
           add(k, dyn("tavolino", window.Meshes.cafeTable(), 30, tx, ty, Math.atan2(away[0], away[1])));
         }
       }
@@ -537,7 +592,7 @@
             car.setImpactPoint(c.px, c.py);
           }
         } else {
-          // autovelox: fermo come un muro
+          // altri oggetti fissi (edicola): fermi come un muro
           car.applyImpact([-c.nx * c.pen, -c.ny * c.pen], { material: "muro" });
           car.setImpactPoint(c.px, c.py);
         }
@@ -698,44 +753,6 @@
       }
     }
 
-    // --- Autovelox ---
-    function speedCameras(dt, limitNow) {
-      cameraCooldown -= dt;
-      for (const o of items.values()) {
-        if (o.type !== "autovelox") continue;
-        if (o.flash > 0) {
-          o.flash -= dt;
-          o.mesh.flash.emissiveIntensity = o.flash > 0 ? 6 : 0;
-        }
-        const dx = car.x - o.x;
-        const dy = car.y - o.y;
-        // avviso prima di arrivarci, se ci si sta andando incontro
-        const dist = Math.hypot(dx, dy);
-        if (dist < 150 && dist > 60 && !o.warned) {
-          const [vx, vy] = car.worldVelocity();
-          if (-(dx * vx + dy * vy) / (dist || 1) > 5) {
-            o.warned = true;
-            message("Autovelox più avanti");
-          }
-        }
-        if (dist > 300) o.warned = false;
-        if (Math.abs(dx) > 25 || Math.abs(dy) > 25) continue;
-        const along = dx * o.roadDir[0] + dy * o.roadDir[1];
-        const lat = Math.abs(dx * o.roadDir[1] - dy * o.roadDir[0]);
-        if (Math.abs(along) < 3 && lat < 16 && cameraCooldown <= 0) {
-          const limit = limitNow || DEFAULT_LIMIT[o.cls] || 50;
-          const kmh = car.speedKmh;
-          cameraCooldown = 3;
-          if (kmh > limit + 5) {
-            o.flash = 0.15;
-            const over = Math.round(kmh - limit);
-            const fine = 25 + over * 5;
-            if (ctx.onFine) ctx.onFine(fine, `Autovelox: ${Math.round(kmh)} km/h col limite di ${limit}. Multa di ${fine} € (soldi del gioco)`);
-          }
-        }
-      }
-    }
-
     // --- Zone di velocità: media sul tratto, record salvato ---
     function speedZones(dt) {
       if (zoneRun) {
@@ -776,7 +793,52 @@
     }
 
     // --- Disegno ---
+    // 0.8: lampioni che si accendono uno alla volta al crepuscolo (ognuno
+    // con la sua soglia, mentre il sole scende da +4° a -6°) e restano
+    // accesi di notte; alone più largo e caldo, più forte e allungato sulla
+    // strada bagnata e più largo nella nebbia; il lampione doppio illumina
+    // da tutti e due i bracci.
+    let lampAge = 1;
+    let lampDusk = 0; // 0..1: quanta parte del crepuscolo è passata
+    function lampOn(o) {
+      if (o.fallen) return false;
+      if (world.night) return true;
+      if (lampDusk <= 0) return false;
+      return hash(o.x * 0.1, o.y * 0.1, 31) < lampDusk;
+    }
+    function updateLampDusk(dt) {
+      lampAge += dt;
+      if (lampAge < 0.5) return;
+      lampAge = 0;
+      let el = typeof world.sunElevation === "number" ? world.sunElevation : undefined;
+      if (el === undefined && typeof world.sun === "function") {
+        try {
+          el = world.sun().el;
+        } catch (e) {
+          el = undefined;
+        }
+      }
+      if (typeof el === "number" && isFinite(el)) {
+        const deg = (el * 180) / Math.PI;
+        lampDusk = Math.max(0, Math.min(1, (4 - deg) / 10));
+      } else lampDusk = world.preset === "dusk" ? 0.6 : 0;
+      // nella nebbia fitta e coi temporali si accendono prima
+      if (world.weather === "nebbia" || world.weather === "pioggia" || world.weather === "neve") lampDusk = Math.min(1, lampDusk * 1.5 + (world.preset === "day" ? 0 : 0.2));
+    }
+    function lampGlow(o, which) {
+      let gl = o[which];
+      if (!gl) {
+        gl = window.Meshes.wallGlow(0xffcf75);
+        gl.root.rotation.x = -Math.PI / 2;
+        scene.add(gl.root);
+        o[which] = gl;
+      }
+      return gl;
+    }
     function render(dt, pose) {
+      updateLampDusk(dt || 0);
+      const wetK = Math.min(1, wetness);
+      const fogK = world.weather === "nebbia" ? 1 : 0;
       for (const o of items.values()) {
         if (!o.mesh) continue;
         const root = o.mesh.root;
@@ -795,19 +857,24 @@
         if (o.type === "palo" && o.mesh.tilt) {
           root.rotation.set(0, o.fallen ? o.fallDir : o.heading, 0);
           o.mesh.tilt.rotation.x = o.fallen ? o.fallAngle : 0;
-          if (o.mesh.lamp) o.mesh.lamp.emissiveIntensity = world.night && !o.fallen ? 2.2 : 0.2;
+          const lit = !!o.mesh.lamp && lampOn(o);
+          if (o.mesh.lamp) o.mesh.lamp.emissiveIntensity = lit ? 2.2 : 0.2;
           if (o.mesh.lamp) {
-            if (!o.glow) {
-              o.glow = window.Meshes.wallGlow(0xffd27a);
-              o.glow.root.rotation.x = -Math.PI / 2;
-              o.glow.root.scale.set(7, 7, 1);
-              scene.add(o.glow.root);
+            // macchia di luce sotto la lampada (1 m avanti rispetto al palo;
+            // il doppio ha i bracci a 1,45 m da una parte e dall'altra)
+            const double = o.kind === "lampione doppio";
+            const arms = double ? [["glow", 1.45], ["glow2", -1.45]] : [["glow", 1.05]];
+            const size = 8 + 3 * fogK + 1.5 * wetK;
+            for (const [which, d] of arms) {
+              const gl = lampGlow(o, which);
+              gl.root.visible = lit;
+              gl.mat.opacity = lit ? 0.32 + 0.18 * wetK : 0;
+              // sull'asfalto bagnato il riflesso si allunga lungo la strada
+              gl.root.scale.set(size, size * (1 + 0.6 * wetK), 1);
+              // piatta a terra, allungata lungo la strada (perpendicolare al braccio)
+              gl.root.rotation.set(-Math.PI / 2, 0, (o.heading || 0) + Math.PI / 2);
+              gl.root.position.set(o.x + Math.sin(o.heading) * d - pose.x, 0.04, o.y + Math.cos(o.heading) * d - pose.y);
             }
-            const lit = world.night && !o.fallen;
-            o.glow.root.visible = lit;
-            o.glow.mat.opacity = lit ? 0.35 : 0;
-            // macchia di luce sotto la lampada (1 m avanti rispetto al palo)
-            o.glow.root.position.set(o.x + Math.sin(o.heading) * 1.05 - pose.x, 0.04, o.y + Math.cos(o.heading) * 1.05 - pose.y);
           }
         }
         if (o.type === "pozza") {
@@ -903,15 +970,18 @@
         const roadsNow = world.data.roads;
         const movedFar = !scanPos || Math.hypot(car.x - scanPos[0], car.y - scanPos[1]) > 10;
         if (scanAge > 1 && roadsNow.length && (movedFar || roadsNow !== scanRoads || scanAge > 4)) {
+          // dopo un salto lungo (cambio di posto, riavvio) lo schermo è
+          // passato dal nero: gli oggetti vicini si mettono subito tutti
+          if (scanPos && Math.hypot(car.x - scanPos[0], car.y - scanPos[1]) > 150) scansDone = 0;
           scanAge = 0;
           scanPos = [car.x, car.y];
           scanRoads = roadsNow;
           scan();
+          scansDone++;
         }
         stepMobiles(dt);
         splashes(dt);
         bumps(clock);
-        speedCameras(dt, info && info.limit);
         speedZones(dt);
         const p = placeHere();
         const key = p ? p.key : "";

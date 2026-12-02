@@ -29,6 +29,13 @@
   const MULTI = new Set(["motorway", "trunk", "primary"]);
   // quanto traffico c'è per tipo di strada (più auto sulle strade grandi)
   const CAR_W = { motorway: 1, motorway_link: 0.8, trunk: 1, trunk_link: 0.8, primary: 1, primary_link: 0.8, secondary: 0.9, secondary_link: 0.7, tertiary: 0.75, tertiary_link: 0.6, street: 0.5, street_limited: 0.25, service: 0.12 };
+  // 0.8.0: accelerazione massima per tipo (m/s²): i mezzi pesanti partono piano
+  const ACCEL = { bus: 1.1, tram: 1.0, bici: 1.3, fattorino: 2.6, scooter: 2.6, ambulanza: 2.5, polizia: 2.8 };
+  // 0.8.0: accelerazione laterale sopportata in curva (m/s²): bus, tram e
+  // furgoni affrontano le curve più piano delle auto
+  const LAT_ACC = { bus: 1.6, tram: 1.4, bici: 2.2, fattorino: 3.2, scooter: 3.2, ambulanza: 2.6 };
+  // 0.8.0: strade dove si parcheggia lungo il marciapiede
+  const PARK_CLS = new Set(["street", "street_limited", "tertiary"]);
 
   function rnd(a, b) {
     return a + Math.random() * (b - a);
@@ -107,6 +114,11 @@
     let hornNow = false; // clacson del giocatore premuto
     let playerCrash = null; // botta forte del giocatore: i curiosi si girano
     const crashSites = []; // incidenti vicini da guardare
+    // 0.8.0
+    let rescueCall = null; // incidente in attesa dell'ambulanza
+    const crossers = []; // pedoni sulle strisce (o in attesa al bordo), per le auto
+    let parkedCount = 0; // auto parcheggiate lungo le strade
+    const MAX_PARKED = 10;
     const focus =() => (ctx.focus ? ctx.focus() : { x: car.x, y: car.y, speedKmh: car.speedKmh });
 
     function ensureScene() {
@@ -238,6 +250,54 @@
     function hiddenFromPlayer(x, y, d, shape) {
       if (d > 160 || !inView(x, y, shape)) return true;
       return rayToBuilding(car.x, car.y, (x - car.x) / d, (y - car.y) / d, d) < d - 2;
+    }
+
+    // 0.8.0: il punto è fuori dalla vista di chi guida? (per togliere veicoli
+    // e persone solo quando nessuno li vede sparire)
+    function outOfSight(x, y) {
+      const d = Math.hypot(x - car.x, y - car.y);
+      return hiddenFromPlayer(x, y, d || 1, shapeNow || (car.getShape ? car.getShape() : null));
+    }
+
+    // 0.8.0: meteo: con pioggia, neve e nebbia si va più piano e si tiene più distanza
+    function weatherFactor() {
+      const w = world.weather;
+      if (w === "neve") return { speed: 0.75, gap: 1.5 };
+      if (w === "pioggia") return { speed: 0.88, gap: 1.3 };
+      if (w === "nebbia") return { speed: 0.85, gap: 1.25 };
+      return { speed: 1, gap: 1 };
+    }
+    let wxNow = { speed: 1, gap: 1 };
+
+    // Accelerazione massima e tenuta in curva del veicolo (per tipo e modello).
+    function accelOf(v) {
+      if (ACCEL[v.kind]) return ACCEL[v.kind];
+      const m = v.look && v.look.modelId;
+      return m === "furgone" ? 1.6 : m === "sportiva" ? 3.0 : 2.2;
+    }
+    function latAccOf(v) {
+      if (LAT_ACC[v.kind]) return LAT_ACC[v.kind];
+      const m = v.look && v.look.modelId;
+      return m === "furgone" ? 2.0 : m === "sportiva" ? 3.8 : 3.0;
+    }
+
+    // Semaforo non verde davanti entro `range` m: distanza dal centro dell'incrocio (o null).
+    function redAhead(v, range) {
+      let best = null;
+      for (const c of clusters) {
+        const dx = c.x - v.x;
+        const dy = c.y - v.y;
+        if (dx > range || dx < -range || dy > range || dy < -range) continue;
+        const along = dx * v.hx + dy * v.hy;
+        const lat = Math.abs(dx * v.hy - dy * v.hx);
+        if (along > 2 && along < range && lat < 14 && lightFor(c, Math.atan2(v.hx, v.hy)) !== "verde" && (best === null || along < best)) best = along;
+      }
+      return best;
+    }
+
+    // Corsia dei posti auto, accostata al marciapiede (metri a destra della mezzeria).
+    function parkLane(v) {
+      return v.edge.oneway ? 2.4 : 3.5;
     }
 
     function spawnPointOn(g, filter, weight) {
@@ -385,9 +445,16 @@
         }
         v.planned = null;
         if (!nx) return false;
+        // 0.8.0: inversione a U (vicolo cieco): il veicolo resta dov'è e la
+        // corsia si ribalta, poi scivola piano sul lato giusto (un arco, non un salto)
+        const uturn = nx.e === v.edge && nx.dir !== v.dir;
         v.s -= v.edge.len;
         v.edge = nx.e;
         v.dir = nx.dir;
+        if (uturn && v.laneCtl) {
+          v.lane = -v.lane;
+          v.uturn = 3;
+        }
         // chi ha la corsia governata da updateVehicle ci scivola piano (niente salti)
         if (v.kind !== "tram" && v.kind !== "bici" && v.kind !== "fattorino" && !v.laneCtl) v.lane = v.edge.oneway ? 0 : 1.75;
       }
@@ -446,7 +513,10 @@
       const nxt = RG().pointAt(nx.e, Math.min(6, nx.e.len), nx.dir);
       // angolo di svolta: + a destra
       const turn = Math.atan2(end.hx * nxt.hy - end.hy * nxt.hx, end.hx * nxt.hx + end.hy * nxt.hy) * -1;
-      v.planned = { e: nx.e, dir: nx.dir, from: v.edge, turn };
+      // 0.8.0: strada senza uscita: si torna indietro solo dove si può (mai
+      // contromano in un senso unico)
+      const uturn = nx.e === v.edge;
+      v.planned = { e: nx.e, dir: nx.dir, from: v.edge, turn, uturn, wrongWay: uturn && v.edge.oneway };
     }
 
     // Distanza libera davanti (veicoli, auto del giocatore, pedoni sulla strada).
@@ -460,13 +530,16 @@
       let lv = 0;
       const rx = v.hy;
       const ry = -v.hx;
-      const check = (x, y, len, o, player, hx, hy, sp) => {
+      const check = (x, y, len, o, player, hx, hy, sp, w) => {
         const dx = x - v.x;
         const dy = y - v.y;
         if (dx > 40 || dx < -40 || dy > 40 || dy < -40) return; // lontano: niente conti
         const along = dx * v.hx + dy * v.hy;
         const lat = Math.abs(dx * rx + dy * ry);
-        if (along > 0 && along < 35 && lat < 1.6) {
+        // 0.8.0: ingombro laterale vero (una bici passa accanto a un'auto
+        // ferma, due auto affiancate no); mai più largo di prima
+        const latMax = w ? Math.min(1.6, (v.width + w) / 2 + 0.2) : 1.6;
+        if (along > 0 && along < 35 && lat < latMax) {
           const g = along - v.len / 2 - len / 2;
           if (g < gap) {
             gap = g;
@@ -479,10 +552,10 @@
       };
       for (const o of vehicles) {
         if (o === v || o === skip) continue;
-        check(o.x, o.y, o.len, o, false, o.hx, o.hy, o.free || o.crashed ? 0 : o.speed);
+        check(o.x, o.y, o.len, o, false, o.hx, o.hy, o.free || o.crashed ? 0 : o.speed, o.width);
       }
       const sh = shapeNow || car.getShape();
-      check(car.x, car.y, car.halfLength * 2, null, true, sh.fwd[0], sh.fwd[1], (car.speedKmh || 0) / 3.6);
+      check(car.x, car.y, car.halfLength * 2, null, true, sh.fwd[0], sh.fwd[1], (car.speedKmh || 0) / 3.6, (car.halfWidth || 0.9) * 2);
       for (const p of peds) {
         if (p.fallen) continue;
         check(p.x, p.y, 0.5, p, false, 0, 0, 0);
@@ -497,12 +570,20 @@
       return { along: dx * v.hx + dy * v.hy, lat: dx * v.hy - dy * v.hx };
     }
 
+    // Veicolo fermo in sosta (doppia fila, parcheggio, panne, incidente,
+    // fermata, consegna): si può aggirare.
+    function parkedLike(o) {
+      return o.parkState === "stay" || !!o.doubleParked || !!o.crashed || !!o.holding || o.unloading > 0 || !!o.atStop || o.delivering > 0 || (!!o.fare && o.speed < 0.5) || (!!o.hazard && o.speed < 0.3 && !o.yielding);
+    }
+
     // Corsia "naturale" del veicolo sul tratto in cui si trova (metri a destra
     // della mezzeria). Sulle strade larghe a senso unico ci sono due corsie.
     function baseLane(v) {
       if (v.kind === "tram") return 0;
       // bici e fattorini sul bordo destro (sulle strade a due corsie, oltre la corsia di destra)
       if (v.kind === "bici" || v.kind === "fattorino") return v.edge.oneway && MULTI.has(v.edge.cls) ? 3.4 : 2.9;
+      // 0.8.0: l'ambulanza con la sirena passa nel corridoio, tra le due corsie
+      if (v.edge.oneway && MULTI.has(v.edge.cls) && v.kind === "ambulanza" && v.siren) return 0;
       if (v.edge.oneway) return MULTI.has(v.edge.cls) ? (v.slot || 1) * 1.75 : 0;
       return 1.75;
     }
@@ -563,7 +644,7 @@
       const rx = v.hy;
       const ry = -v.hx;
       for (const o of vehicles) {
-        if (o === v || o.crashed || o.free || o.block || o.update || o.kind === "tram" || o.edge === v.edge) continue;
+        if (o === v || o.crashed || o.free || o.block || o.update || o.kind === "tram" || o.edge === v.edge || o.parkState === "stay" || o.holding) continue;
         if (Math.abs(o.x - node.x) > 30 || Math.abs(o.y - node.y) > 30) continue;
         const on = o.dir > 0 ? o.edge.b : o.edge.a;
         if (!on || on.k !== node.k) continue;
@@ -647,7 +728,42 @@
       if (v.crashed) {
         v.crashTimer -= dt;
         v.speed = 0;
-        if (v.crashTimer <= 0) removeVehicle(v);
+        // 0.8.0: il carro attrezzi porta via l'auto solo quando non la si vede
+        if (v.crashTimer <= 0 && outOfSight(v.x, v.y)) removeVehicle(v);
+        return;
+      }
+      // 0.8.0: senza più strada (o davanti a un senso unico contromano) si
+      // resta fermi con le quattro frecce e si sparisce solo fuori vista
+      if (v.holding) {
+        v.speed = 0;
+        v.acc = 0;
+        v.hazard = true;
+        v.indicator = 0;
+        v.braking = true;
+        v.holdT = (v.holdT || 0) + dt;
+        if (v.holdT > 1.5 && outOfSight(v.x, v.y)) removeVehicle(v);
+        return;
+      }
+      // 0.8.0: auto parcheggiata: ferma al marciapiede; dopo un po' riparte
+      // se la corsia è libera dietro (anche dall'auto di chi gioca)
+      if (v.parkState === "stay") {
+        v.speed = 0;
+        v.acc = 0;
+        v.indicator = 0;
+        v.braking = false;
+        v.laneCtl = true;
+        v.parkT -= dt;
+        if (v.parkT <= 0) {
+          const back = baseLane(v) - v.lane;
+          const sh = shapeNow;
+          const rp = rel(v, car.x, car.y);
+          const playerComing = sh && rp.along < 0 && rp.along > -30 && Math.abs(rp.lat - back) < 2.5 && car.speedKmh > 3;
+          if (v.edge.len - v.s > 15 && !playerComing && laneFree(v, back, 25, 8)) {
+            v.parkState = "out";
+            v.hazard = false;
+            v.stillT = 1;
+          } else v.parkT = rnd(2, 6);
+        }
         return;
       }
       v.laneCtl = true; // la corsia la governa questa funzione (scivola, niente salti)
@@ -659,8 +775,28 @@
       if (v.kind !== "ambulanza" && v.kind !== "tram" && !onDuty) {
         target = Math.min(target, (SPEED_BY_CLASS[v.edge.cls] || 9) * v.driver * (v.kind === "bici" ? 0.45 : v.kind === "fattorino" ? 1.05 : 1));
       }
-      // semafori (non per chi ha la sirena, i tram e i distratti)
+      // 0.8.0: meteo (chi ha la sirena va comunque)
+      if (!v.siren) target *= wxNow.speed;
+      // 0.8.0: curve lungo la strada: velocità da tenuta laterale (i mezzi
+      // pesanti più piano); si guarda 14 m avanti, ricalcolato ogni 0,3 s
+      v.curveAge = (v.curveAge || 0) - dt;
+      if (v.curveAge <= 0) {
+        v.curveAge = 0.3;
+        v.curveV = Infinity;
+        const look = Math.min(v.edge.len, v.s + 14);
+        if (look - v.s > 4) {
+          const p2 = RG().pointAt(v.edge, look, v.dir);
+          const dth = Math.abs(Math.atan2(v.hx * p2.hy - v.hy * p2.hx, v.hx * p2.hx + v.hy * p2.hy));
+          if (dth > 0.15) v.curveV = Math.sqrt(latAccOf(v) * ((look - v.s) / dth));
+        }
+      }
+      if (Number.isFinite(v.curveV) && v.kind !== "tram") target = Math.min(target, Math.max(3, v.curveV));
+      // semafori (non per chi ha la sirena, i tram e i distratti).
+      // 0.8.0: la linea d'arresto è 10 m prima del centro dell'incrocio; chi
+      // l'ha già passata libera l'incrocio (mai fermi in mezzo); col giallo ci
+      // si ferma solo se c'è spazio per frenare con calma (zona di dilemma)
       v.redStop = false;
+      let boxLine = null; // linea d'arresto del semaforo verde davanti (per non impegnare l'incrocio)
       if (!v.siren && v.kind !== "tram" && !v.distracted) {
         for (const c of clusters) {
           const dx = c.x - v.x;
@@ -670,10 +806,46 @@
           const lat = Math.abs(dx * v.hy - dy * v.hx);
           if (along > 2 && along < 40 && lat < 14) {
             const st = lightFor(c, Math.atan2(v.hx, v.hy));
-            if (st === "rosso" || (st === "giallo" && along > 14)) {
-              target = Math.min(target, Math.max(0, (along - 10) * 0.7));
+            const toLine = along - 10;
+            const canStop = toLine > (v.speed * v.speed) / (2 * 3.5) - 0.5;
+            const stop = (st === "rosso" && (toLine > -0.5 || v.speed < 0.5)) || (st === "giallo" && toLine > 0 && canStop);
+            if (stop) {
+              target = Math.min(target, Math.max(0, toLine * 0.7));
               v.redStop = true;
-            }
+            } else if (st === "verde" && toLine > 0 && (boxLine === null || along < boxLine.along)) boxLine = { along, toLine };
+          }
+        }
+      }
+      // 0.8.0: mezzi di soccorso con la sirena: col rosso o agli incroci senza
+      // semaforo passano, ma piano e guardando
+      if (v.siren && v.kind !== "tram") {
+        const red = redAhead(v, 30);
+        if (red !== null) target = Math.min(target, 4.5 + Math.max(0, red - 10) * 0.5);
+        const nodeS = v.dir > 0 ? v.edge.b : v.edge.a;
+        if (left < 20 && nodeS && nodeS.edges.length >= 3) target = Math.min(target, 6 + left * 0.4);
+      }
+      // 0.8.0: incidente davanti: si rallenta (e si guarda)
+      v.slowCrash = false;
+      for (const cs of crashSites) {
+        if (cs === v || !cs.kind) continue;
+        const rc = rel(v, cs.x, cs.y);
+        if (rc.along > 0 && rc.along < 30 && Math.abs(rc.lat) < 6) {
+          target = Math.min(target, 5);
+          v.slowCrash = true;
+        }
+      }
+      // 0.8.0: pedoni sulle strisce: ci si ferma prima (anche girando)
+      v.pedYield = false;
+      if (v.kind !== "tram" && crossers.length) {
+        for (const p of crossers) {
+          const c = p.cross;
+          const rc = rel(v, c.cx, c.cy);
+          if (rc.along < 1 || rc.along > 25 || Math.abs(rc.lat) > 7) continue;
+          const toStop = rc.along - 5;
+          // chi sta già attraversando: sempre; chi aspetta al bordo: se si può frenare con calma
+          if (p.crossing || (p.lookWait && toStop > (v.speed * v.speed) / (2 * 3) - 0.5)) {
+            target = Math.min(target, Math.max(0, toStop * 0.6));
+            v.pedYield = true;
           }
         }
       }
@@ -774,6 +946,125 @@
           }
         }
       }
+      // 0.8.0: fattorini: ogni tanto accostano al marciapiede per una consegna
+      if (v.kind === "fattorino" && !v.keep) {
+        if (v.delivering > 0) {
+          v.delivering -= dt;
+          laneOverride = baseLane(v) + 0.5;
+          target = 0;
+          if (v.delivering <= 0) {
+            v.departT = 2;
+            v.delivD = rnd(300, 700);
+          }
+        } else {
+          v.delivD = (v.delivD === undefined ? rnd(150, 500) : v.delivD) - v.speed * dt;
+          if (v.delivD < 20) {
+            const at = v.s + Math.max(0, v.delivD);
+            const okRoad = PARK_CLS.has(v.edge.cls) || v.edge.cls === "service";
+            if (!okRoad || at > v.edge.len - 15 || at < 8) v.delivD = Math.max(v.delivD, left + 30);
+            else {
+              laneOverride = baseLane(v) + 0.5;
+              ind = 1;
+              target = Math.min(target, 1.2 + Math.max(0, v.delivD) * 0.4);
+              if (v.delivD <= 0) v.delivering = rnd(8, 18);
+            }
+          }
+        }
+      }
+      // 0.8.0: auto del traffico che parcheggiano: freccia a destra, si accosta
+      // nella corsia dei posti auto e si ferma (poi un giorno ripartirà)
+      if (v.kind === "auto" && !v.sub && !v.keep && !v.target && !v.update && !v.parkState) {
+        v.parkD = (v.parkD === undefined ? rnd(150, 1500) : v.parkD) - v.speed * dt;
+        if (v.parkD <= 0) {
+          v.parkD = rnd(300, 900);
+          const spotOk = PARK_CLS.has(v.edge.cls) && !(v.edge.oneway && MULTI.has(v.edge.cls)) && left > 30 && v.s > 6 && parkedCount < MAX_PARKED;
+          if (spotOk) {
+            const spotS = v.s + 14;
+            const spot = RG().pointAt(v.edge, spotS, v.dir);
+            const pl = parkLane(v);
+            const sx = spot.x + spot.hy * pl;
+            const sy = spot.y - spot.hx * pl;
+            if (!vehicles.some((o) => o !== v && Math.abs(o.x - sx) < 7 && Math.abs(o.y - sy) < 7)) {
+              v.parkState = "in";
+              v.parkS = spotS;
+              v.parkEdge = v.edge;
+            }
+          }
+        }
+      }
+      if (v.parkState === "in") {
+        if (v.edge !== v.parkEdge) v.parkState = null;
+        else {
+          laneOverride = parkLane(v);
+          ind = 1;
+          const rest = v.parkS - v.s;
+          target = Math.min(target, Math.max(0, 0.6 + rest * 0.4));
+          if (rest < 0.8 && Math.abs(v.lane - parkLane(v)) < 0.25 && v.speed < 0.6) {
+            v.parkState = "stay";
+            v.parkT = rnd(30, 140);
+            v.speed = 0;
+          }
+        }
+      } else if (v.parkState === "out") {
+        // uscita dal parcheggio: freccia a sinistra, piano finché non si è in corsia
+        ind = -1;
+        target = Math.min(target, 3);
+        if (Math.abs(v.lane - baseLane(v)) < 0.35) v.parkState = null;
+      }
+      // 0.8.0: inversione a U: piano, con la freccia a sinistra
+      if (v.uturn > 0) {
+        v.uturn -= dt;
+        ind = -1;
+        target = Math.min(target, 2.5);
+      }
+      if (v.planned && v.planned.uturn && v.kind !== "tram" && left < 30) {
+        ind = -1;
+        if (v.planned.wrongWay) {
+          // senso unico che finisce: niente contromano, ci si ferma e si aspetta
+          target = Math.min(target, Math.max(0, (left - 3) * 0.5));
+          if (left < 6 && v.speed < 0.3) v.holding = true;
+        } else target = Math.min(target, 2 + left * 0.25);
+      }
+      // 0.8.0: ambulanza mandata a un incidente: ci va con la sirena, si ferma
+      // accanto coi lampeggianti, poi riparte e l'incidente si sgombera
+      if (v.rescue) {
+        const r = v.rescue;
+        r.t += dt;
+        const dR = Math.hypot(r.x - v.x, r.y - v.y);
+        if (r.phase === "go") {
+          v.siren = true;
+          v.pathAge += dt;
+          if (v.pathAge > 3 && graph) {
+            v.pathAge = 0;
+            const from = v.dir > 0 ? v.edge.b : v.edge.a;
+            v.path = RG().shortestPath(graph, from, RG().nearestNode(graph, r.x, r.y), (e) => !closed.has(ekey(e))) || null;
+          }
+          if (dR < 30) target = Math.min(target, 2 + Math.max(0, dR - 12) * 0.4);
+          if (dR < 14) {
+            r.phase = "scene";
+            r.t = 0;
+            v.path = null;
+          } else if (r.t > 70) {
+            v.rescue = null; // non ci arriva: si lascia perdere
+            v.siren = false;
+          }
+        }
+        if (v.rescue && r.phase === "scene") {
+          v.siren = false;
+          v.lightsOnly = true;
+          v.hazard = true;
+          laneOverride = curbLane(v);
+          target = 0;
+          for (const o of r.cars) if (vehicles.includes(o) && o.crashed) o.crashTimer = Math.max(o.crashTimer, 3);
+          if (r.t > r.stay) {
+            for (const o of r.cars) if (vehicles.includes(o) && o.crashed) o.crashTimer = Math.min(o.crashTimer, 2);
+            v.rescue = null;
+            v.lightsOnly = false;
+            v.hazard = false;
+            v.departT = 2.5;
+          }
+        }
+      }
       if (v.departT > 0) {
         v.departT -= dt;
         ind = -1;
@@ -799,9 +1090,14 @@
       // ambulanza o polizia vicina con la sirena: ci si accosta
       if (!v.siren && v.kind !== "tram") {
         const amb = vehicles.find((o) => o.siren && o !== v && !o.block && Math.hypot(o.x - v.x, o.y - v.y) < 45 && (o.hx * (v.x - o.x) + o.hy * (v.y - o.y)) > 0) || (ctx.playerSiren && ctx.playerSiren() && Math.hypot(car.x - v.x, car.y - v.y) < 45 ? car : null);
+        v.corridor = false;
         if (amb) {
           target = Math.min(target, 1);
           laneAdd = 1.6;
+          // 0.8.0: corridoio d'emergenza sulle strade a due corsie: chi è a
+          // sinistra si sposta a sinistra, chi è a destra a destra
+          if (v.edge.oneway && MULTI.has(v.edge.cls) && v.slot === -1 && !twoWheels) laneAdd = -1.4;
+          v.corridor = true;
         }
       }
       // clacson del giocatore da dietro: chi è davanti si riscuote e si sposta
@@ -834,9 +1130,33 @@
       // furgone che scarica) o bici lenta: si aggira se di fronte è libero
       const canPass = !v.edge.oneway && v.kind !== "tram" && !twoWheels;
       if (!v.passing && canPass && ob && ahead.gap < 20 && left > 10) {
-        const parked = ob.doubleParked || ob.crashed || ob.unloading > 0 || ob.atStop || (ob.fare && ob.speed < 0.5) || (ob.hazard && ob.speed < 0.3 && !ob.yielding);
+        const parked = parkedLike(ob);
         const slow = ob.kind === "bici" && ob.speed < targetFree - 2;
         if ((parked || slow) && oncomingClear(v, ahead.gap + ob.len + 8)) v.passing = ob;
+      }
+      // 0.8.0: bici e fattorini: aggirano chi è in sosta sul bordo (restando
+      // nella loro metà strada) e in coda passano piano sulla destra
+      let twoLane = null;
+      v.filtering = false;
+      if (twoWheels) {
+        const cx0 = v.x - v.hy * v.lane;
+        const cy0 = v.y + v.hx * v.lane;
+        for (const o of vehicles) {
+          if (o === v || !parkedLike(o)) continue;
+          if (Math.abs(o.x - v.x) > 16 || Math.abs(o.y - v.y) > 16) continue;
+          const ro = rel(v, o.x, o.y);
+          if (ro.along < 0 || ro.along > 14) continue;
+          const oLat = (o.x - cx0) * v.hy - (o.y - cy0) * v.hx;
+          if (Math.abs(oLat - v.lane) > (o.width + v.width) / 2 + 0.2) continue;
+          const l = oLat - (o.width / 2 + v.width / 2 + 0.4);
+          if (l > (v.edge.oneway ? -1 : 0.3)) twoLane = twoLane === null ? l : Math.min(twoLane, l);
+        }
+        const wide = (HALF_WIDTH[v.edge.cls] || 4.5) >= 4.5;
+        if (twoLane === null && wide && ob && !ob.parkState && ob.kind !== "bici" && ob.kind !== "fattorino" && ob.speed < 1 && ahead.gap < 10) {
+          laneAdd = Math.max(laneAdd, 0.45);
+          v.filtering = true;
+          target = Math.min(target, 3);
+        }
       }
       let passLane = null;
       if (v.passing) {
@@ -873,6 +1193,7 @@
       }
       let laneT = laneOverride !== null ? laneOverride : baseLane(v) + laneAdd;
       if (v.passing && passLane !== null) laneT = Math.min(laneT, passLane);
+      if (twoLane !== null && laneOverride === null) laneT = Math.min(laneT, twoLane);
       if (ind === 0 && (v.returning || multi) && !twoWheels && Math.abs(laneT - v.lane) > 0.5) ind = laneT > v.lane ? 1 : -1;
       if (v.returning && Math.abs(laneT - v.lane) < 0.3) v.returning = false;
       // spostamento laterale: più svelto quando si va, lento da fermi
@@ -885,7 +1206,8 @@
       // di chi sta davanti (modello del guidatore intelligente)
       let idm = Infinity;
       if (ahead.gap < Infinity) {
-        const T = (twoWheels ? 0.8 : 1.2) / v.driver;
+        // 0.8.0: col brutto tempo si tiene più distanza
+        const T = ((twoWheels ? 0.8 : 1.2) / v.driver) * wxNow.gap;
         const s0 = twoWheels ? 1.2 : 2.2;
         const dv = v.speed - ahead.lv;
         const sStar = s0 + Math.max(0, v.speed * T + (v.speed * dv) / (2 * Math.sqrt(6)));
@@ -893,14 +1215,27 @@
         if (!Number.isFinite(idm)) idm = 0;
         if (ahead.gap < s0 * 0.5) target = 0;
       }
+      // 0.8.0: verde ma dopo l'incrocio la coda è ferma e non c'è posto:
+      // si aspetta alla linea invece di restare in mezzo all'incrocio
+      v.boxWait = false;
+      if (boxLine && ahead.gap < Infinity && ahead.lv < 1) {
+        const leadAlong = ahead.gap + v.len / 2 + (ahead.who && ahead.who.len ? ahead.who.len / 2 : 2);
+        if (leadAlong > boxLine.along && leadAlong - boxLine.along < 10 + v.len + 3) {
+          target = Math.min(target, Math.max(0, boxLine.toLine * 0.7));
+          v.boxWait = true;
+        }
+      }
       // curva o svolta più avanti: rallenta e mette la freccia
       planNext(v);
       if (v.planned && v.kind !== "tram") {
         if (left < 30) {
           const turn = v.planned.turn;
-          if (Math.abs(turn) > 0.5) {
+          if (v.planned.uturn) ind = -1;
+          else if (Math.abs(turn) > 0.5) {
             ind = turn > 0 ? 1 : -1;
-            target = Math.min(target, 4 + left * 0.35 + (1 - Math.min(1, Math.abs(turn) / 1.6)) * 6);
+            // 0.8.0: i mezzi pesanti svoltano più piano
+            const heavy = v.kind === "bus" || (v.look && v.look.modelId === "furgone") ? 0.75 : 1;
+            target = Math.min(target, (4 + left * 0.35 + (1 - Math.min(1, Math.abs(turn) / 1.6)) * 6) * heavy);
           }
         }
       }
@@ -917,7 +1252,7 @@
         v.blockedTimer = 0;
       }
       // chi sta davanti non parte con la strada libera (distratto al verde): colpo di clacson
-      if (ob && !v.passing && v.speed < 0.3 && ob.speed < 0.3 && targetFree > 4 && !ob.yielding && !ob.redStop && !ob.update && !ob.crashed && !ob.hazard && !ob.atStop && !ob.fare && !(ob.unloading > 0) && (ob.lastGap === undefined || ob.lastGap > 8)) {
+      if (ob && !v.passing && v.speed < 0.3 && ob.speed < 0.3 && targetFree > 4 && !ob.yielding && !ob.redStop && !ob.update && !ob.crashed && !ob.hazard && !ob.atStop && !ob.fare && !(ob.unloading > 0) && !parkedLike(ob) && !ob.pedYield && !ob.boxWait && !(ob.uturn > 0) && !ob.parkState && (ob.lastGap === undefined || ob.lastGap > 8)) {
         v.queueT = (v.queueT || 0) + dt;
         if (v.queueT > 2.5 && clock > (v.honkCool || 0) && v.honk <= 0 && v.kind !== "tram" && Math.hypot(v.x - car.x, v.y - car.y) < 90) {
           v.honkCool = clock + 12;
@@ -948,7 +1283,8 @@
         }
       } else if (v.speed >= 0.2) v.stillT = 0;
       // accelerazione dolce: si parte piano e si arriva piano (niente scatti)
-      let wantAcc = Math.max(-6, Math.min(2.2, (target - v.speed) * 1.5));
+      // 0.8.0: ogni tipo ha la sua accelerazione (bus e tram lenti, sportive svelte)
+      let wantAcc = Math.max(-6, Math.min(accelOf(v), (target - v.speed) * 1.5));
       wantAcc = Math.min(wantAcc, Math.max(-8, idm));
       v.acc = (v.acc || 0) + Math.max(-12 * dt, Math.min(3 * dt, wantAcc - (v.acc || 0)));
       if (target < v.speed - 3 || idm < -2) v.acc = Math.min(v.acc, wantAcc);
@@ -956,7 +1292,11 @@
       const prev = v.speed;
       v.speed = Math.max(0, v.speed + v.acc * dt);
       v.braking = v.speed < prev - 0.01 * dt || v.speed < 0.5;
-      if (!advance(v, v.speed * dt)) removeVehicle(v);
+      // 0.8.0: strada finita: fermi con le quattro frecce, via solo fuori vista
+      if (!advance(v, v.speed * dt)) {
+        v.holding = true;
+        placeOnEdge(v);
+      }
     }
 
     // --- Polizia ---
@@ -1100,6 +1440,11 @@
       v.siren = true;
       // a vista o appena segnalato si corre; mentre si cerca si va più piano
       let target = clock - seenT < 2.5 || chasing ? v.vmax + wanted * 2 : 12;
+      // 0.8.0: con 1-2 stelle o mentre si cerca, col rosso si attraversa con prudenza
+      if (!chasing && (wanted <= 2 || clock - seenT > 2.5)) {
+        const red = redAhead(v, 30);
+        if (red !== null) target = Math.min(target, 6 + Math.max(0, red - 10) * 0.5);
+      }
       const ahead = gapAhead(v);
       if (ahead.gap < Infinity && !ahead.isPlayer) target = Math.min(target, Math.max(2, (ahead.gap - 2) * 1.2));
       v.speed += Math.max(-7 * dt, Math.min(3.5 * dt, target - v.speed));
@@ -1237,7 +1582,7 @@
 
     function blockUpdate(v) {
       v.speed = 0;
-      v.siren = true;
+      v.siren = !v.lightsOnly;
     }
 
     function updateRoadblock(dt) {
@@ -1246,10 +1591,19 @@
       if (roadblock) {
         const far = Math.hypot(roadblock.x - fo.x, roadblock.y - fo.y) > 320;
         if (wanted < 2 || far) {
-          for (const v of roadblock.cars) if (vehicles.includes(v)) removeVehicle(v);
-          roadblock = null;
-          roadblockTimer = 30;
-        }
+          // 0.8.0: il posto di blocco si smonta solo quando non lo si vede;
+          // intanto le pattuglie spengono la sirena e tengono i lampeggianti
+          const live = roadblock.cars.filter((v) => vehicles.includes(v));
+          for (const v of live) {
+            v.siren = false;
+            v.lightsOnly = true;
+          }
+          if (far || live.every((v) => outOfSight(v.x, v.y))) {
+            for (const v of live) removeVehicle(v);
+            roadblock = null;
+            roadblockTimer = 30;
+          }
+        } else for (const v of roadblock.cars) if (vehicles.includes(v)) v.lightsOnly = false;
         return;
       }
       if (wanted >= 3 && roadblockTimer <= 0 && graph) {
@@ -1316,6 +1670,27 @@
       }
     }
 
+    // 0.8.0: un veicolo di un imprevisto finito torna traffico normale
+    // (l'auto in panne resta accostata come parcheggiata, con le quattro frecce).
+    function releaseVehicle(v) {
+      v.keep = false;
+      v.chaseTarget = null;
+      if (v.kind === "polizia") {
+        v.siren = false;
+        v.path = null;
+      }
+      if (v.update) {
+        v.update = null;
+        v.parkState = "stay";
+        v.parkT = rnd(60, 200);
+        v.speed = 0;
+      } else if (v.kind === "auto") {
+        v.vmax = 12;
+        v.driver = rnd(0.9, 1.1);
+        v.distracted = false;
+      }
+    }
+
     // Imprevisti: un inseguimento che passa vicino, un'auto in panne.
     function updateHappening(dt) {
       if (happening) {
@@ -1324,7 +1699,11 @@
         const fo = focus();
         const far = alive.every((v) => Math.hypot(v.x - fo.x, v.y - fo.y) > 260);
         if (!alive.length || far || happening.t > 120) {
-          for (const v of alive) removeVehicle(v);
+          // 0.8.0: chi si vede non sparisce: torna nel traffico normale
+          for (const v of alive) {
+            if (far || outOfSight(v.x, v.y)) removeVehicle(v);
+            else releaseVehicle(v);
+          }
           happening = null;
         } else if (happening.kind === "panne") {
           const v = happening.cars[0];
@@ -1466,6 +1845,7 @@
               v.crashed = true;
               v.crashTimer = 25;
             }
+            callRescue(v.x, v.y, [v]);
           }
           audio.setVoice(`h${v.id}`, "clacson", true);
           v.honk = 1.2;
@@ -1473,6 +1853,34 @@
         if (ctx.onVehicleHit) ctx.onVehicleHit(v);
         return;
       }
+    }
+
+    // 0.8.0: soccorso agli incidenti: qualcuno chiama e dopo qualche secondo
+    // arriva un'ambulanza da fuori vista (una chiamata alla volta)
+    function callRescue(x, y, cars) {
+      if (rescueCall || Math.hypot(x - car.x, y - car.y) > 250) return;
+      if (vehicles.some((v) => v.rescue)) return;
+      rescueCall = { x, y, cars, t: rnd(6, 12), tries: 0 };
+    }
+
+    function updateRescue(dt) {
+      if (!rescueCall) return;
+      const r = rescueCall;
+      r.t -= dt;
+      if (r.t > 0) return;
+      if (!r.cars.some((o) => vehicles.includes(o) && o.crashed) || r.tries > 20) {
+        rescueCall = null;
+        return;
+      }
+      r.tries++;
+      r.t = 1;
+      const at = spawnPointOn(graph, (e) => e.cls !== "service" && e.len > 15);
+      if (!at) return;
+      const v = addVehicle("ambulanza", at);
+      v.rescue = { x: r.x, y: r.y, cars: r.cars, phase: "go", t: 0, stay: rnd(14, 24) };
+      v.pathAge = 99;
+      rescueCall = null;
+      if (Math.hypot(r.x - car.x, r.y - car.y) < 150) message("Ambulanza in arrivo sull'incidente");
     }
 
     // Incidenti tra veicoli del traffico (chi è distratto passa col rosso)
@@ -1498,6 +1906,7 @@
               fx.debris((a.x + b.x) / 2, (a.y + b.y) / 2, 14, 0, 0);
             }
             if (Math.hypot(a.x - car.x, a.y - car.y) < 120) message("Incidente più avanti");
+            callRescue((a.x + b.x) / 2, (a.y + b.y) / 2, [a, b]);
           }
         }
       }
@@ -1532,10 +1941,22 @@
     }
 
     // Si riprende a camminare dal marciapiede più vicino, senza salti.
-    function rejoinFoot(p) {
+    // 0.8.0: con (ax, ay) si sceglie il tratto che va più in quella direzione.
+    function rejoinFoot(p, ax, ay) {
       const n2 = footGraph && RG().nearestNode(footGraph, p.x, p.y);
       if (n2 && n2.edges.length) {
         p.edge = n2.edges[Math.floor(Math.random() * n2.edges.length)];
+        if (ax !== undefined) {
+          let best = -Infinity;
+          for (const e of n2.edges) {
+            const q = RG().pointAt(e, Math.min(3, e.len), e.a === n2 ? 1 : -1);
+            const sc = q.hx * ax + q.hy * ay;
+            if (sc > best) {
+              best = sc;
+              p.edge = e;
+            }
+          }
+        }
         p.dir = p.edge.a === n2 ? 1 : -1;
         p.s = 0;
         p.side = 0;
@@ -1552,13 +1973,40 @@
       const sideNow = (p.x - cx) * n[0] + (p.y - cy) * n[1] > 0 ? 1 : -1;
       const off = Math.max(-1.2, Math.min(1.2, (p.x - cx) * dir[0] + (p.y - cy) * dir[1]));
       const half = 4.5;
+      const lit = clusters.some((k) => Math.hypot(k.x - cx, k.y - cy) < 30);
       return {
         to: [cx - n[0] * sideNow * half + dir[0] * off, cy - n[1] * sideNow * half + dir[1] * off],
         roadHeading: Math.atan2(dir[0], dir[1]),
-        wait: clusters.some((k) => Math.hypot(k.x - cx, k.y - cy) < 30),
+        wait: lit,
+        lit, // 0.8.0: strisce col semaforo (altrimenti si guarda prima di passare)
+        cx,
+        cy,
+        looked: 0,
         waited: 0,
         delay: delay || 0,
       };
+    }
+
+    // 0.8.0: arriva qualcuno sulle strisce (`c`)? Veicoli che si avvicinano
+    // ancora veloci (chi si sta fermando per lasciar passare non conta più
+    // quando è quasi fermo) e l'auto di chi gioca.
+    function trafficComing(c) {
+      for (const o of vehicles) {
+        if (o.speed < 1.5 || o.free || o.crashed) continue;
+        if (Math.abs(o.x - c.cx) > 45 || Math.abs(o.y - c.cy) > 45) continue;
+        const r = rel(o, c.cx, c.cy);
+        if (r.along > -1 && r.along < o.speed * 3.5 + 4 && Math.abs(r.lat) < 6) return true;
+      }
+      const sh = shapeNow;
+      const sp = (car.speedKmh || 0) / 3.6;
+      if (sh && sp > 1.5) {
+        const dx = c.cx - car.x;
+        const dy = c.cy - car.y;
+        const al = dx * sh.fwd[0] + dy * sh.fwd[1];
+        const la = Math.abs(dx * sh.right[0] + dy * sh.right[1]);
+        if (al > -1 && al < sp * 3.5 + 4 && la < 6) return true;
+      }
+      return false;
     }
 
     function placePed(p) {
@@ -1668,6 +2116,21 @@
           st.wait = true;
           return;
         }
+        // 0.8.0: strisce senza semaforo: prima di scendere si guarda e si
+        // aspetta che chi arriva si fermi o passi (dopo 20 s si va comunque)
+        if (!c.lit && !c.started) {
+          if (c.looked < 20 && trafficComing(c)) {
+            c.looked += dt;
+            p.lookWait = true;
+            st.wait = true;
+            const ang = Math.atan2(Math.sin(clock * 0.9), 1) * 0.9; // gira la testa a destra e a sinistra
+            st.look = ang;
+            return;
+          }
+          c.started = true;
+          p.lookWait = false;
+        }
+        p.crossing = true;
         const tx = c.to[0] - p.x;
         const ty = c.to[1] - p.y;
         const l = Math.hypot(tx, ty);
@@ -1675,6 +2138,8 @@
         const sp = p.speed * (st.rain ? 1.3 : 1.15) * (hornNear ? 1.5 : 1);
         if (l < 0.3) {
           p.cross = null;
+          p.crossing = false;
+          p.lookWait = false;
           p.crossCool = rnd(20, 50);
           rejoinFoot(p);
         } else {
@@ -1736,12 +2201,36 @@
         return;
       }
       if (p.flee !== undefined && p.flee <= 0) {
-        removePed(p);
-        return;
+        // 0.8.0: finita la fuga sparisce solo fuori vista; altrimenti torna a camminare
+        if (outOfSight(p.x, p.y) || !p.fleeFoot) {
+          if (outOfSight(p.x, p.y)) {
+            removePed(p);
+            return;
+          }
+          p.flee = 0.5; // ancora a vista e fuori dal marciapiede: corre ancora un po'
+        } else {
+          p.flee = undefined;
+          p.fleeFoot = false;
+          p.speed = rnd(1.2, 1.6);
+          p.nextPause = rnd(20, 60);
+          p.crossCool = rnd(20, 40);
+        }
       }
       if (p.flee > 0) {
-        // autista a cui hanno preso l'auto: scappa
+        // autista a cui hanno preso l'auto: scappa. 0.8.0: scende dall'auto,
+        // poi corre lungo il marciapiede (non attraverso la strada)
         p.flee -= dt;
+        if (!p.fleeFoot && p.flee < 4.8 && footGraph && footGraph.edges.length) {
+          rejoinFoot(p, p.fx, p.fy);
+          p.fleeFoot = true;
+        }
+        if (p.fleeFoot) {
+          st.run = true;
+          p.dodgeX *= 1 - Math.min(1, dt * 1.5);
+          p.dodgeY *= 1 - Math.min(1, dt * 1.5);
+          walkAlong(p, 4 * dt);
+          return;
+        }
         p.x += p.fx * 4.5 * dt;
         p.y += p.fy * 4.5 * dt;
         p.hx = p.fx;
@@ -1824,7 +2313,12 @@
         if (od < 0.9 && ox * p.hx + oy * p.hy > 0) p.side += (p.side > o.side ? 1 : -1) * dt * 0.8;
       }
       p.side = Math.max(-1.6, Math.min(1.6, p.side));
-      p.s += p.speed * (world.weather === "pioggia" ? 1.25 : 1) * dt;
+      walkAlong(p, p.speed * (world.weather === "pioggia" ? 1.25 : 1) * dt);
+    }
+
+    // Avanza lungo i marciapiedi di `dist` metri.
+    function walkAlong(p, dist) {
+      p.s += dist;
       if (p.s > p.edge.len) {
         const node = p.dir > 0 ? p.edge.b : p.edge.a;
         const nx = RG().nextEdge(node, p.edge, [p.hx, p.hy], null, null);
@@ -1887,17 +2381,26 @@
     }
 
     function updateVigile() {
+      // 0.8.0: il vigile arriva e se ne va solo fuori vista
+      if (vigile) {
+        const dv = Math.hypot(vigile.x - car.x, vigile.y - car.y);
+        if (dv > DESPAWN && (outOfSight(vigile.x, vigile.y) || dv > DESPAWN + 80)) {
+          scene.remove(vigile.mesh.root);
+          vigile = null;
+        }
+        return;
+      }
+      if (Math.random() >= 0.01) return;
       const near = clusters.filter((c) => Math.hypot(c.x - car.x, c.y - car.y) < 180);
-      if (vigile && Math.hypot(vigile.x - car.x, vigile.y - car.y) > DESPAWN) {
-        scene.remove(vigile.mesh.root);
-        vigile = null;
-      }
-      if (!vigile && near.length && Math.random() < 0.01) {
-        const c = pick(near);
-        const mesh = window.Meshes.person({ shirt: 0x1d2b52, pants: 0x1d2b52, helmet: true, gloves: true });
-        vigile = { mesh, x: c.x + 2, y: c.y + 2 };
-        scene.add(mesh.root);
-      }
+      if (!near.length) return;
+      const c = pick(near);
+      // al centro dell'incrocio vero (il nodo delle strade), dove le auto gli girano attorno
+      const n = graph && RG().nearestNode(graph, c.x, c.y);
+      const at = n && Math.hypot(n.x - c.x, n.y - c.y) < 25 ? n : c;
+      if (!outOfSight(at.x, at.y)) return;
+      const mesh = window.Meshes.person({ shirt: 0x1d2b52, pants: 0x1d2b52, helmet: true, gloves: true });
+      vigile = { mesh, x: at.x, y: at.y, cluster: c };
+      scene.add(mesh.root);
     }
 
     // --- Eventi: strada chiusa con le transenne ---
@@ -2019,7 +2522,8 @@
         const adt = v.animDt;
         if (animNow) v.animDt = 0;
         if (v.mesh.anim && animNow) v.mesh.anim(adt, sp, {
-          night, braking: (v.braking || v.speed < 2) && !v.crashed, hazard: v.hazard, siren: v.siren, crashed: v.crashed,
+          // 0.8.0: lampeggianti accesi anche a sirena spenta (soccorso, posto di blocco che si smonta)
+          night, braking: (v.braking || v.speed < 2) && !v.crashed && v.parkState !== "stay", hazard: v.hazard, siren: v.siren || !!v.lightsOnly, crashed: v.crashed,
           indicator: v.indicator || 0,
           steer: Math.max(-0.5, Math.min(0.5, sp > 0.5 ? (v.yawS * 2.6) / sp : 0)),
           pitch: Math.max(-0.04, Math.min(0.04, -(v.acc || 0) * 0.006)),
@@ -2065,7 +2569,18 @@
         vigile.mesh.root.position.set(vigile.x - pose.x, 0, vigile.y - pose.y);
         // gesti che cambiano: avanti / stop col palmo / girarsi
         const t = clock * 2;
-        const phaseV = Math.floor(clock / 4) % 3;
+        // 0.8.0: i gesti seguono il semaforo dell'incrocio: fa passare chi ha
+        // il verde (girato di fianco al suo flusso), alza il braccio col giallo
+        const vc = vigile.cluster;
+        let phaseV = Math.floor(clock / 4) % 3;
+        let faceV = phaseV === 2 ? Math.PI / 2 : 0;
+        if (vc) {
+          const lt = (clock + vc.offset) % LIGHT_CYCLE;
+          const axisA = lt < 20;
+          const inPhase = axisA ? lt : lt - 20;
+          phaseV = inPhase >= 17 ? 1 : inPhase < 3 ? 0 : 2;
+          faceV = phaseV === 1 ? (axisA ? vc.ref : vc.ref + Math.PI / 2) : axisA ? vc.ref + Math.PI / 2 : vc.ref;
+        }
         const arms = vigile.mesh.arms;
         if (phaseV === 0) {
           arms[0].rotation.set(0, 0, -1.2 - 0.3 * Math.sin(t));
@@ -2078,7 +2593,7 @@
           arms[0].rotation.set(0, 0, -0.2);
           arms[1].rotation.set(0, 0, 1.5 + 0.4 * Math.sin(t * 2)); // fa cenno di passare
         }
-        vigile.mesh.root.rotation.y = phaseV === 2 ? Math.PI / 2 : 0;
+        vigile.mesh.root.rotation.y = faceV;
       }
       if (event) for (const m of event.meshes) {
         m.root.position.set(m.root.userData.x - pose.x, 0, m.root.userData.y - pose.y);
@@ -2148,8 +2663,20 @@
       const hour = world.hour();
       const deepNight = hour >= 1 && hour < 5;
       const wantCars = Math.round(16 * w.traffic * k);
+      wxNow = weatherFactor();
       const counts = {};
-      for (const v of vehicles) counts[v.kind] = (counts[v.kind] || 0) + 1;
+      parkedCount = 0;
+      for (const v of vehicles) {
+        // le auto parcheggiate non contano tra quelle che girano
+        if (v.parkState === "stay" || v.parkState === "in") {
+          parkedCount++;
+          continue;
+        }
+        counts[v.kind] = (counts[v.kind] || 0) + 1;
+      }
+      // 0.8.0: pedoni sulle strisce, per chi guida
+      crossers.length = 0;
+      for (const p of peds) if (p.cross && (p.crossing || p.lookWait)) crossers.push(p);
       const carW = (e) => (CAR_W[e.cls] !== undefined ? CAR_W[e.cls] : 0.5);
       // comparse (una per giro, per non bloccare il disegno)
       if ((counts.auto || 0) < wantCars) {
@@ -2192,6 +2719,23 @@
           placeOnEdge(v2);
         }
       }
+      // 0.8.0: auto parcheggiate lungo il marciapiede (compaiono solo fuori vista)
+      if (parkedCount < Math.min(MAX_PARKED, Math.round(7 * w.traffic)) && Math.random() < dt * 0.6) {
+        const at = spawnPointOn(graph, (e) => PARK_CLS.has(e.cls) && e.len > 30 && !(e.oneway && MULTI.has(e.cls)));
+        if (at && at.s > 8 && at.s < at.e.len - 15) {
+          const p = RG().pointAt(at.e, at.s, at.dir);
+          const pl = at.e.oneway ? 2.4 : 3.5;
+          const px = p.x + p.hy * pl;
+          const py = p.y - p.hx * pl;
+          if (!vehicles.some((o) => Math.abs(o.x - px) < 7 && Math.abs(o.y - py) < 7)) {
+            const pv = addVehicle("auto", at, { parkState: "stay", parkT: rnd(30, 200), speed: 0 });
+            pv.lane = parkLane(pv);
+            pv.laneCtl = true;
+            placeOnEdge(pv);
+          }
+        }
+      }
+      updateRescue(dt);
       ambulanceTimer -= dt;
       if (ambulanceTimer <= 0) {
         ambulanceTimer = rnd(120, 240);
@@ -2434,7 +2978,8 @@
       // Si sale su un veicolo: sparisce dal traffico, chi guidava scappa.
       takeVehicle(v) {
         removeVehicle(v);
-        if (v.parkedPlayer) return;
+        // 0.8.0: un'auto parcheggiata è vuota: nessun autista che scappa
+        if (v.parkedPlayer || v.parkState === "stay") return;
         if (scene) {
           const mesh = window.Meshes.person();
           const away = Math.atan2(v.x - car.x, v.y - car.y) + rnd(-0.5, 0.5);

@@ -5,7 +5,8 @@
 // cambiata), montanti del parabrezza, specchietto interno con un riflesso
 // finto della strada dietro, bocchette, schermo con ora e marcia, cofano,
 // mani sul volante (la destra va sulla leva quando si cambia),
-// tergicristalli e crepe nel parabrezza dopo un urto frontale.
+// tergicristalli che spazzano le gocce di pioggia, spie (freno a mano, ABS,
+// controllo di trazione) e crepe nel parabrezza dopo un urto frontale.
 //
 // Mapbox non porta la telecamera sotto ~4,45 m (misurato) e ha un campo
 // visivo stretto: l'abitacolo si disegna quindi in un livello sopra la
@@ -189,6 +190,29 @@
     g.fill();
   }
 
+  // Gocce sul vetro: coordinate del piano (metri, x destra, y su lungo il
+  // vetro). La texture è girata in orizzontale (scena specchiata), quindi
+  // la x del disegno va al contrario.
+  function drawRain(rain, night) {
+    const g = rain.ctx;
+    const cw = rain.canvas.width;
+    const ch = rain.canvas.height;
+    g.clearRect(0, 0, cw, ch);
+    const k = cw / rain.PW;
+    for (const d of rain.drops) {
+      const px = (0.5 - d.x / rain.PW) * cw;
+      const py = (0.5 - d.y / rain.PH) * ch;
+      const r = Math.max(1, d.r * k);
+      const a = Math.min(1, d.life / 2);
+      g.fillStyle = night ? `rgba(255,205,150,${0.22 * a})` : `rgba(205,222,240,${0.3 * a})`;
+      g.beginPath();
+      g.ellipse(px, py, r, r * (d.slide ? 1.6 : 1), 0, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = `rgba(255,255,255,${0.55 * a})`;
+      g.fillRect(px - r * 0.4, py - r * 0.5, Math.max(1, r * 0.4), Math.max(1, r * 0.4));
+    }
+  }
+
   function build(model, colorHex) {
     const b = model.body;
     const { W, beltY, roofY } = b;
@@ -305,6 +329,22 @@
     crackPlane.rotation.x = slope;
     crackPlane.visible = false;
     group.add(crackPlane);
+    // Gocce di pioggia sul parabrezza (stessa posizione delle crepe): si
+    // posano, in velocità salgono spinte dall'aria, i tergicristalli le
+    // portano via dove passano.
+    const rain = { canvas: document.createElement("canvas"), drops: [], dirty: true, age: 0, PW: W * 0.84, PH: glassH * 0.95, pivots: [] };
+    rain.canvas.width = 512;
+    rain.canvas.height = 256;
+    rain.ctx = rain.canvas.getContext("2d");
+    rain.texture = new THREE.CanvasTexture(rain.canvas);
+    rain.plane = new THREE.Mesh(
+      new THREE.PlaneGeometry(rain.PW, rain.PH),
+      new THREE.MeshBasicMaterial({ map: rain.texture, transparent: true, depthWrite: false, side: THREE.DoubleSide })
+    );
+    rain.plane.position.copy(crackPlane.position);
+    rain.plane.rotation.x = slope;
+    rain.plane.visible = false;
+    group.add(rain.plane);
     const wiperMount = new THREE.Group();
     wiperMount.position.set(0, beltY + 0.03, zWind - 0.02);
     wiperMount.rotation.x = slope;
@@ -319,6 +359,13 @@
       pivot.rotation.z = 0.06;
       wiperMount.add(pivot);
       wipers.push(pivot);
+    }
+    // perni dei tergicristalli nel riferimento del vetro con le gocce
+    group.updateMatrixWorld(true);
+    for (const p of wipers) {
+      const v = p.getWorldPosition(new THREE.Vector3());
+      rain.plane.worldToLocal(v);
+      rain.pivots.push([v.x, v.y]);
     }
 
     // Montanti del parabrezza e bordo del tetto
@@ -390,7 +437,7 @@
     }
 
     return {
-      group, wheel, dial, handR, knob, crack, crackPlane, wipers, rear, screen,
+      group, wheel, dial, handR, knob, crack, crackPlane, wipers, rear, screen, rain,
       eye: new THREE.Vector3(-0.36, beltY + 0.42, zWind - 1.15),
     };
   }
@@ -439,6 +486,7 @@
     let rearAge = 1;
     let screenAge = 2;
     let lastGear = null;
+    let prevWiperA = 0; // angolo dei tergicristalli al disegno prima
     const tmpA = new THREE.Vector3();
     const tmpB = new THREE.Vector3();
 
@@ -523,6 +571,16 @@
               g.fillStyle = on ? (i < 2 ? "#3fdc5a" : i < 4 ? "#ffb000" : "#ff3a2a") : "#26282d";
               g.fill();
             }
+            // spie: freno a mano (rossa), ABS e controllo di trazione (gialle,
+            // la TC lampeggia mentre interviene); spente restano grigio scuro
+            const warn = (txt, wx, wy, on, col) => {
+              g.font = "bold 15px Arial";
+              g.fillStyle = on ? col : "#2a2c31";
+              g.fillText(txt, wx, wy);
+            };
+            warn("(P)", 236, 158, !!car.handbrake, "#ff3a2a");
+            warn("ABS", 278, 158, !!car.absActive, "#ffb000");
+            warn("TC", 256, 182, !!car.tcActive && Math.floor(performance.now() / 120) % 2 === 0, "#ffb000");
             parts.dial.texture.needsUpdate = true;
           }
           // specchietto e schermo del centro
@@ -567,6 +625,71 @@
           if (!wipersOn && wiperT % (Math.PI * 2) < 0.1) wiperT = 0;
           const a = 0.06 + 1.45 * (0.5 - 0.5 * Math.cos(wiperT));
           for (const w of parts.wipers) w.rotation.z = a;
+        }
+        // gocce di pioggia: con i tergicristalli accesi piove
+        const rain = parts.rain;
+        if (rain) {
+          const dts = dt || 0.016;
+          const kmh = car ? Math.abs(car.speedKmh || 0) : 0;
+          if (wipersOn) {
+            let n = (25 + kmh * 0.4) * dts;
+            while (n > 0 && rain.drops.length < 220) {
+              if (n < 1 && Math.random() > n) break;
+              n -= 1;
+              rain.drops.push({
+                x: (Math.random() - 0.5) * rain.PW,
+                y: (Math.random() - 0.5) * rain.PH,
+                r: 0.004 + Math.random() * 0.008,
+                life: 8 + Math.random() * 6,
+                slide: false,
+              });
+              rain.dirty = true;
+            }
+          }
+          // in velocità l'aria spinge le gocce su per il vetro
+          const push = kmh > 45 ? ((kmh - 45) / 3.6) * 0.012 : 0;
+          // spazzata: via le gocce nell'arco passato dal braccio
+          const a = parts.wipers.length ? parts.wipers[0].rotation.z : 0;
+          const lo = Math.min(prevWiperA, a) - 0.03;
+          const hi = Math.max(prevWiperA, a) + 0.03;
+          const sweeping = Math.abs(a - prevWiperA) > 1e-4;
+          prevWiperA = a;
+          for (let i = rain.drops.length - 1; i >= 0; i--) {
+            const d = rain.drops[i];
+            let gone = false;
+            if (!wipersOn) d.life -= dts; // smesso di piovere: asciugano
+            if (push > 0) {
+              d.y += push * dts * (d.r / 0.008);
+              d.slide = true;
+              rain.dirty = true;
+            }
+            if (d.life <= 0 || d.y > rain.PH / 2) gone = true;
+            if (!gone && sweeping) {
+              for (const [px, py] of rain.pivots) {
+                const dx = d.x - px;
+                const dy = d.y - py;
+                const ang = Math.atan2(dy, dx);
+                if (Math.hypot(dx, dy) < 0.64 && ang >= lo && ang <= hi) {
+                  gone = true;
+                  break;
+                }
+              }
+            }
+            if (gone) {
+              rain.drops.splice(i, 1);
+              rain.dirty = true;
+            } else if (!wipersOn && d.life < 2) {
+              rain.dirty = true; // sfuma mentre asciuga
+            }
+          }
+          rain.age += dts;
+          if (rain.dirty && rain.age > 0.06) {
+            rain.age = 0;
+            rain.dirty = false;
+            drawRain(rain, night);
+            rain.texture.needsUpdate = true;
+          }
+          rain.plane.visible = rain.drops.length > 0;
         }
         const rad = Math.PI / 180;
         const fov = mapFovYDeg * FOV_SCALE;

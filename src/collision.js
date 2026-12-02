@@ -43,6 +43,24 @@ function collideCarPolygon(car, poly) {
   const vx = useVel ? vel[0] / vLen : 0;
   const vy = useVel ? vel[1] / vLen : 0;
 
+  // 0.8.0 — Scarto veloce: se il riquadro dell'auto e quello dell'edificio
+  // non si toccano, niente da fare (si evitano i test punto per punto).
+  const per = car.perimeter || [];
+  if (per.length && poly.length) {
+    let cMinX = Infinity;
+    let cMinY = Infinity;
+    let cMaxX = -Infinity;
+    let cMaxY = -Infinity;
+    for (const [cx, cy] of per) {
+      if (cx < cMinX) cMinX = cx;
+      if (cx > cMaxX) cMaxX = cx;
+      if (cy < cMinY) cMinY = cy;
+      if (cy > cMaxY) cMaxY = cy;
+    }
+    const pb = poly.bbox || bboxOf(poly);
+    if (Number.isFinite(cMinX) && !bboxIntersects({ minX: cMinX, minY: cMinY, maxX: cMaxX, maxY: cMaxY }, pb, 0.05)) return null;
+  }
+
   // 1) Punti del perimetro dell'auto dentro l'edificio: spingi fuori verso il lato più vicino.
   for (const [cx, cy] of car.perimeter) {
     if (!pointInPolygon(cx, cy, poly)) continue;
@@ -95,7 +113,15 @@ function collideCarPolygon(car, poly) {
     if (penF <= 0 || penR <= 0) continue;
     let push;
     let depth;
-    if (penF < penR) {
+    // 0.8.0 — Pilastro preso col muso andando dritti: lo spigolo è entrato
+    // dal davanti, quindi si torna indietro anche se il fianco è appena più
+    // vicino (prima l'auto veniva spostata di lato e "scivolava" attorno).
+    let preferFwd = penF < penR;
+    if (!preferFwd && useVel && penF < penR * 1.6) {
+      const vF = vx * car.fwd[0] + vy * car.fwd[1];
+      if (Math.abs(vF) > 0.8 && lf * vF > 0) preferFwd = true;
+    }
+    if (preferFwd) {
       depth = penF;
       const s = lf > 0 ? -1 : 1;
       push = [car.fwd[0] * depth * s, car.fwd[1] * depth * s];
@@ -115,7 +141,8 @@ function collideCarPolygon(car, poly) {
   // un filo in più, così al passo dopo l'auto è davvero fuori
   const len = Math.hypot(best[0], best[1]) || 1;
   const k = (len + 0.01) / len;
-  return { mtv: [best[0] * k, best[1] * k], depth: bestDepth, point: bestPoint };
+  // normal: direzione (unitaria) in cui l'auto viene spinta fuori
+  return { mtv: [best[0] * k, best[1] * k], depth: bestDepth, point: bestPoint, normal: [best[0] / len, best[1] / len] };
 }
 
 function bboxOf(poly) {

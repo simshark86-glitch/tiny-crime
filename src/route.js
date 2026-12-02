@@ -276,6 +276,18 @@
         currentStreet: current ? current.name : "", // la via in cui si è
         nextStreet: next ? next.name : "", // la via in cui si gira alla prossima svolta
         nextDistance: Math.max(0, next.along - p.along),
+        // punto della prossima manovra (metri locali), per la minimappa
+        nextPoint: (() => {
+          const at = next.along;
+          for (let i = 0; i < r.pts.length - 1; i++) {
+            if (r.cum[i + 1] >= at) {
+              const seg = r.cum[i + 1] - r.cum[i] || 1;
+              const k = (at - r.cum[i]) / seg;
+              return [r.pts[i][0] + (r.pts[i + 1][0] - r.pts[i][0]) * k, r.pts[i][1] + (r.pts[i + 1][1] - r.pts[i][1]) * k];
+            }
+          }
+          return r.pts[r.pts.length - 1];
+        })(),
         lanes,
         speedLimit,
         arrived: this.arrived,

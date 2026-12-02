@@ -369,6 +369,16 @@
       indicator = other ? 2 : indicator === dir ? 0 : dir; // Q+E insieme = quattro frecce
       indicatorArmed = false;
     }
+    if (e.code === "KeyK") {
+      // modalità foto: sparisce tutta l'interfaccia, resta solo la scena
+      const on = document.body.classList.toggle("photo");
+      if (on) setTimeout(() => toast("Modalità foto: K per tornare"), 0);
+    }
+    if (cruiseKmh && (e.code === "Equal" || e.code === "NumpadAdd" || e.code === "Minus" || e.code === "NumpadSubtract")) {
+      const up = e.code === "Equal" || e.code === "NumpadAdd";
+      cruiseKmh = Math.max(20, Math.min(250, Math.round((cruiseKmh + (up ? 5 : -5)) / 5) * 5));
+      flashMessage(`Regolatore a ${cruiseKmh} km/h`);
+    }
     if (e.code === "KeyL" && !onFoot.active) {
       // regolatore di velocità: tiene quella attuale, sopra i 20 km/h
       if (cruiseKmh) {
@@ -393,6 +403,13 @@
     if (GAME_KEYS.has(e.code)) e.preventDefault();
     keys[e.code] = false;
     if (e.code === "KeyH") carAudio.setHorn(false);
+  });
+  // Joystick staccato mentre si guida: pausa, così l'auto non resta col gas
+  window.addEventListener("gamepaddisconnected", () => {
+    if (menu && menu.started && !paused && !mapMode) {
+      openMenu();
+      toast("Joystick scollegato: gioco in pausa");
+    }
   });
   // Se la finestra perde il focus (alt-tab ecc.) rilascia tutti i tasti,
   // altrimenti l'auto potrebbe restare "incollata" con l'acceleratore giù.
@@ -1154,6 +1171,8 @@
 
   let navAge = Infinity;
   const navNextStreet = document.getElementById("nav-next-street");
+  let navDinged = null; // manovra già annunciata col "ding"
+  let navNext = null; // { point, distance } della prossima svolta
   const navStreet = document.getElementById("nav-street");
   function updateNavigation(dt) {
     guide.animate(dt);
@@ -1162,6 +1181,7 @@
     if (navAge < 0.15) return;
     navAge = 0;
     const p = guide.progress(car.x, car.y);
+    if (!p || p.arrived || !p.joined || p.offRoute) navNext = null;
     // via della prossima svolta e via in cui si è (solo sul percorso)
     const onRoute = p && !p.arrived && p.joined && !p.offRoute;
     navNextStreet.hidden = !(onRoute && p.nextStreet && p.next.type !== "arrive");
@@ -1214,6 +1234,12 @@
       }
       return;
     }
+    // "ding" discreto a 90 m dalla svolta, una volta per manovra
+    if (p.nextDistance < 90 && p.next !== navDinged && p.next.type !== "arrive") {
+      navDinged = p.next;
+      carAudio.playNavDing();
+    }
+    navNext = { point: p.nextPoint, distance: p.nextDistance };
     const angle = maneuverAngle(p.next.type, p.next.modifier);
     navArrow.style.visibility = angle === null ? "hidden" : "visible";
     if (angle !== null) navArrow.style.transform = `rotate(${angle}deg)`;
@@ -1257,7 +1283,8 @@
       autoHazard -= dt;
       if (autoHazard <= 0 && indicator === 2) indicator = 0;
     }
-    st.brake = input.brake > 0.05 || input.handbrake || (car.gear === 0 && input.throttle === 0 && car.u < -0.3);
+    // a piedi l'auto è parcheggiata: stop spenti (prima restavano accesi col freno a mano)
+    st.brake = !onFoot.active && !destroyed && (input.brake > 0.05 || input.handbrake || (car.gear === 0 && input.throttle === 0 && car.u < -0.3));
     indicatorTime = indicator === -1 || indicator === 1 ? indicatorTime + dt : 0;
     if (indicatorTime > 12) indicator = 0;
     st.reverse = car.gear === 0;
@@ -1354,6 +1381,7 @@
     Object.assign(look, next);
     window.CarModels.applyCarPhysics(car, look.modelId);
     car.setup = Object.assign({}, SET.setup);
+    carAudio.setProfile(look.modelId); // motore e clacson del mezzo
     if (car3d) car3d.setLook(lookFor3d());
     hoodView.setLook(look.modelId, look.color);
     applyView();
@@ -1508,6 +1536,8 @@
       if (firstPlay) {
         firstPlay = false;
         camHeading = car.headingDeg;
+        const bonus = C.dailyBonus ? C.dailyBonus() : 0;
+        if (bonus) setTimeout(() => toast(`Premio del giorno: +${bonus} € del gioco`), 1200);
         if (resumeMission) setTimeout(() => missions.start(resumeMission, true), 2500);
       }
     },
@@ -1580,6 +1610,9 @@
 
   // Statistiche: si aggiornano guidando e si salvano ogni tanto
   let statsSaveAge = 0;
+  const SESSION = (window.TinySession = { distanceM: 0, driveTimeS: 0, topSpeedKmh: 0, startedAt: Date.now() });
+  let recordPending = 0;
+  let recordAge = 0;
   let xpDist = 0;
   let driftTime = 0;
   let lastStatsImpact = 0;
@@ -1592,7 +1625,21 @@
       C.addXp(1, "strada");
     }
     if (v > 1) STATS.driveTimeS += dt;
-    if (v > STATS.topSpeedKmh) STATS.topSpeedKmh = v;
+    // questa partita: strada, tempo e velocità massima (Statistiche)
+    SESSION.distanceM += (v / 3.6) * dt;
+    if (v > 1) SESSION.driveTimeS += dt;
+    if (v > SESSION.topSpeedKmh) SESSION.topSpeedKmh = v;
+    if (v > STATS.topSpeedKmh) {
+      // nuovo record di sempre: si annuncia quando smette di salire
+      if (STATS.topSpeedKmh > 60) recordPending = v;
+      STATS.topSpeedKmh = v;
+      recordAge = 0;
+    }
+    recordAge += dt;
+    if (recordPending && recordAge > 2.5) {
+      toast(`Nuovo record di velocità: ${Math.round(recordPending)} km/h`);
+      recordPending = 0;
+    }
     if (car.impactCount !== lastStatsImpact) {
       lastStatsImpact = car.impactCount;
       if (car.lastImpact > 4) STATS.crashes += 1;
@@ -1895,7 +1942,9 @@
     if (s > 5) {
       const w = car.nearestWheel(p[0], p[1]);
       car.wheelDamage[w] = Math.min(1, car.wheelDamage[w] + (s - 5) * 0.08);
-      if (s > 9 && !car.punctured[w] && Math.random() < 0.4) {
+      // foratura solo negli schianti veri (oltre ~50 km/h di urto), e non sempre:
+      // prima bastava un urto medio e succedeva troppo spesso
+      if (s > 14 && !car.punctured[w] && Math.random() < 0.25) {
         car.punctured[w] = true;
         flashMessage("Gomma forata!");
       }
@@ -2537,7 +2586,10 @@
     polishAge = 0;
     // orologio del gioco e meteo
     const h = world.hour();
-    clockEl.textContent = `${String(Math.floor(h)).padStart(2, "0")}:${String(Math.floor((h % 1) * 60)).padStart(2, "0")} · ${WEATHER_LABEL[world.weather] || world.weather}`;
+    const CARD = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"];
+    const hd = onFoot.active ? (onFoot.pos.heading * 180) / Math.PI : car.headingDeg;
+    const card = CARD[Math.round((((hd % 360) + 360) % 360) / 45) % 8];
+    clockEl.textContent = `${String(Math.floor(h)).padStart(2, "0")}:${String(Math.floor((h % 1) * 60)).padStart(2, "0")} · ${WEATHER_LABEL[world.weather] || world.weather} · verso ${card}`;
     // riserva: quanto dista il distributore più vicino
     if (SET.world.fuel && C.fuel < 0.15) {
       const st = props.nearestPlace("benzina", fo.x, fo.y);
@@ -2601,6 +2653,9 @@
 
   // --- Game loop ------------------------------------------------------------
   let fuelChimed = false;
+  let speedWarned = false;
+  let rumbleImpacts = 0;
+  let rumbleBumps = 0;
   const FIXED_DT = 1 / 120;
   let accumulator = 0;
   let lastTime = performance.now();
@@ -2695,10 +2750,35 @@
       const end = guide.route.pts[guide.route.pts.length - 1];
       dots.push({ x: end[0], y: end[1], color: "#1a73e8", r: 5, square: true, edge: true });
     }
-    minimap.update(dt, mmCenter, buildingCache, world.data.roads, guide.route ? guide.route.pts : null, dots, world.night, SET.hud.newRoads ? freshRoads : null, { speedKmh: fo.speedKmh, onFoot: onFoot.active, wanted: traffic.wanted });
+    if (navNext && navNext.point) dots.push({ x: navNext.point[0], y: navNext.point[1], color: "#ffffff", r: 4, edge: true });
+    minimap.update(dt, mmCenter, buildingCache, world.data.roads, guide.route ? guide.route.pts : null, dots, world.night, SET.hud.newRoads ? freshRoads : null, { speedKmh: fo.speedKmh, onFoot: onFoot.active, wanted: traffic.wanted, turnNear: !!(navNext && navNext.distance < 150) });
     updatePolish(dt);
     const model = window.CarModels.CAR_MODELS[look.modelId];
     hud.update(dt, car, SET, view === "alto" ? 0 : camHeading, { vmaxKmh: model && model.measured ? model.measured.vmaxKmh : 240, limit: currentLimit, cruiseKmh });
+    // gomme sul bagnato e raffiche di vento
+    carAudio.setWet(onFoot.active ? 0 : props.wetness || 0);
+    const wnd = world.wind;
+    carAudio.setWind(wnd ? Math.min(1, (Math.hypot(wnd.x || 0, wnd.y || 0) + (wnd.gust || 0)) / 12) : 0);
+    // sopra il limite di 10 km/h: due "bip", una volta finché non si rallenta
+    if (currentLimit && !onFoot.active) {
+      if (car.speedKmh > currentLimit + 10 && !speedWarned) {
+        speedWarned = true;
+        carAudio.playSpeedWarn();
+      } else if (car.speedKmh < currentLimit + 3) {
+        speedWarned = false;
+      }
+    }
+    // auto distrutta o capovolta: quattro frecce da sole
+    if ((destroyed || car.overturned) && indicator !== 2 && !onFoot.active) indicator = 2;
+    // joystick: vibra negli urti e sui cordoli
+    if (car.impactCount !== rumbleImpacts) {
+      rumbleImpacts = car.impactCount;
+      if (car.lastImpact > 1.5) extraControls.rumble(Math.min(1, car.lastImpact / 12), 120 + Math.min(300, car.lastImpact * 25));
+    }
+    if (car.bumpCount !== rumbleBumps) {
+      rumbleBumps = car.bumpCount;
+      extraControls.rumble(Math.min(0.5, 0.15 + (car.lastBump || 0) * 0.4), 70);
+    }
     // frecce col relè, cicalino di retromarcia del furgone, riserva
     carAudio.setIndicator(indicator !== 0 && !onFoot.active && car.engineOn);
     carAudio.setReverseBeeper(look.modelId === "furgone" && car.gear === 0 && car.u < -0.2 && !onFoot.active);

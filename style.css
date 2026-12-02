@@ -1264,3 +1264,9 @@ body.menu-open #target-arrow, body.map-mode #target-arrow, body.menu-open #bust-
 #combo.pop { animation: combo-pop 0.25s ease-out; }
 @keyframes combo-pop { from { transform: translateX(-50%) scale(1.15); } to { transform: translateX(-50%) scale(1); } }
 body.menu-open #combo, body.map-mode #combo { display: none !important; }
+
+/* Modalità foto (K): resta solo la scena */
+body.photo > :not(#map):not(#hood-canvas):not(#weather-canvas):not(#fx-canvas):not(#fx-tint):not(#fx-glare):not(#fx-fade):not(#toast):not(#menu):not(script) {
+  visibility: hidden !important;
+}
+body.photo .mapboxgl-control-container { visibility: hidden; }

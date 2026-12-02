@@ -90,6 +90,33 @@
       this.cityTimer = 4;
       this.surface = "asfalto";
       this.voices = new Map(); // voci di altri veicoli (sirene, clacson)
+      // carattere del mezzo: giri più alti o più bassi, timbro più chiaro o cupo
+      this.profile = { pitch: 1, bright: 0, horn: [415, 494] };
+      this.wetLevel = 0;
+      this.windLevel = 0;
+    }
+
+    // Suono del mezzo: moto più acuta, furgone e 4x4 più cupi, sportiva piena.
+    setProfile(modelId) {
+      const P = {
+        utilitaria: { pitch: 1, bright: 0, horn: [415, 494] },
+        sportiva: { pitch: 0.92, bright: 250, horn: [440, 554] },
+        furgone: { pitch: 0.8, bright: -120, horn: [330, 392] },
+        fuoristrada: { pitch: 0.86, bright: -60, horn: [349, 415] },
+        moto: { pitch: 1.3, bright: 380, horn: [587, 698] },
+      };
+      this.profile = P[modelId] || P.utilitaria;
+      if (this.hornOscs) this.hornOscs.forEach((o, i) => o.frequency.setValueAtTime(this.profile.horn[i], this.ctx.currentTime));
+    }
+
+    // 0..1: quanto è bagnata la strada (fruscio delle gomme sull'acqua)
+    setWet(level) {
+      this.wetLevel = clamp(level || 0, 0, 1);
+    }
+
+    // 0..1: forza del vento (raffiche che si sentono anche da fermi)
+    setWind(level) {
+      this.windLevel = clamp(level || 0, 0, 1);
     }
 
     // Va chiamata dentro un gesto dell'utente (pressione di un tasto).
@@ -252,12 +279,13 @@
 
     buildEffects() {
       const ctx = this.ctx;
-      // Vento
-      const wind = loopNoise(ctx, this.noise);
+      // Vento: soffio basso e cupo (rumore "marrone" filtrato in basso), mai
+      // il fruscio acuto di prima, che dava fastidio
+      const wind = loopNoise(ctx, this.brown);
       this.windFilter = ctx.createBiquadFilter();
-      this.windFilter.type = "bandpass";
-      this.windFilter.frequency.value = 600;
-      this.windFilter.Q.value = 0.7;
+      this.windFilter.type = "lowpass";
+      this.windFilter.frequency.value = 300;
+      this.windFilter.Q.value = 0.3;
       this.windGain = ctx.createGain();
       this.windGain.gain.value = 0;
       wind.connect(this.windFilter).connect(this.windGain).connect(this.bus.effects);
@@ -279,14 +307,34 @@
       hornFilter.type = "bandpass";
       hornFilter.frequency.value = 900;
       hornFilter.Q.value = 0.8;
-      for (const f of [415, 494]) {
+      this.hornOscs = [];
+      for (const f of this.profile.horn) {
         const o = ctx.createOscillator();
         o.type = "triangle";
         o.frequency.value = f;
         o.connect(hornFilter);
         o.start();
+        this.hornOscs.push(o);
       }
       hornFilter.connect(this.hornGain).connect(this.bus.effects);
+
+      // Gomme sul bagnato: fruscio acuto che cresce con la velocità
+      const hiss = loopNoise(ctx, this.noise);
+      const hf = ctx.createBiquadFilter();
+      hf.type = "highpass";
+      hf.frequency.value = 2400;
+      this.hissGain = ctx.createGain();
+      this.hissGain.gain.value = 0;
+      hiss.connect(hf).connect(this.hissGain).connect(this.bus.tires);
+
+      // Ronzio della retromarcia (ingranaggi a denti dritti)
+      this.revOsc = ctx.createOscillator();
+      this.revOsc.type = "sine";
+      this.revOsc.frequency.value = 400;
+      this.revGain = ctx.createGain();
+      this.revGain.gain.value = 0;
+      this.revOsc.connect(this.revGain).connect(this.bus.engine);
+      this.revOsc.start();
 
       // Pioggia: fruscio largo
       const rain = loopNoise(ctx, this.noise);
@@ -596,6 +644,42 @@
       });
     }
 
+    // Navigatore: un "ding" morbido poco prima della svolta.
+    playNavDing() {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      const o = ctx.createOscillator();
+      o.type = "sine";
+      o.frequency.value = 1175;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0, t);
+      g.gain.linearRampToValueAtTime(0.045, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0005, t + 0.7);
+      o.connect(g).connect(this.bus.effects);
+      o.start(t);
+      o.stop(t + 0.75);
+    }
+
+    // Sopra il limite: due "bip" bassi e brevi.
+    playSpeedWarn() {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      for (const st of [0, 0.16]) {
+        const o = ctx.createOscillator();
+        o.type = "sine";
+        o.frequency.value = 740;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0, t + st);
+        g.gain.linearRampToValueAtTime(0.04, t + st + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0005, t + st + 0.12);
+        o.connect(g).connect(this.bus.effects);
+        o.start(t + st);
+        o.stop(t + st + 0.14);
+      }
+    }
+
     // Cambiata: piccolo colpo meccanico della trasmissione.
     playShift(strength) {
       if (!this.started || !this.enabled || this.paused) return;
@@ -774,14 +858,14 @@
         else rpm += 1400 * (this.startTimer / 0.35);
       }
       const rpmN = clamp((rpm - car.idleRpm) / (car.maxRpm - car.idleRpm), 0, 1);
-      const fire = Math.max(10, (rpm / 60) * 2);
+      const fire = Math.max(10, (rpm / 60) * 2) * this.profile.pitch;
       this.engOsc1.frequency.setTargetAtTime(fire, t, tc);
       this.engOsc2.frequency.setTargetAtTime(fire / 2, t, tc);
       this.engOsc3.frequency.setTargetAtTime(fire * 1.006, t, tc);
       const loadTarget = car.shiftTimer > 0 || car.limiter ? 0 : throttle;
       this.load += (loadTarget - this.load) * Math.min(1, 12 * dt);
       const load = this.load;
-      this.engFilter.frequency.setTargetAtTime(180 + rpmN * 800 + load * 600, t, 0.08);
+      this.engFilter.frequency.setTargetAtTime(Math.max(120, 180 + this.profile.bright + rpmN * 800 + load * 600), t, 0.08);
       this.engHighGain.gain.setTargetAtTime(0.25 + load * 0.15, t, tc);
       this.intakeFilter.frequency.setTargetAtTime(400 + rpmN * 1200, t, tc);
       this.intakeGain.gain.setTargetAtTime(load * (0.015 + rpmN * 0.035), t, tc);
@@ -836,9 +920,9 @@
       this.rollGain.gain.setTargetAtTime(clamp(speed / 120, 0, 1) * (cobble ? 0.7 : 0.35), t, 0.1);
 
       // --- Effetti ---
-      const windLevel = clamp((speed - 25) / 150, 0, 1);
-      this.windFilter.frequency.setTargetAtTime(400 + speed * 6, t, 0.2);
-      this.windGain.gain.setTargetAtTime(windLevel * windLevel * (this.interior ? 0.12 : 0.3), t, 0.3);
+      const windLevel = clamp(Math.max((speed - 40) / 160, this.windLevel * 0.2), 0, 1);
+      this.windFilter.frequency.setTargetAtTime(220 + speed * 1.8, t, 0.4);
+      this.windGain.gain.setTargetAtTime(windLevel * windLevel * (this.interior ? 0.03 : 0.07), t, 0.5);
 
       if (car.bumpCount !== this.lastBumpCount) {
         if (this.lastBumpCount !== undefined) this.playThump(car.lastBump);
@@ -851,6 +935,12 @@
       const scrape = clamp(car.scrape / 15, 0, 1);
       this.scrapeFilter.frequency.setTargetAtTime(700 + car.scrape * 60, t, 0.05);
       this.scrapeGain.gain.setTargetAtTime(scrape * 0.25, t, scrape > 0 ? 0.03 : 0.1);
+
+      // --- Bagnato e retromarcia ---
+      this.hissGain.gain.setTargetAtTime(this.wetLevel * clamp(speed / 80, 0, 1) * (this.interior ? 0.05 : 0.11), t, 0.2);
+      const rev = car.gear === 0 && speed > 1 ? clamp(speed / 20, 0, 1) : 0;
+      this.revOsc.frequency.setTargetAtTime(380 + speed * 45, t, 0.05);
+      this.revGain.gain.setTargetAtTime(rev * 0.025, t, 0.08);
 
       // --- Città ---
       this.rainGain.gain.setTargetAtTime((this.rainLevel || 0) * (this.interior ? 0.22 : 0.14), t, 0.5);

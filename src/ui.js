@@ -38,6 +38,8 @@
     ["X / Z", "marcia su / giù (cambio manuale)"],
     ["Q / E", "freccia sinistra / destra (insieme: quattro frecce)"],
     ["L", "regolatore di velocità: tiene la velocità attuale (freno o L per toglierlo)"],
+    ["+ / −", "regolatore acceso: velocità più alta o più bassa di 5 km/h"],
+    ["K", "modalità foto: nasconde tutta l'interfaccia"],
     ["H", "clacson"],
     ["C", "cambia visuale"],
     ["M", "mappa, ricerca e percorso GPS"],
@@ -296,6 +298,14 @@
       const st = window.GameSettings.stats;
       card.append(header("Statistiche", true));
       const items = [
+        ...(window.TinySession
+          ? [
+              ["Questa partita: strada", fmtDistance(window.TinySession.distanceM)],
+              ["Questa partita: tempo alla guida", fmtTime(window.TinySession.driveTimeS)],
+              ["Questa partita: velocità massima", `${Math.round(window.TinySession.topSpeedKmh)} km/h`],
+              ["Questa partita: media", window.TinySession.driveTimeS > 5 ? `${Math.round((window.TinySession.distanceM / window.TinySession.driveTimeS) * 3.6)} km/h` : "—"],
+            ]
+          : []),
         ["Strada percorsa", fmtDistance(st.distanceM)],
         ["Tempo alla guida", fmtTime(st.driveTimeS)],
         ["Velocità massima", `${Math.round(st.topSpeedKmh)} km/h`],

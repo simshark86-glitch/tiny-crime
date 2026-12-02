@@ -42,7 +42,8 @@
       update(dt, car, buildings, roads, route, others, night, fresh, opts) {
         const o2 = opts || {};
         // a piedi si vede più da vicino; in auto lo zoom si allarga con la velocità
-        const wantRange = o2.onFoot ? 75 : RANGE_M + Math.max(0, Math.min(1, ((o2.speedKmh || 0) - 50) / 100)) * 110;
+        // vicino a una svolta del navigatore si stringe per vedere l'incrocio
+        const wantRange = o2.onFoot ? 75 : o2.turnNear ? 95 : RANGE_M + Math.max(0, Math.min(1, ((o2.speedKmh || 0) - 50) / 100)) * 110;
         pulse += dt;
         range += (wantRange - range) * Math.min(1, dt * 1.5);
         if (!visible) return;

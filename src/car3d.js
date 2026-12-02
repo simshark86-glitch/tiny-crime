@@ -8,7 +8,8 @@
 // cielo su cofano, tetto e parabrezza, dettagli per tipo (diffusore e doppio
 // scarico, paraspruzzi e gancio traino, porte a due ante del furgone),
 // ammaccature e pezzi che si staccano negli urti, pilota a bordo che guarda
-// verso la curva, livree,
+// verso la curva, sedili con i poggiatesta, fasci dei fari e riflesso rosso
+// degli stop sull'asfalto col buio, livree,
 // cerchi e vernici a scelta, sporco, tergicristalli, gomme a terra e
 // ribaltamento. Fumo e scintille sono in effects3d.js, l'abitacolo della
 // prima persona in cockpit.js. Le parti ferme si fondono in una mesh per
@@ -119,6 +120,54 @@
     g.fillRect(0, 0, 128, 128);
     sheenTex = new THREE.CanvasTexture(c);
     return sheenTex;
+  }
+
+  // Macchia rossa sull'asfalto dietro l'auto quando gli stop sono accesi
+  // col buio (texture e materiale condivisi: si accende solo la visibilità).
+  let brakeGlowMat = null;
+  function brakeGlowMesh(w, l) {
+    if (!brakeGlowMat) {
+      const c = document.createElement("canvas");
+      c.width = c.height = 64;
+      const g = c.getContext("2d");
+      const grd = g.createRadialGradient(32, 32, 2, 32, 32, 32);
+      grd.addColorStop(0, "rgba(255,255,255,1)");
+      grd.addColorStop(1, "rgba(255,255,255,0)");
+      g.fillStyle = grd;
+      g.fillRect(0, 0, 64, 64);
+      brakeGlowMat = new THREE.MeshBasicMaterial({ color: 0xff1a10, map: new THREE.CanvasTexture(c), transparent: true, opacity: 0.5, depthWrite: false, blending: THREE.AdditiveBlending });
+    }
+    const m = new THREE.Mesh(contactGeo, brakeGlowMat);
+    m.rotation.x = -Math.PI / 2;
+    m.scale.set(w, l, 1);
+    m.visible = false;
+    return m;
+  }
+
+  // Cono di luce di un faro, per la notte: la punta sul faro, sfuma fino a
+  // sparire dieci metri avanti (colori per vertice, somma additiva).
+  let beamGeo = null;
+  let beamMat = null;
+  function headBeam() {
+    if (!beamGeo) {
+      const len = 10;
+      beamGeo = new THREE.ConeGeometry(2.2, len, 18, 1, true);
+      beamGeo.rotateX(-Math.PI / 2); // punta verso −z, base verso +z
+      beamGeo.translate(0, 0, len / 2); // punta sul faro
+      const pos = beamGeo.attributes.position;
+      const col = new Float32Array(pos.count * 3);
+      for (let i = 0; i < pos.count; i++) {
+        const k = Math.max(0, 1 - pos.getZ(i) / len);
+        col[i * 3] = col[i * 3 + 1] = col[i * 3 + 2] = k;
+      }
+      beamGeo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+      beamMat = new THREE.MeshBasicMaterial({ color: 0xfff0c8, vertexColors: true, transparent: true, opacity: 0.2, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending });
+    }
+    const m = new THREE.Mesh(beamGeo, beamMat);
+    m.scale.y = 0.35; // fascio più basso che largo
+    m.rotation.x = 0.07; // puntato un filo verso terra
+    m.visible = false;
+    return m;
   }
 
   // Mezzo tubo aperto sopra la ruota: il passaruota scuro (interno del
@@ -705,6 +754,30 @@
       driver.position.set(-W * 0.22, beltY - 0.3, seatZ);
       body.add(driver);
     }
+    // --- Sedili davanti con i poggiatesta: si vedono dai vetri, anche
+    // quello vuoto del passeggero (si fondono in una mesh) ---
+    {
+      const seatMat = phong(0x26272b, { shininess: 8 });
+      const seatZ = b.style === "furgone" ? L / 2 - 1.25 : b.cabinShift + L * b.cabinLen * 0.08;
+      for (const sx of [-1, 1]) {
+        const back = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.5, 0.1), seatMat);
+        back.position.set(sx * W * 0.22, beltY - 0.02, seatZ - 0.22);
+        back.rotation.x = -0.15; // schienale un po' reclinato
+        const rest = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.08), seatMat);
+        rest.position.set(sx * W * 0.22, beltY + 0.31, seatZ - 0.27);
+        body.add(back, rest);
+      }
+    }
+    // --- Fasci dei fari col buio (solo l'auto di chi gioca) ---
+    const beams = [];
+    if (!opts.driverVariety) {
+      for (const sx of [1, -1]) {
+        const bm = headBeam();
+        bm.position.set(sx * (W / 2 - 0.26), beltY - 0.12, L / 2 + 0.03);
+        body.add(bm);
+        beams.push(bm);
+      }
+    }
 
     // --- Passaruota scuri sopra le ruote (seguono la cassa) ---
     {
@@ -750,15 +823,19 @@
     root.add(shadow);
     // ombra più scura sotto il pianale, tra le ruote
     contact.push(addContact(root, 0, 0, W * 0.9, L * 0.75));
+    // riflesso rosso degli stop sull'asfalto
+    const brakeGlow = brakeGlowMesh(W * 1.5, 3.2);
+    brakeGlow.position.set(0, 0.03, -L / 2 - 1.3);
+    root.add(brakeGlow);
 
     for (const d of detachable) {
       d.parent = d.mesh.parent;
       d.position = d.mesh.position.clone();
       d.rotation = d.mesh.rotation.clone();
     }
-    mergeStatic(body, new Set([lower, ...detachable.map((d) => d.mesh)]));
+    mergeStatic(body, new Set([lower, ...detachable.map((d) => d.mesh), ...beams]));
 
-    return { root, tilt, body, wheels, wipers, driver, lights, paint, plateMat, lower, lowerOriginal, model, detachable, shadow, emergency, contact, sheen };
+    return { root, tilt, body, wheels, wipers, driver, lights, paint, plateMat, lower, lowerOriginal, model, detachable, shadow, emergency, contact, sheen, brakeGlow, beams };
   }
 
   // Moto: telaio, serbatoio, sella, due ruote, manubrio e chi guida.
@@ -932,10 +1009,13 @@
     root.add(shadow);
     mergeStatic(body, new Set([tank]));
     const contact = [addContact(root, 0, half, b.wheelW * 1.8, r * 1.4), addContact(root, 0, -half, b.wheelW * 1.8, r * 1.4)];
+    const brakeGlow = brakeGlowMesh(1.0, 2.2);
+    brakeGlow.position.set(0, 0.03, -b.L / 2 - 0.9);
+    root.add(brakeGlow);
 
     return {
       root, tilt, body, wheels, wipers: [], driver, lights, paint, plateMat,
-      lower: tank, lowerOriginal: tankGeo.attributes.position.array.slice(), model, detachable: [], shadow, bike: true, contact,
+      lower: tank, lowerOriginal: tankGeo.attributes.position.array.slice(), model, detachable: [], shadow, bike: true, contact, brakeGlow, beams: [],
     };
   }
 
@@ -1156,6 +1236,10 @@
         c.lights.head.emissiveIntensity = state.night ? 2.5 : 0.6;
         c.lights.reverse.emissiveIntensity = state.reverse ? 1.8 : 0;
         if (c.lights.stop) c.lights.stop.emissiveIntensity = state.brake ? 2.4 : 0;
+        // col buio: fasci dei fari davanti, stop che arrossano l'asfalto dietro
+        const upright = Math.abs(state.tilt) < (c.bike ? 0.9 : 0.3);
+        if (c.beams) for (const bm of c.beams) bm.visible = state.night && upright;
+        if (c.brakeGlow) c.brakeGlow.visible = state.night && state.brake && upright;
         // riflesso del cielo: col buio quasi sparisce, lo sporco lo spegne
         if (c.sheen) c.sheen.opacity = (state.night ? 0.05 : 0.22) * (1 - 0.8 * state.dirt);
         // ombre a contatto: solo con le ruote a terra

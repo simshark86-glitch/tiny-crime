@@ -17,6 +17,7 @@
     zones: {}, // chiave della zona → miglior media km/h
     visited: [], // celle di 10 m già percorse
     resume: null, // { lng, lat, heading, mission }
+    bonusDay: "", // ultimo giorno (AAAA-MM-GG) in cui si è preso il premio del giorno
   };
 
   // Livelli: XP che servono per arrivarci e cosa si sblocca nel garage.
@@ -109,6 +110,17 @@
       data.money = Math.round((data.money - amount) * 100) / 100;
       dirty = true;
       emit({ type: "money", amount: -amount, reason });
+    },
+    // Premio del giorno: la prima partita di ogni giorno vale 50 € del gioco.
+    // Restituisce i soldi dati (0 se oggi è già stato preso).
+    dailyBonus() {
+      const d = new Date();
+      const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      if (data.bonusDay === day) return 0;
+      data.bonusDay = day;
+      this.addMoney(50, "premio del giorno");
+      save();
+      return 50;
     },
     addXp(n, reason) {
       const before = levelOf(data.xp);
