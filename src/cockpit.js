@@ -397,7 +397,9 @@
     const mStem = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.1, 0.02), darker);
     mStem.position.set(0, 0.07, 0.01);
     mirrorG.add(mirrorBox, mirrorGlass, mStem);
-    group.add(mirrorG);
+    // Specchietto interno tolto: il riflesso era finto e si notava. Il gruppo
+    // resta costruito (nessuno lo aggiunge all'abitacolo).
+    void mirrorG;
 
     // Bocchette dell'aria sul cruscotto (una texture a lamelle condivisa)
     const ventMat = new THREE.MeshLambertMaterial({ map: ventTexture() });

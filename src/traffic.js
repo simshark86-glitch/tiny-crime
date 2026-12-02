@@ -1869,15 +1869,22 @@
       return police || vig;
     }
 
+    const SERIOUS = new Set(["Furto d'auto", "Pedone urtato"]);
     function infraction(reason, stars, needsWitness) {
       if (!S.world.police) return;
       if (clock - lastInfraction < 3) return;
       if (needsWitness && !witnessed(90)) {
         lastInfraction = clock;
+        // Senza pattuglie che vedono, le infrazioni lievi (semaforo rosso,
+        // incidente leggero) non hanno conseguenze: niente passanti che
+        // chiamano la polizia per ogni cosa (era noioso). Solo i fatti gravi
+        // (2 stelle o più, furto, pedone urtato) li denuncia un passante
+        // vicino (entro 25 m) che vede la scena.
+        if (stars < 2 && !SERIOUS.has(reason)) return;
         // un passante che ha visto chiama la polizia (ci mette qualche secondo)
         const fo = focus();
         let best = null;
-        let bestD = 40;
+        let bestD = 25;
         for (const p of peds) {
           if (p.fallen > 0 || p.calling || p.board) continue;
           const d = Math.hypot(p.x - fo.x, p.y - fo.y);
@@ -2175,7 +2182,7 @@
       const policeNear = !hidden && (clock - seenT < 1 || !!heliSees);
       if (wanted > 0) {
         calmTimer = policeNear ? 0 : calmTimer + dt;
-        if (calmTimer > 20) {
+        if (calmTimer > 12) {
           calmTimer = 0;
           setWanted(wanted - 1);
         }
@@ -2191,7 +2198,10 @@
         }
       }
       // pattuglie: una in giro sempre, di più con le stelle
-      const want = wanted > 0 ? Math.min(5, wanted + 1) : 1;
+      // pattuglie: in tempi tranquilli una sola, e solo ogni tanto (metà del
+      // tempo nessuna); ricercati: una per stella, al massimo quattro
+      const idlePatrol = Math.floor(clock / 240) % 2 === 0 ? 1 : 0;
+      const want = wanted > 0 ? Math.min(4, wanted) : idlePatrol;
       const have = vehicles.filter((v) => v.kind === "polizia" && !v.block && !v.chaseTarget).length;
       if (have < want && graph && graph.edges.length) {
         const at = spawnPointOn(graph, (e) => !closed.has(ekey(e)));
@@ -2657,7 +2667,7 @@
       // contatto: inciampa e si siede per terra qualche secondo
       if (d < car.halfWidth + 0.3 && Math.abs(along) < car.halfLength + 0.2 && car.speedKmh > 4) {
         p.fallen = 3;
-          infraction("Pedone urtato", 1, false);
+          infraction("Pedone urtato", 1, true);
         car.u *= 0.85;
         return;
       }

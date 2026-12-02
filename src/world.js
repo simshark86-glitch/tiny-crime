@@ -537,7 +537,14 @@
       // col sereno la chiave segue l'altezza del sole grado per grado
       // (cielo che cambia colore con continuità) e la foschia (stelle)
       const deg = sunEl !== undefined ? Math.round((sunEl * 180) / Math.PI) : null;
-      const fogKey = lv > 0.03 ? `${preset}${Math.round(lv * 12)}` : `no${preset}${deg}|${Math.round(mist * 5)}`;
+      // Mapbox misura la nebbia in multipli della distanza dal punto guardato:
+      // in prima persona quel punto è a ~14 m invece di ~60, e la stessa
+      // nebbia sembrava 4-5 volte più fitta (palazzi spariti a 100 m).
+      // world.fogScale lo compensa (lo imposta il gioco secondo la visuale),
+      // fin dove Mapbox lo permette: la distanza massima è 20 volte quella
+      // del punto guardato (in prima persona circa 280 m).
+      const fk = world.fogScale || 1;
+      const fogKey = (lv > 0.03 ? `${preset}${Math.round(lv * 12)}` : `no${preset}${deg}|${Math.round(mist * 5)}`) + `|${fk}`;
       if (fogKey !== fogSet) {
         fogSet = fogKey;
         const COL = {
@@ -561,13 +568,15 @@
             const s = deg !== null ? skyFor(deg, hr < 12) : null;
             if (s) {
               const stars = Math.max(0, Math.min(1, (-4 - deg) / 8)) * 0.35 * (1 - Math.min(0.8, mist));
-              map.setFog({ range: [8, 20], color: s.horizon, "high-color": s.high, "space-color": s.space, "horizon-blend": s.blend, "star-intensity": Number(stars.toFixed(3)) });
+              map.setFog({ range: fk > 1 ? [14, 20] : [8, 20], color: s.horizon, "high-color": s.high, "space-color": s.space, "horizon-blend": s.blend, "star-intensity": Number(stars.toFixed(3)) });
             } else {
-              map.setFog({ range: [8, 20], color: c1, "high-color": sky, "space-color": sky, "horizon-blend": 0.08, "star-intensity": preset === "night" ? 0.25 : 0 });
+              map.setFog({ range: fk > 1 ? [14, 20] : [8, 20], color: c1, "high-color": sky, "space-color": sky, "horizon-blend": 0.08, "star-intensity": preset === "night" ? 0.25 : 0 });
             }
           } else {
             map.setFog({
-              range: [0.3 + (1 - lv) * 2, 2.5 + (1 - lv) * 8],
+              // Mapbox accetta al massimo 20 (verificato: oltre dà errore e la
+              // nebbia non cambia)
+              range: [Math.min(19, (0.3 + (1 - lv) * 2) * fk), Math.min(20, (2.5 + (1 - lv) * 8) * fk)],
               color: c1,
               "high-color": c2,
               "space-color": sky,

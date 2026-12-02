@@ -504,6 +504,11 @@
   function applyView() {
     hudView.textContent = VIEW_LABELS[view];
     carAudio.setInterior(view === "prima");
+    // nebbia tarata sulla visuale (vedi world.js): in prima persona e sul
+    // muso il punto guardato è vicino, la nebbia va allontanata
+    try {
+      world.fogScale = view === "prima" || view === "muso" ? 4.5 : 1;
+    } catch (e) {} // all'avvio il mondo può non esserci ancora
     // In prima persona l'auto esterna sparisce e compare il cofano visto da dentro.
     if (car3d) car3d.setVisible(onFoot.active || (view !== "prima" && view !== "muso"));
     cinemaSpot = null;
@@ -1948,9 +1953,9 @@
     if (s > 5) {
       const w = car.nearestWheel(p[0], p[1]);
       car.wheelDamage[w] = Math.min(1, car.wheelDamage[w] + (s - 5) * 0.08);
-      // foratura solo negli schianti veri (oltre ~50 km/h di urto), e non sempre:
-      // prima bastava un urto medio e succedeva troppo spesso
-      if (s > 14 && !car.punctured[w] && Math.random() < 0.25) {
+      // foratura solo negli schianti violenti (oltre ~80 km/h di urto) e di
+      // rado: forare spesso era frustrante
+      if (s > 22 && !car.punctured[w] && Math.random() < 0.15) {
         car.punctured[w] = true;
         flashMessage("Gomma forata!");
       }

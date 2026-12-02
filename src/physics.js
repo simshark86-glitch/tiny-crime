@@ -893,7 +893,8 @@ class CarPhysics {
     // 0.8.0: si fora solo con un colpo violento di traverso (oltre 7 m/s
     // verso il cordolo e oltre 60 km/h), e anche lì di rado (al massimo
     // 15%). Strisciare o salire sul marciapiede guidando non fora mai.
-    const punctureChance = lat > 7 && speed * 3.6 > 60 ? Math.min(0.15, 0.05 + (lat - 7) * 0.02) : 0;
+    // 0.9.1: i cordoli non forano più (era frustrante); resta il danno alla ruota
+    const punctureChance = 0;
     if (punctureChance > 0 && Math.random() < punctureChance) {
       const i = side > 0 ? (Math.random() < 0.5 ? 1 : 3) : Math.random() < 0.5 ? 0 : 2;
       if (!this.punctured[i]) {
@@ -902,7 +903,8 @@ class CarPhysics {
       }
     }
     // Scivolando di lato contro il cordolo il cordolo fa da sgambetto
-    if (lateralSpeed > 6 && !this.isBike) this.tip(Math.sign(this.v) || side, (lateralSpeed - 5) * 0.35);
+    // sgambetto del cordolo solo scivolando di lato molto forte (prima bastavano 6 m/s)
+    if (lateralSpeed > 9 && !this.isBike) this.tip(Math.sign(this.v) || side, (lateralSpeed - 8) * 0.3);
     return out;
   }
 
@@ -919,19 +921,28 @@ class CarPhysics {
   updateRoll(dt) {
     const h = this.cgHeight;
     const t2 = this.track / 2;
+    // Accelerazione laterale smussata (~0,15 s): col freno a mano le gomme
+    // riprendono presa di colpo e il picco di un istante ribaltava l'auto
+    // dopo una curva qualsiasi. Si ribalta solo se la spinta dura.
+    if (!Number.isFinite(this.latAccSmooth)) this.latAccSmooth = 0;
+    this.latAccSmooth += (this.tireLatAcc - this.latAccSmooth) * Math.min(1, dt / 0.15);
+    const latAcc = this.latAccSmooth;
     // curva a destra (acc. +): la cassa spinge verso sinistra, si alza la destra
     if (this.roll <= 0 && this.rollRate <= 0) {
       this.roll = 0;
       this.rollRate = 0;
       // Oltre la stabilità statica (con margine, le gomme cedono prima)
-      if (Math.abs(this.tireLatAcc) > (G * t2 * 1.25) / h) {
-        this.rollSide = -Math.sign(this.tireLatAcc);
+      // margine ampio: un'auto da strada non si ribalta in piano curvando
+      // (prima ×1,25, circa 1,7 g; ora ×1,8, circa 2,4 g: in pratica solo
+      // con un cordolo o un urto di traverso)
+      if (Math.abs(latAcc) > (G * t2 * 1.8) / h) {
+        this.rollSide = -Math.sign(latAcc);
         this.rollRate = 0.4;
       }
       return;
     }
     const phi = this.roll;
-    const ay = Math.max(0, -this.tireLatAcc * this.rollSide);
+    const ay = Math.max(0, -latAcc * this.rollSide);
     const inertia = 1.2 * (h * h + t2 * t2);
     const acc = (ay * (t2 * Math.sin(phi) + h * Math.cos(phi)) - G * (t2 * Math.cos(phi) - h * Math.sin(phi))) / inertia;
     this.rollRate += acc * dt;
@@ -1221,7 +1232,7 @@ class CarPhysics {
       // Urto di lato forte: un lato si solleva
       const right = [Math.cos(this.theta), -Math.sin(this.theta)];
       const sideN = nx * right[0] + ny * right[1]; // + = spinto verso destra
-      if (!this.isBike && Math.abs(sideN) > 0.7 && felt > 8) this.tip(Math.sign(sideN), (felt - 7) * 0.12);
+      if (!this.isBike && Math.abs(sideN) > 0.8 && felt > 13) this.tip(Math.sign(sideN), (felt - 12) * 0.1); // solo urti laterali violenti (~47 km/h)
       // Moto: un urto vero fa cadere
       if (this.isBike && felt > 4) this.fall();
     }
