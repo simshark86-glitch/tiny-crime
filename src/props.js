@@ -19,13 +19,27 @@
 //   più ampi, riflesso allungato sul bagnato, doppio alone per i doppi.
 // 0.8: gli autovelox non ci sono più (erano messi a caso dal gioco, non
 //   corrispondevano a quelli veri): niente autovelox né multe.
+// 0.9: nessun oggetto fisso o da spingere in carreggiata. Un solo
+//   controllo (spotFree) per tutto: l'ingombro intero di ogni oggetto deve
+//   stare fuori da tutte le carreggiate vicine (anche pedonali e sterrati,
+//   dove l'auto passa) con 0,6 m di margine, fuori da palazzi, muri e
+//   acqua, e lontano dagli altri oggetti; se non c'è posto, non si mette.
+//   Lampioni a passo regolare sui due lati alternati, cartelli prima degli
+//   incroci, pensiline solo sulle strade dei bus e aperte verso la strada,
+//   isole ecologiche, bidoni in coppia, cestini accanto a panchine e
+//   fermate, rastrelliere davanti a negozi e scuole, tavolini in fila
+//   davanti ai bar, fioriere, panchine e dissuasori nelle zone pedonali.
+//   Modelli uguali nello stesso posto; urti sulla forma vera degli oggetti.
 // ============================================================================
 
 (function () {
   const STEP = 12; // m tra un punto e l'altro lungo le strade
   const NEAR = 150; // oggetti creati entro questa distanza
   const FAR = 240; // e tolti oltre questa
-  const HALF_WIDTH = { motorway: 7.5, motorway_link: 4, trunk: 6.5, trunk_link: 4, primary: 6, primary_link: 4, secondary: 5.5, secondary_link: 4, tertiary: 5, tertiary_link: 4, street: 4, street_limited: 3.5, service: 3 };
+  // Mezze larghezze delle carreggiate: le stesse di traffic.js (semafori), così
+  // arredo e semafori usano la stessa idea di "strada" (prima qui erano più
+  // strette e qualche palo finiva sul bordo della carreggiata vista dal traffico)
+  const HALF_WIDTH = { motorway: 9, motorway_link: 4.5, trunk: 8, trunk_link: 4.5, primary: 7, primary_link: 4.5, secondary: 6, secondary_link: 4.5, tertiary: 5.5, tertiary_link: 4.5, street: 4.5, street_limited: 3.5, service: 3.5 };
   const DRIVABLE = new Set(Object.keys(HALF_WIDTH));
   // Limite presunto per tipo di strada (in città 50 km/h), usato dove Mapbox
   // non dà il limite del percorso.
@@ -64,6 +78,8 @@
       if (st) Object.assign(obj, st);
       items.set(key, obj);
       if (obj.mesh) scene.add(obj.mesh.root);
+      if (obj.parts) obj.wparts = worldParts(obj);
+      occAdd(obj);
       return obj;
     }
 
@@ -73,7 +89,18 @@
       if (o.mesh) scene.remove(o.mesh.root);
       if (o.glow) scene.remove(o.glow.root);
       if (o.glow2) scene.remove(o.glow2.root);
+      occDel(o);
+      if (o.type === "posto") {
+        const i = places.indexOf(o);
+        if (i >= 0) places.splice(i, 1);
+      }
       items.delete(key);
+    }
+    // Parti per gli urti nel mondo (cerchi), dal modello ruotato.
+    function worldParts(o) {
+      const c = Math.cos(o.heading || 0);
+      const s = Math.sin(o.heading || 0);
+      return o.parts.map(([lx, lz, r]) => [o.x + lx * c + lz * s, o.y - lx * s + lz * c, r]);
     }
 
     // --- Lettura delle strade vicine e creazione degli oggetti ---
@@ -87,16 +114,18 @@
       junctions.clear();
       zoneCache.clear();
       for (const r of roads) {
-        if (!DRIVABLE.has(r.cls) || r.pts.length < 2) continue;
+        if (!CLEAR_HW[r.cls] || !r.pts || r.pts.length < 2) continue;
         for (const p of [r.pts[0], r.pts[r.pts.length - 1]]) {
+          if (!isFinite(p[0]) || !isFinite(p[1])) continue;
           const k = `${Math.floor(p[0] / 8)},${Math.floor(p[1] / 8)}`;
           let a = junctions.get(k);
           if (!a) junctions.set(k, (a = []));
-          a.push(p);
+          a.push([p[0], p[1], r.cls]);
         }
       }
     }
-    function nearJunction(x, y, R) {
+    function junctionEnds(x, y, R) {
+      const out = [];
       const cx = Math.floor(x / 8);
       const cy = Math.floor(y / 8);
       const n = Math.ceil(R / 8);
@@ -104,36 +133,199 @@
         for (let j = -n; j <= n; j++) {
           const a = junctions.get(`${cx + i},${cy + j}`);
           if (!a) continue;
-          for (const p of a) if (Math.abs(p[0] - x) < R && Math.abs(p[1] - y) < R && Math.hypot(p[0] - x, p[1] - y) < R) return true;
+          for (const p of a) if (Math.abs(p[0] - x) < R && Math.abs(p[1] - y) < R && Math.hypot(p[0] - x, p[1] - y) < R) out.push(p);
         }
+      }
+      return out;
+    }
+    function nearJunction(x, y, R) {
+      // solo le strade dove passano le auto (non le pedonali) fanno incrocio
+      for (const p of junctionEnds(x, y, R)) if (DRIVABLE.has(p[2])) return true;
+      return false;
+    }
+    // Un incrocio vero (non il punto dove i dati spezzano una strada in due):
+    // almeno tre capi di strada, o due di tipo diverso.
+    function realJunction(x, y) {
+      const e = junctionEnds(x, y, 4).filter((p) => DRIVABLE.has(p[2]));
+      if (e.length >= 3) return true;
+      return e.length === 2 && e[0][2] !== e[1][2];
+    }
+
+    // 0.9: CONTROLLO UNICO DEL POSTO LIBERO. Ogni oggetto fisso o da spingere
+    // si mette solo se tutto il suo ingombro (un rettangolo ruotato) sta:
+    //  - fuori da OGNI carreggiata percorribile, compresa quella lungo cui
+    //    si mette, con 0,6 m di margine dal bordo (CURB); agli incroci vale
+    //    l'unione delle carreggiate che si incrociano;
+    //  - fuori dai palazzi, dai muri, dalle siepi e dall'acqua;
+    //  - a distanza da tutti gli altri oggetti già messi.
+    // Se nessun posto proposto va bene, l'oggetto non si mette.
+    const CURB = 0.6;
+    // carreggiate da tenere libere: le strade delle auto, più le pedonali e
+    // gli sterrati (l'auto ci passa); non i marciapiedi e i sentieri
+    const CLEAR_HW = Object.assign({}, HALF_WIDTH, { pedestrian: 2.5, track: 2 });
+    const SEG_CELL = 16;
+    let segGrid = new Map();
+    const ck = (cx, cy) => cx * 131072 + cy;
+    function segDist(x, y, ax, ay, bx, by) {
+      const dx = bx - ax;
+      const dy = by - ay;
+      const l2 = dx * dx + dy * dy;
+      let t = l2 > 1e-9 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      return Math.hypot(x - ax - dx * t, y - ay - dy * t);
+    }
+    // Griglia dei pezzi di strada (celle da 16 m): ogni pezzo sta in tutte
+    // le celle che la sua carreggiata (più il margine) tocca, così per un
+    // punto basta guardare la sua cella. Si rifà solo quando cambiano i dati.
+    function buildSegGrid(roads) {
+      segGrid = new Map();
+      for (const r of roads) {
+        const hw0 = CLEAR_HW[r.cls];
+        if (!hw0 || !r.pts || r.pts.length < 2) continue;
+        const reach = hw0 + CURB;
+        for (let i = 0; i < r.pts.length - 1; i++) {
+          const ax = r.pts[i][0];
+          const ay = r.pts[i][1];
+          const bx = r.pts[i + 1][0];
+          const by = r.pts[i + 1][1];
+          if (!isFinite(ax) || !isFinite(ay) || !isFinite(bx) || !isFinite(by)) continue;
+          const seg = { ax, ay, bx, by, reach, drive: DRIVABLE.has(r.cls) };
+          const x0 = Math.floor((Math.min(ax, bx) - reach) / SEG_CELL);
+          const x1 = Math.floor((Math.max(ax, bx) + reach) / SEG_CELL);
+          const y0 = Math.floor((Math.min(ay, by) - reach) / SEG_CELL);
+          const y1 = Math.floor((Math.max(ay, by) + reach) / SEG_CELL);
+          if ((x1 - x0 + 1) * (y1 - y0 + 1) > 6000) continue; // pezzo assurdo
+          for (let cx = x0; cx <= x1; cx++) {
+            for (let cy = y0; cy <= y1; cy++) {
+              const key = ck(cx, cy);
+              let a = segGrid.get(key);
+              if (!a) segGrid.set(key, (a = []));
+              a.push(seg);
+            }
+          }
+        }
+      }
+    }
+    // Il punto è in una carreggiata (bordo + margine)? `extra` allarga.
+    function inCarriageway(x, y, extra, onlyDrive) {
+      const a = segGrid.get(ck(Math.floor(x / SEG_CELL), Math.floor(y / SEG_CELL)));
+      if (!a) return false;
+      for (const s of a) {
+        if (onlyDrive && !s.drive) continue;
+        if (segDist(x, y, s.ax, s.ay, s.bx, s.by) < s.reach + (extra || 0)) return true;
       }
       return false;
     }
-    // 0.8: un oggetto nuovo si mette solo se il punto è libero: non nella
-    // carreggiata di un'altra strada (vie parallele vicine, curve, rampe),
-    // non dentro un palazzo, e non davanti al giocatore entro 70 m (niente
-    // oggetti che compaiono sotto gli occhi: arriveranno quando il punto è
-    // alle spalle o lontano). `own` è la strada lungo cui si mette, `clear`
-    // il margine dal bordo delle altre carreggiate.
-    let scansDone = 0;
-    function freeSpot(x, y, own, clear, anySight) {
-      if (!isFinite(x) || !isFinite(y)) return false;
-      for (const r of world.data.roads) {
-        if (r === own || !DRIVABLE.has(r.cls) || r.structure === "tunnel") continue;
-        const hw = HALF_WIDTH[r.cls] + clear;
-        const b = r.bbox;
-        if (b && (x < b.minX - hw || x > b.maxX + hw || y < b.minY - hw || y > b.maxY + hw)) continue;
-        for (let i = 0; i < r.pts.length - 1; i++) {
-          if (window.World.distToSegment(x, y, r.pts[i][0], r.pts[i][1], r.pts[i + 1][0], r.pts[i + 1][1]) < hw) return false;
+    // Muri, siepi, recinzioni e acqua, in celle da 32 m.
+    let obstGrid = new Map();
+    let obstSrc = null;
+    function obstaclesAt(x, y) {
+      const list = world.data.obstacles || [];
+      if (list !== obstSrc) {
+        obstSrc = list;
+        obstGrid = new Map();
+        for (const ob of list) {
+          const b = ob.bbox;
+          if (!b || !ob.ring) continue;
+          const x0 = Math.floor(b.minX / 32);
+          const x1 = Math.floor(b.maxX / 32);
+          const y0 = Math.floor(b.minY / 32);
+          const y1 = Math.floor(b.maxY / 32);
+          if ((x1 - x0 + 1) * (y1 - y0 + 1) > 4000) continue;
+          for (let cx = x0; cx <= x1; cx++) {
+            for (let cy = y0; cy <= y1; cy++) {
+              const key = ck(cx, cy);
+              let a = obstGrid.get(key);
+              if (!a) obstGrid.set(key, (a = []));
+              a.push(ob);
+            }
+          }
         }
       }
-      if (ctx.buildingsNear) {
-        for (const b of ctx.buildingsNear({ minX: x - 0.5, minY: y - 0.5, maxX: x + 0.5, maxY: y + 0.5 })) {
-          if (window.World.pointInPolygon(x, y, b.ring)) return false;
-        }
-      }
-      return anySight || !inSight(x, y);
+      return obstGrid.get(ck(Math.floor(x / 32), Math.floor(y / 32))) || [];
     }
+    function solidGround(x, y) {
+      if (ctx.buildingsNear) {
+        for (const b of ctx.buildingsNear({ minX: x - 0.3, minY: y - 0.3, maxX: x + 0.3, maxY: y + 0.3 })) {
+          if (b.ring && window.World.pointInPolygon(x, y, b.ring)) return false;
+        }
+      }
+      for (const ob of obstaclesAt(x, y)) {
+        const b = ob.bbox;
+        if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) continue;
+        if (window.World.pointInPolygon(x, y, ob.ring)) return false;
+      }
+      return true;
+    }
+    // Punti del rettangolo (mezzi lati hx lungo l'asse x locale, hz lungo
+    // z, ruotato di `h`): centro e contorno, al massimo ogni 0,5 m.
+    function footPoints(x, y, h, hx, hz) {
+      const c = Math.cos(h);
+      const s = Math.sin(h);
+      const at = (lx, lz) => [x + lx * c + lz * s, y - lx * s + lz * c];
+      const out = [[x, y]];
+      const nx = Math.max(1, Math.ceil((2 * hx) / 0.5));
+      const nz = Math.max(1, Math.ceil((2 * hz) / 0.5));
+      for (let i = 0; i <= nx; i++) {
+        const lx = -hx + (2 * hx * i) / nx;
+        out.push(at(lx, -hz), at(lx, hz));
+      }
+      for (let j = 1; j < nz; j++) {
+        const lz = -hz + (2 * hz * j) / nz;
+        out.push(at(-hx, lz), at(hx, lz));
+      }
+      return out;
+    }
+    // LA funzione unica: true se l'ingombro è fuori da tutte le carreggiate
+    // e (con il suo ingombro a terra bx × bz) fuori da palazzi e ostacoli.
+    function spotFree(x, y, h, hx, hz, bx, bz) {
+      if (!isFinite(x) || !isFinite(y) || !isFinite(h) || !(hx >= 0) || !(hz >= 0)) return false;
+      for (const [px, py] of footPoints(x, y, h, hx, hz)) if (inCarriageway(px, py, 0)) return false;
+      const gx = bx === undefined ? hx : bx;
+      const gz = bz === undefined ? hz : bz;
+      for (const [px, py] of footPoints(x, y, h, gx, gz)) if (!solidGround(px, py)) return false;
+      return true;
+    }
+    // Distanze minime tra gli oggetti (celle da 4 m con gli oggetti messi).
+    const occ = new Map();
+    function occAdd(o) {
+      if (!o.occR) return;
+      if (!isFinite(o.ox) || !isFinite(o.oy)) return;
+      const key = ck(Math.floor(o.ox / 4), Math.floor(o.oy / 4));
+      o.occKey = key;
+      let a = occ.get(key);
+      if (!a) occ.set(key, (a = []));
+      a.push(o);
+    }
+    function occDel(o) {
+      if (o.occKey === undefined) return;
+      const a = occ.get(o.occKey);
+      if (a) {
+        const i = a.indexOf(o);
+        if (i >= 0) a.splice(i, 1);
+        if (!a.length) occ.delete(o.occKey);
+      }
+    }
+    function roomFor(x, y, r, gap, selfKey, group) {
+      const cx = Math.floor(x / 4);
+      const cy = Math.floor(y / 4);
+      for (let i = -2; i <= 2; i++) {
+        for (let j = -2; j <= 2; j++) {
+          const a = occ.get(ck(cx + i, cy + j));
+          if (!a) continue;
+          for (const o of a) {
+            if (o.key === selfKey) continue;
+            const g = group && o.group === group ? 0.15 : gap;
+            if (Math.hypot(o.ox - x, o.oy - y) < r + o.occR + g) return false;
+          }
+        }
+      }
+      return true;
+    }
+    // Verdetti già calcolati (per chiave): stesso posto, stessa risposta.
+    // Quando arrivano strade nuove si rifanno solo quelli positivi.
+    const verdicts = new Map();
+    let scansDone = 0;
     function inSight(x, y) {
       if (scansDone < 2) return false; // all'inizio della partita lo schermo è ancora al buio
       const dx = x - car.x;
@@ -144,8 +336,73 @@
       const f = car.getShape().fwd;
       return dx * f[0] + dy * f[1] > -8; // davanti o di fianco (la camera sta dietro)
     }
+    // Variante deterministica dei modelli: durante la creazione Math.random
+    // dà una sequenza che dipende solo dal posto (colore del bidone, tipo di
+    // cartello, ombrellone: stesso posto, stesso oggetto).
+    function seeded(seed, fn) {
+      const R = Math.random;
+      let s = (Math.floor(Math.abs(seed) * 2147483646) % 2147483646) + 1;
+      Math.random = () => {
+        s = (s * 16807) % 2147483647;
+        return (s - 1) / 2147483646;
+      };
+      try {
+        return fn();
+      } finally {
+        Math.random = R;
+      }
+    }
+    // Propone un oggetto: `cands` sono i posti possibili in ordine di
+    // preferenza ({x, y, h, hx, hz, bx, bz, more}); il primo libero vince.
+    // `make(c)` crea l'oggetto nel posto scelto. Ritorna il posto o null.
+    let seen = null;
+    function offer(k, cands, make, opt) {
+      const o2 = opt || {};
+      const have = items.get(k);
+      let v = verdicts.get(k);
+      if (v === undefined) {
+        v = -1;
+        for (let i = 0; i < cands.length; i++) {
+          const c = cands[i];
+          const r = Math.max(c.hx, c.hz);
+          if (!spotFree(c.x, c.y, c.h, c.hx, c.hz, c.bx, c.bz)) continue;
+          if (c.more && !c.more.every((m) => spotFree(m.x, m.y, m.h, m.hx, m.hz, m.bx, m.bz))) continue;
+          if (!o2.noRoom && !roomFor(c.x, c.y, r, o2.gap === undefined ? 0.9 : o2.gap, k, o2.group)) continue;
+          v = i;
+          break;
+        }
+        verdicts.set(k, v);
+      }
+      if (v < 0) {
+        // posto non più valido (strade nuove): via, se non lo si vede e il
+        // giocatore non l'ha spostato. Se però ora sta proprio sulla
+        // carreggiata di una strada appena letta si toglie subito, anche a
+        // vista: un palo in mezzo alla strada è peggio di un palo che sparisce.
+        if (have) {
+          const inRoad = inCarriageway(have.x, have.y, 0);
+          if (!moved.has(k) && (inRoad || !inSight(have.x, have.y))) remove(k);
+          else seen.add(k);
+        }
+        return null;
+      }
+      const c = cands[v];
+      if (have) {
+        seen.add(k);
+        return c;
+      }
+      if (!o2.anySight && inSight(c.x, c.y)) return null;
+      const o = seeded(hash(c.x * 0.37, c.y * 0.37, 41), () => make(c));
+      if (!o) return null;
+      o.ox = c.x;
+      o.oy = c.y;
+      o.occR = o2.noRoom ? o2.occR || 0 : Math.max(c.hx, c.hz);
+      o.group = o2.group;
+      seen.add(k);
+      add(k, o);
+      return c;
+    }
     function nearCrossing(x, y, R) {
-      for (const [cx, cy] of world.data.crossings) if (Math.abs(cx - x) < R && Math.abs(cy - y) < R) return true;
+      for (const [cx, cy] of world.data.crossings || []) if (Math.abs(cx - x) < R && Math.abs(cy - y) < R) return true;
       return false;
     }
 
@@ -173,11 +430,12 @@
       zoneCache.set(key, out);
       return out;
     }
-    // Quanto arredo e di che tipo, per zona (probabilità per punto ogni 12 m).
+    // 0.9: un solo "posto d'arredo" ogni 24 m per strada (i punti dispari;
+    // i pari sono dei lampioni), con la probabilità di ogni tipo per zona.
     const FURNITURE = {
-      centro: [["panchina", 0.04], ["cestino", 0.08], ["fioriera", 0.05], ["idrante", 0.02], ["parchimetro", 0.05], ["rastrelliera", 0.04], ["pensilina", 0.025], ["campane", 0.01], ["edicola", 0.012]],
-      residenziale: [["panchina", 0.03], ["cestino", 0.05], ["fioriera", 0.03], ["idrante", 0.035], ["parchimetro", 0.015], ["rastrelliera", 0.015], ["pensilina", 0.025], ["campane", 0.03], ["edicola", 0.004]],
-      parco: [["panchina", 0.12], ["cestino", 0.07], ["fioriera", 0.01], ["idrante", 0.015], ["rastrelliera", 0.03], ["pensilina", 0.02], ["campane", 0.005], ["edicola", 0.008]],
+      centro: [["panchina", 0.08], ["cestino", 0.06], ["fioriera", 0.07], ["idrante", 0.03], ["parchimetro", 0.07], ["rastrelliera", 0.03], ["pensilina", 0.06], ["isola", 0.025], ["edicola", 0.025], ["cantiere", 0.012]],
+      residenziale: [["panchina", 0.05], ["cestino", 0.04], ["fioriera", 0.03], ["idrante", 0.05], ["parchimetro", 0.025], ["rastrelliera", 0.015], ["pensilina", 0.06], ["isola", 0.05], ["bidoni", 0.09], ["edicola", 0.004], ["cantiere", 0.012]],
+      parco: [["panchina", 0.22], ["cestino", 0.08], ["fioriera", 0.01], ["idrante", 0.02], ["rastrelliera", 0.03], ["pensilina", 0.04], ["isola", 0.01], ["edicola", 0.01], ["cantiere", 0.005]],
     };
     function furnitureFor(zone, h) {
       let acc = 0;
@@ -187,29 +445,156 @@
       }
       return null;
     }
+    // Ingombri (mezzi lati: hx lungo la strada, hz verso la strada) e
+    // parti per gli urti (cerchi [x, z, raggio] nel riferimento del modello).
+    const SIZE = {
+      lampione: [0.12, 0.12], cartello: [0.35, 0.35], paletto: [0.1, 0.1], panchina: [0.95, 0.35], cestino: [0.25, 0.25], fioriera: [0.6, 0.6],
+      idrante: [0.2, 0.2], parchimetro: [0.18, 0.15], rastrelliera: [1.2, 0.5], pensilina: [2.0, 0.8], campane: [2.1, 0.7], edicola: [1.5, 1.1],
+      bidone: [0.35, 0.4], cassonetto: [0.9, 0.55], cono: [0.2, 0.2], tavolino: [1.2, 1.2],
+    };
+    const PARTS = {
+      panchina: [[-0.6, 0, 0.3], [0, 0, 0.3], [0.6, 0, 0.3]],
+      cassonetto: [[-0.45, 0, 0.55], [0.45, 0, 0.55]],
+      edicola: [[-0.85, 0, 0.9], [0, 0, 0.9], [0.85, 0, 0.9]],
+      campane: [[-1.4, 0, 0.65], [0, 0, 0.65], [1.4, 0, 0.65]],
+      rastrelliera: [[-0.9, 0, 0.2], [-0.3, 0, 0.2], [0.3, 0, 0.2], [0.9, 0, 0.2]],
+      pensilina: [[-1.5, -0.65, 0.12], [-0.75, -0.65, 0.12], [0, -0.65, 0.12], [0.75, -0.65, 0.12], [1.5, -0.65, 0.12], [-1.5, 0, 0.1], [1.5, 0, 0.1], [-1.5, 0.45, 0.1], [1.5, 0.45, 0.1], [1.85, 0.4, 0.06]],
+      ringhiera: [[-2, 0, 0.08], [-1.5, 0, 0.08], [-1, 0, 0.08], [-0.5, 0, 0.08], [0, 0, 0.08], [0.5, 0, 0.08], [1, 0, 0.08], [1.5, 0, 0.08], [2, 0, 0.08]],
+    };
+    // Posto sul marciapiede a `depth` m dal centro della strada, lato `side`,
+    // `along` m avanti, girato con `h`; ingombro del tipo `kind`.
+    function curbCand(x, y, dx, dy, side, depth, along, h, kind, extra) {
+      const nx = dy * side;
+      const ny = -dx * side;
+      const [hx, hz] = SIZE[kind] || [0.3, 0.3];
+      const c = { x: x + nx * depth + dx * along, y: y + ny * depth + dy * along, h, hx, hz };
+      if (extra) Object.assign(c, extra);
+      return c;
+    }
+    // Profondità con il bordo vicino dell'oggetto allineato a un filo
+    // comune: carreggiata + margine + `gap` + mezzo ingombro.
+    const depthFor = (hw, kind, gap) => hw + CURB + (gap || 0) + (SIZE[kind] || [0.3, 0.3])[1];
+
+    // Punto a distanza `d` dal capo di una strada, verso l'interno; con la
+    // direzione verso il capo.
+    function backFromEnd(pts, fromStart, d) {
+      const n = pts.length;
+      let left = d;
+      for (let i = 0; i < n - 1; i++) {
+        const a = fromStart ? pts[i] : pts[n - 1 - i];
+        const b = fromStart ? pts[i + 1] : pts[n - 2 - i];
+        const l = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (l < 1e-6) continue;
+        if (left <= l) {
+          const ux = (b[0] - a[0]) / l;
+          const uy = (b[1] - a[1]) / l;
+          return [a[0] + ux * left, a[1] + uy * left, -ux, -uy];
+        }
+        left -= l;
+      }
+      return null;
+    }
+    const BUS_ROADS = new Set(["primary", "secondary", "tertiary"]);
+    const PARK_ROADS = new Set(["street", "tertiary", "secondary"]);
+    function roadNear(r) {
+      const b = r.bbox;
+      if (!b) return true;
+      return !(b.maxX < car.x - NEAR || b.minX > car.x + NEAR || b.maxY < car.y - NEAR || b.minY > car.y + NEAR);
+    }
+
+    // Arredo di un posto d'arredo (punti dispari lungo la strada).
+    function furnitureSlot(r, x, y, dx, dy, gx, gy, hw, walk) {
+      const M = window.Meshes;
+      const h7 = hash(gx, gy, 13);
+      if (h7 > 0.6) return;
+      const kind = furnitureFor(zoneAt(x, y), h7);
+      if (!kind) return;
+      if (nearJunction(x, y, 10) || nearCrossing(x, y, 5)) return;
+      const side = hash(gx, gy, 1) < 0.5 ? 1 : -1;
+      // il davanti del modello (+z) guarda la strada e il suo lato lungo (x)
+      // corre lungo il bordo: panchine, pensiline aperte e edicole rivolte
+      // al marciapiede, campane e rastrelliere allineate al cordolo
+      const fh = Math.atan2(-dy * side, dx * side);
+      const base = hw + walk;
+      const k = `a${gx},${gy}`;
+      const at = (kd, gap, along, h) => curbCand(x, y, dx, dy, side, depthFor(base, kd, gap), along || 0, h === undefined ? fh : h, kd);
+      const cls = r.cls;
+      if (kind === "panchina") {
+        const c = offer(k, [at("panchina", 0.6), at("panchina", 0.6, 3), at("panchina", 0.6, -3)], (p) => Object.assign(dyn("panchina", M.bench(), 110, p.x, p.y, p.h), { bench: true }), { group: k });
+        // cestino accanto alla panchina
+        if (c) offer(`${k}k`, [at("cestino", 0.3, (c.x - x) * dx + (c.y - y) * dy + 1.6), at("cestino", 0.3, (c.x - x) * dx + (c.y - y) * dy - 1.6)], (p) => dyn("cestino", M.litterBin(), 15, p.x, p.y, p.h), { group: k });
+      } else if (kind === "cestino") {
+        offer(k, [at("cestino", 0.1)], (p) => dyn("cestino", M.litterBin(), 15, p.x, p.y, p.h));
+      } else if (kind === "fioriera") {
+        offer(k, [at("fioriera", 0.1), at("fioriera", 0.1, 2.5)], (p) => dyn("fioriera", M.planter(), 450, p.x, p.y, p.h));
+      } else if (kind === "idrante") {
+        offer(k, [at("idrante", 0.05)], (p) => solid("idrante", M.hydrant(), p, 0.15, true));
+      } else if (kind === "parchimetro" && PARK_ROADS.has(cls)) {
+        offer(k, [at("parchimetro", 0.05)], (p) => solid("parchimetro", M.parkingMeter(), p, 0.12, true));
+      } else if (kind === "rastrelliera" && cls !== "service") {
+        offer(k, [at("rastrelliera", 0.3)], (p) => solid("rastrelliera", M.bikeRack(), p, 0, false, "palo"));
+      } else if (kind === "pensilina" && BUS_ROADS.has(cls)) {
+        // fermata: pensiline aperte verso la strada, con il cestino a fianco
+        const c = offer(k, [at("pensilina", 0.2), at("pensilina", 0.2, 4), at("pensilina", 0.2, -4)], (p) => solid("pensilina", M.busShelter(), p, 0, false, "palo"), { group: k });
+        if (c) offer(`${k}k`, [at("cestino", 0.1, (c.x - x) * dx + (c.y - y) * dy + 2.8)], (p) => dyn("cestino", M.litterBin(), 15, p.x, p.y, p.h), { group: k });
+      } else if (kind === "isola" && (cls === "street" || cls === "tertiary" || cls === "secondary")) {
+        // isola ecologica: campane e due cassonetti in fila lungo il bordo
+        const c = offer(k, [at("campane", 0.2), at("campane", 0.2, 4)], (p) => solid("campane", M.recycling(), p, 0, false, "oggetto"), { group: k });
+        if (c) {
+          const a0 = (c.x - x) * dx + (c.y - y) * dy;
+          for (let i = 0; i < 2; i++) {
+            const along = a0 - 3.3 - i * 2.0;
+            offer(`${k}d${i}`, [at("cassonetto", 0.2, along)], (p) => dyn("cassonetto", M.dumpster(), 160, p.x, p.y, p.h), { group: k });
+          }
+        }
+      } else if (kind === "bidoni" && (cls === "street" || cls === "street_limited" || cls === "tertiary")) {
+        // bidoni carrellati in coppia sul bordo, davanti alle case
+        for (let i = 0; i < 2; i++) offer(`${k}b${i}`, [at("bidone", 0.05, (i - 0.5) * 1.0)], (p) => dyn("bidone", M.bin(), 22, p.x, p.y, p.h), { group: k });
+      } else if (kind === "edicola" && cls !== "service" && cls !== "street_limited") {
+        offer(k, [at("edicola", 0.8)], (p) => solid("edicola", M.kiosk(), p, 0, false, "muro"), { gap: 1.5 });
+      } else if (kind === "cantiere" && cls !== "service") {
+        // lavori sul marciapiede: tre coni in fila sul bordo
+        for (let c = 0; c < 3; c++) offer(`${k}c${c}`, [at("cono", 0.05, (c - 1) * 1.6)], (p) => dyn("cono", M.cone(), 4, p.x, p.y, p.h), { group: k });
+      }
+    }
 
     function scan() {
       const roads = world.data.roads;
       if (roads !== junctionRoads) {
         junctionRoads = roads;
         buildJunctions(roads);
+        buildSegGrid(roads);
+        // strade nuove: i posti dati per buoni si ricontrollano
+        if (verdicts.size > 60000) verdicts.clear();
+        else for (const [k, v] of verdicts) if (v >= 0) verdicts.delete(k);
       }
-      const seen = new Set();
+      seen = new Set();
       const M = window.Meshes;
       for (const r of roads) {
-        if (!DRIVABLE.has(r.cls) || r.structure === "tunnel") continue;
+        if (!CLEAR_HW[r.cls] || r.structure === "tunnel" || !r.pts || r.pts.length < 2) continue;
+        if (!roadNear(r)) continue;
+        if (r.cls === "pedestrian" || r.cls === "track") {
+          if (r.cls === "pedestrian") pedestrianRoad(r);
+          continue;
+        }
         const hw = HALF_WIDTH[r.cls];
-        // sui ponti niente arredo, bidoni e posti (solo pali)
+        // sui ponti niente arredo, bidoni e posti (solo lampioni)
         const bridge = r.structure === "bridge";
+        const big = r.cls === "primary" || r.cls === "secondary" || r.cls === "trunk";
+        const fast = r.cls === "motorway" || r.cls === "trunk" || r.cls === "motorway_link" || r.cls === "trunk_link";
         // marciapiedi più larghi lungo le strade importanti
-        const walk = ["primary", "secondary", "trunk"].includes(r.cls) ? 0.4 : 0;
+        const walk = big ? 0.4 : 0;
+        // passo dei lampioni (in punti da 12 m): 24 m sulle strade grandi, 36 m
+        // in quelle di quartiere, 48 m su servizio e superstrade
+        const pitch = big || r.cls === "tertiary" ? 2 : r.cls === "street" ? 3 : 4;
         const pts = r.pts;
         let carry = 0;
+        let n = 0; // numero del punto lungo la strada
         for (let i = 0; i < pts.length - 1; i++) {
           const [ax, ay] = pts[i];
           const [bx, by] = pts[i + 1];
           const len = Math.hypot(bx - ax, by - ay);
-          if (len < 0.5) continue;
+          if (!(len >= 0.5)) continue;
           const dx = (bx - ax) / len;
           const dy = (by - ay) / len;
           // zona di velocità: tratto dritto e lungo di una strada importante
@@ -226,101 +611,31 @@
             }
             if (zones.has(zk)) seen.add(zk);
           }
-          for (let s = carry; s < len; s += STEP) {
+          for (let s = carry; s < len; s += STEP, n++) {
             const x = ax + dx * s;
             const y = ay + dy * s;
             if (Math.abs(x - car.x) > NEAR || Math.abs(y - car.y) > NEAR) continue;
             const gx = Math.round(x / STEP);
             const gy = Math.round(y / STEP);
-            const side = hash(gx, gy, 1) < 0.5 ? 1 : -1;
-            const nx = dy * side; // a destra (side 1) della direzione
-            const ny = -dx * side;
             const heading = Math.atan2(dx, dy);
-            const h = hash(gx, gy, 2);
-            // lampioni e cartelli sul marciapiede
-            if (h < 0.2) {
-              const k = `p${gx},${gy}`;
-              const px0 = x + nx * (hw + 0.7);
-              const py0 = y + ny * (hw + 0.7);
-              if (items.has(k) || freeSpot(px0, py0, r, 0.3)) seen.add(k);
-              if (seen.has(k) && !items.has(k)) {
-                const kind = h < 0.14 ? (["primary", "trunk", "secondary"].includes(r.cls) && h < 0.07 ? "lampione doppio" : "lampione") : "cartello";
-                const o = add(k, { type: "palo", kind, x: px0, y: py0, heading: Math.atan2(-nx, -ny), radius: 0.15, fallen: false, fallAngle: 0, fallDir: 0, mesh: M.pole(kind) });
+            // lampioni a passo regolare, sui due lati alternati, sul filo
+            // del marciapiede, mai davanti alle strisce
+            if (n % pitch === 0 && !nearCrossing(x, y, 4)) {
+              const side = (n / pitch) % 2 ? 1 : -1;
+              const kind = r.cls === "primary" || r.cls === "trunk" ? "lampione doppio" : "lampione";
+              const nx = dy * side;
+              const ny = -dx * side;
+              const d = hw + CURB + 0.25;
+              const lh = Math.atan2(-nx, -ny); // il braccio va verso la strada
+              offer(`p${gx},${gy}`, [{ x: x + nx * d, y: y + ny * d, h: lh, hx: 0.12, hz: 0.12 }, { x: x + nx * d + dx * 3, y: y + ny * d + dy * 3, h: lh, hx: 0.12, hz: 0.12 }], (p) => {
+                const o = { type: "palo", kind, x: p.x, y: p.y, heading: p.h, radius: 0.15, fallen: false, fallAngle: 0, fallDir: 0, mesh: M.pole(kind) };
                 o.solid = true;
-              }
+                return o;
+              }, { gap: 0.6 });
             }
-            // bidoni, cassonetti, coni
-            const h2 = hash(gx, gy, 3);
-            if (h2 < 0.08 && r.cls !== "motorway" && r.cls !== "trunk" && !bridge && !nearJunction(x, y, 9)) {
-              const k = `o${gx},${gy}`;
-              if (items.has(k) || items.has(`${k}c0`) || freeSpot(x + nx * (hw - 0.6), y + ny * (hw - 0.6), r, 0.2)) seen.add(k);
-              if (seen.has(k) && !items.has(k)) {
-                if (h2 < 0.045) {
-                  add(k, dyn("bidone", M.bin(), 22, x + nx * (hw - 0.2), y + ny * (hw - 0.2), heading));
-                } else if (h2 < 0.06 && (r.cls === "street" || r.cls === "tertiary" || r.cls === "street_limited")) {
-                  add(k, dyn("cassonetto", M.dumpster(), 160, x + nx * (hw - 0.6), y + ny * (hw - 0.6), heading));
-                } else {
-                  // tre coni di un cantiere a bordo strada
-                  for (let c = 0; c < 3; c++) {
-                    const ck = `${k}c${c}`;
-                    const cx2 = x + nx * (hw - 1.2) + dx * c * 1.6;
-                    const cy2 = y + ny * (hw - 1.2) + dy * c * 1.6;
-                    if (items.has(ck) || freeSpot(cx2, cy2, r, 0.2)) seen.add(ck);
-                    if (seen.has(ck) && !items.has(ck)) add(ck, dyn("cono", M.cone(), 4, x + nx * (hw - 1.2) + dx * c * 1.6, y + ny * (hw - 1.2) + dy * c * 1.6, 0));
-                  }
-                }
-              }
-            }
-            // arredo del marciapiede: panchine, cestini, fioriere, idranti,
-            // parchimetri, rastrelliere, pensiline, campane, edicole
-            // Il tipo e la quantità dipendono dalla zona; niente arredo sui
-            // ponti, a meno di 9 m da incroci e passi carrai e a meno di 5 m
-            // dalle strisce (chi attraversa deve passare).
-            if (r.cls !== "motorway" && r.cls !== "trunk" && r.cls !== "motorway_link" && r.cls !== "trunk_link" && !bridge) {
-              const h7 = hash(gx, gy, 13);
-              const k7 = `a${gx},${gy}`;
-              const fx2 = (off) => [x - nx * (hw + walk + off), y - ny * (hw + walk + off)]; // lato opposto ai pali
-              const face = Math.atan2(nx, ny); // guarda verso la strada
-              const kind7 = h7 < 0.4 ? furnitureFor(zoneAt(x, y), h7) : null;
-              // distanza dal bordo per tipo (come sotto), per controllare il punto
-              const OFF7 = { panchina: 1.8, cestino: 0.5, fioriera: 1.2, idrante: 0.4, parchimetro: 0.4, rastrelliera: 1.6, pensilina: 2.3, campane: 1.6, edicola: 3.2 };
-              const spot7 = kind7 ? fx2(OFF7[kind7] || 1) : null;
-              const free = kind7 && (items.has(k7) || (!nearJunction(x, y, 9) && !nearCrossing(x, y, 5) && freeSpot(spot7[0], spot7[1], r, 0.4 + (kind7 === "edicola" ? 1.4 : kind7 === "pensilina" || kind7 === "campane" ? 1 : 0.3))));
-              if (free) seen.add(k7);
-              if (free && !items.has(k7)) {
-                const street = r.cls === "street" || r.cls === "street_limited" || r.cls === "tertiary";
-                if (kind7 === "panchina") {
-                  const [bx2, by2] = fx2(1.8);
-                  const o = add(k7, dyn("panchina", M.bench(), 110, bx2, by2, face));
-                  o.bench = true;
-                } else if (kind7 === "cestino") {
-                  const [bx2, by2] = fx2(0.5);
-                  add(k7, dyn("cestino", M.litterBin(), 15, bx2, by2, face));
-                } else if (kind7 === "fioriera") {
-                  const [bx2, by2] = fx2(1.2);
-                  add(k7, dyn("fioriera", M.planter(), 450, bx2, by2, 0));
-                } else if (kind7 === "idrante") {
-                  const [bx2, by2] = fx2(0.4);
-                  add(k7, { type: "solido", kind: "idrante", breakable: true, x: bx2, y: by2, heading: face, radius: 0.15, solid: true, fallen: false, fallDir: 0, mesh: M.hydrant() });
-                } else if (kind7 === "parchimetro" && street) {
-                  const [bx2, by2] = fx2(0.4);
-                  add(k7, { type: "solido", kind: "parchimetro", breakable: true, x: bx2, y: by2, heading: face, radius: 0.12, solid: true, fallen: false, fallDir: 0, mesh: M.parkingMeter() });
-                } else if (kind7 === "rastrelliera") {
-                  const [bx2, by2] = fx2(1.6);
-                  add(k7, { type: "arredo", x: bx2, y: by2, heading: face + Math.PI / 2, mesh: M.bikeRack() });
-                } else if (kind7 === "pensilina" && ["primary", "secondary", "tertiary"].includes(r.cls)) {
-                  const [bx2, by2] = fx2(2.3);
-                  add(k7, { type: "arredo", x: bx2, y: by2, heading: face + Math.PI, mesh: M.busShelter() });
-                } else if (kind7 === "campane" && (r.cls === "street" || r.cls === "tertiary")) {
-                  const [bx2, by2] = fx2(1.6);
-                  add(k7, dyn("campane", M.recycling(), 600, bx2, by2, face + Math.PI / 2));
-                } else if (kind7 === "edicola" && r.cls !== "service") {
-                  const [bx2, by2] = fx2(3.2);
-                  add(k7, { type: "solido", x: bx2, y: by2, heading: face, radius: 1.4, solid: true, mesh: M.kiosk() });
-                } else seen.delete(k7);
-              }
-            }
-            // tombini in mezzo alla carreggiata
+            // posto d'arredo (punti dispari): niente sulle strade veloci e sui ponti
+            if (n % 2 === 1 && !fast && !bridge) furnitureSlot(r, x, y, dx, dy, gx, gy, hw, walk);
+            // tombini in mezzo alla carreggiata (piatti: ci si passa sopra)
             const h3 = hash(gx, gy, 4);
             if (h3 < 0.12 && r.cls !== "motorway") {
               const k = `t${gx},${gy}`;
@@ -330,102 +645,113 @@
                 add(k, { type: "tombino", x: x + dy * off, y: y - dx * off, heading, mesh: M.manhole(), hitAt: -10 });
               }
             }
-            // pozzanghere vicino al bordo (si vedono solo con la strada bagnata)
+            // pozzanghere vicino al bordo (piatte; si vedono solo col bagnato)
             const h4 = hash(gx, gy, 6);
             if (h4 < 0.1) {
               const k = `w${gx},${gy}`;
               seen.add(k);
               if (!items.has(k)) {
+                const side = hash(gx, gy, 1) < 0.5 ? 1 : -1;
                 const w = 1.2 + hash(gx, gy, 7) * 1.8;
-                add(k, { type: "pozza", x: x + nx * (hw - 1.4), y: y + ny * (hw - 1.4), heading, w, l: w * (1.4 + hash(gx, gy, 8)), mesh: M.puddle(w, w * 1.6) });
+                add(k, { type: "pozza", x: x + dy * side * (hw - 1.4), y: y - dx * side * (hw - 1.4), heading, w, l: w * (1.4 + hash(gx, gy, 8)), mesh: M.puddle(w, w * 1.6) });
               }
             }
             // posti speciali (rari): nascondiglio, carrozzeria, distributore, ospedale
             const h6 = hash(gx, gy, 11);
-            if (h6 < 0.012 && !bridge) {
+            if (h6 < 0.012 && !bridge && !fast) {
               const kind = h6 < 0.004 ? "nascondiglio" : h6 < 0.007 ? "vernice" : h6 < 0.0105 ? "benzina" : "ospedale";
+              const side = hash(gx, gy, 12) < 0.5 ? 1 : -1;
+              const c = placeCands(x, y, dy * side, -dx * side, hw);
               const k = `s${gx},${gy}`;
-              if (items.has(k) || freeSpot(x + nx * (hw + 3.5), y + ny * (hw + 3.5), r, 0, true)) seen.add(k);
-              if (seen.has(k) && !items.has(k)) {
-                const px = x + nx * (hw + 3.5);
-                const py = y + ny * (hw + 3.5);
-                const o = add(k, { type: "posto", kind, x: px, y: py, heading: Math.atan2(-nx, -ny), mesh: M.placeMarker(kind), name: null });
-                places.push(o);
-              }
+              const was = items.has(k);
+              offer(k, c, (p) => ({ type: "posto", kind, x: p.x, y: p.y, heading: p.h, mesh: M.placeMarker(kind), name: null }), { anySight: true, noRoom: true, occR: 3.5 });
+              if (!was && items.has(k)) places.push(items.get(k));
             }
           }
           // punto successivo sul segmento dopo, alla stessa distanza
           if (carry >= len) carry -= len;
           else carry = carry + Math.floor((len - carry) / STEP) * STEP + STEP - len;
         }
+        // cartelli prima degli incroci veri, a destra di chi arriva
+        if (!fast || r.cls === "motorway_link" || r.cls === "trunk_link") {
+          for (const fromStart of [true, false]) {
+            const e = fromStart ? pts[0] : pts[pts.length - 1];
+            if (Math.abs(e[0] - car.x) > NEAR || Math.abs(e[1] - car.y) > NEAR) continue;
+            if (hash(Math.round(e[0]), Math.round(e[1]), fromStart ? 15 : 16) > 0.55 || !realJunction(e[0], e[1])) continue;
+            const cands = [];
+            for (const d of [hw + 7, hw + 10, hw + 13]) {
+              const b = backFromEnd(pts, fromStart, d);
+              if (!b) continue;
+              // b[2], b[3]: direzione di marcia verso l'incrocio; destra = (dy, -dx)
+              const rx = b[3];
+              const ry = -b[2];
+              const dd = hw + CURB + 0.35;
+              cands.push({ x: b[0] + rx * dd, y: b[1] + ry * dd, h: Math.atan2(-b[2], -b[3]), hx: 0.35, hz: 0.35 });
+            }
+            if (!cands.length) continue;
+            offer(`k${Math.round(e[0])},${Math.round(e[1])},${fromStart ? 0 : 1},${Math.round(pts.length)}`, cands, (p) => {
+              const o = { type: "palo", kind: "cartello", x: p.x, y: p.y, heading: p.h, radius: 0.12, fallen: false, fallAngle: 0, fallDir: 0, mesh: M.pole("cartello") };
+              o.solid = true;
+              return o;
+            }, { gap: 0.6 });
+          }
+        }
       }
       // (niente dossi sulle strisce: tolti nella 0.7.3)
-      // paletti ai lati delle strisce, ringhiere vicino ai semafori
-      for (const [cx, cy] of world.data.crossings) {
-        if (Math.hypot(cx - car.x, cy - car.y) > NEAR) continue;
+      // paletti ai lati delle strisce, fuori dalla carreggiata
+      for (const [cx, cy] of world.data.crossings || []) {
+        if (Math.abs(cx - car.x) > NEAR || Math.abs(cy - car.y) > NEAR) continue;
         const road = world.nearestRoad(cx, cy, 8, (rr) => DRIVABLE.has(rr.cls));
         if (!road) continue;
         const dir = roadDirAt(road, cx, cy);
         const hw = HALF_WIDTH[road.cls];
         for (const side of [-1, 1]) {
-          for (const along of [-1.6, 1.6]) {
-            const k = `b${Math.round(cx)},${Math.round(cy)},${side},${along}`;
-            const bx2 = cx + dir[1] * side * (hw + 0.5) + dir[0] * along;
-            const by2 = cy - dir[0] * side * (hw + 0.5) + dir[1] * along;
-            if (!items.has(k) && !freeSpot(bx2, by2, road, 0.2)) continue;
-            seen.add(k);
-            if (items.has(k)) continue;
-            add(k, { type: "solido", kind: "paletto", breakable: true, x: bx2, y: by2, heading: 0, radius: 0.1, solid: true, fallen: false, fallDir: 0, mesh: window.Meshes.bollard() });
+          for (const along of [-1.9, 1.9]) {
+            const d = hw + CURB + 0.15;
+            const bx2 = cx + dir[1] * side * d + dir[0] * along;
+            const by2 = cy - dir[0] * side * d + dir[1] * along;
+            offer(`b${Math.round(cx)},${Math.round(cy)},${side},${along}`, [{ x: bx2, y: by2, h: 0, hx: 0.1, hz: 0.1 }], (p) => solid("paletto", M.bollard(), p, 0.1, true), { gap: 0.3 });
           }
         }
       }
-      for (const [sx2, sy2] of world.data.signals) {
-        if (Math.hypot(sx2 - car.x, sy2 - car.y) > NEAR) continue;
+      // ringhiere vicino ai semafori, sul filo del marciapiede e parallele
+      for (const [sx2, sy2] of world.data.signals || []) {
+        if (Math.abs(sx2 - car.x) > NEAR || Math.abs(sy2 - car.y) > NEAR) continue;
         if (hash(Math.round(sx2), Math.round(sy2), 22) > 0.5) continue;
-        const k = `g${Math.round(sx2)},${Math.round(sy2)}`;
-        seen.add(k);
-        if (items.has(k)) continue;
         const road = world.nearestRoad(sx2, sy2, 10, (rr) => DRIVABLE.has(rr.cls));
         if (!road) continue;
         const dir = roadDirAt(road, sx2, sy2);
-        // 0.8: la ringhiera sta sul bordo del marciapiede, parallela alla
-        // strada, 4 m prima del semaforo (prima era sull'asse della strada,
-        // di traverso: sembrava una sbarra in mezzo alla carreggiata)
         const sideR = hash(Math.round(sx2), Math.round(sy2), 24) < 0.5 ? 1 : -1;
-        const hwR = HALF_WIDTH[road.cls] + 0.45;
-        const rx2 = sx2 - dir[0] * 4 + dir[1] * sideR * hwR;
-        const ry2 = sy2 - dir[1] * 4 - dir[0] * sideR * hwR;
-        if (!freeSpot(rx2, ry2, road, 0.3) || !freeSpot(rx2 + dir[0] * 2, ry2 + dir[1] * 2, road, 0.3, true) || !freeSpot(rx2 - dir[0] * 2, ry2 - dir[1] * 2, road, 0.3, true)) {
-          seen.delete(k);
-          continue;
-        }
-        add(k, { type: "arredo", x: rx2, y: ry2, heading: Math.atan2(-dir[1], dir[0]), mesh: window.Meshes.railing(4) });
+        const hwR = HALF_WIDTH[road.cls] + CURB + 0.1;
+        const h = Math.atan2(-dir[1], dir[0]);
+        const cands = [5, 8, 11].map((back) => ({ x: sx2 - dir[0] * back + dir[1] * sideR * hwR, y: sy2 - dir[1] * back - dir[0] * sideR * hwR, h, hx: 2.05, hz: 0.08 }));
+        offer(`g${Math.round(sx2)},${Math.round(sy2)}`, cands, (p) => solid("ringhiera", M.railing(4), p, 0, false, "recinzione"), { gap: 0.4 });
       }
-      // tavolini all'aperto davanti a bar, caffè e ristoranti
+      // tavolini all'aperto davanti a bar, caffè e ristoranti: in fila lungo
+      // il marciapiede, ombrelloni compresi fuori dalla carreggiata
       for (const p of world.data.pois || []) {
-        if (p.cls !== "food_and_drink") continue;
-        if (Math.hypot(p.x - car.x, p.y - car.y) > NEAR) continue;
-        if (hash(Math.round(p.x), Math.round(p.y), 23) > 0.45) continue;
-        const road = world.nearestRoad(p.x, p.y, 40, (rr) => DRIVABLE.has(rr.cls) || rr.cls === "pedestrian");
-        if (!road) continue;
-        const q = nearestOn(road, p.x, p.y);
-        const away = [p.x - q[0], p.y - q[1]];
-        const l = Math.hypot(away[0], away[1]) || 1;
-        const hw = HALF_WIDTH[road.cls] || 2;
-        if (l < hw + 1.5) continue;
-        for (let t = 0; t < 2; t++) {
-          const k = `c${Math.round(p.x)},${Math.round(p.y)},${t}`;
-          seen.add(k);
-          if (items.has(k)) continue;
-          const dist = Math.min(l - 1, hw + 2.2);
-          const along = (t - 0.5) * 2.2;
-          const tx = q[0] + (away[0] / l) * dist + (-away[1] / l) * along;
-          const ty = q[1] + (away[1] / l) * dist + (away[0] / l) * along;
-          if (!freeSpot(tx, ty, road, 0.5)) {
-            seen.delete(k);
-            continue;
+        if (Math.abs(p.x - car.x) > NEAR || Math.abs(p.y - car.y) > NEAR) continue;
+        if (p.cls === "food_and_drink") {
+          if (hash(Math.round(p.x), Math.round(p.y), 23) > 0.55) continue;
+          const f = frontOf(p, 40);
+          if (!f) continue;
+          const need = f.hw + CURB + 1.25;
+          if (f.l < need + 0.6) continue;
+          const nT = 2 + Math.floor(hash(Math.round(p.x), Math.round(p.y), 25) * 3); // da 2 a 4
+          for (let t = 0; t < nT; t++) {
+            const along = (t - (nT - 1) / 2) * 2.7;
+            const tx = f.q[0] + f.ax * need + f.tx * along;
+            const ty = f.q[1] + f.ay * need + f.ty * along;
+            offer(`c${Math.round(p.x)},${Math.round(p.y)},${t}`, [{ x: tx, y: ty, h: Math.atan2(f.ax, f.ay), hx: 1.2, hz: 1.2, bx: 0.7, bz: 0.7 }], (c) => dyn("tavolino", M.cafeTable(), 30, c.x, c.y, c.h), { group: `bar${Math.round(p.x)},${Math.round(p.y)}`, gap: 0.3 });
           }
-          add(k, dyn("tavolino", window.Meshes.cafeTable(), 30, tx, ty, Math.atan2(away[0], away[1])));
+        } else if (/shop|store|education|public/.test(p.cls || "") || /rail|bicycle|college|school|library/.test(p.maki || "")) {
+          // rastrelliera davanti a negozi, scuole e stazioni
+          if (hash(Math.round(p.x), Math.round(p.y), 26) > 0.3) continue;
+          const f = frontOf(p, 30);
+          if (!f) continue;
+          const d = f.hw + CURB + 0.3 + SIZE.rastrelliera[1];
+          if (f.l < d + 0.3) continue;
+          offer(`q${Math.round(p.x)},${Math.round(p.y)}`, [{ x: f.q[0] + f.ax * d, y: f.q[1] + f.ay * d, h: Math.atan2(-f.ax, -f.ay), hx: 1.2, hz: 0.5 }], (c) => solid("rastrelliera", M.bikeRack(), c, 0, false, "palo"));
         }
       }
       // distributori e ospedali veri, se nei dati della mappa ci sono
@@ -433,30 +759,20 @@
         if (p.maki !== "fuel" && p.maki !== "hospital") continue;
         if (Math.hypot(p.x - car.x, p.y - car.y) > NEAR) continue;
         const k = `r${Math.round(p.x)},${Math.round(p.y)}`;
-        seen.add(k);
-        if (items.has(k)) continue;
         const kind = p.maki === "fuel" ? "benzina" : "ospedale";
         const road = world.nearestRoad(p.x, p.y, 60, (rr) => DRIVABLE.has(rr.cls));
-        let px = p.x;
-        let py = p.y;
-        let heading = 0;
-        if (road) {
-          const q = nearestOn(road, p.x, p.y);
-          const away = [p.x - q[0], p.y - q[1]];
-          const l = Math.hypot(away[0], away[1]) || 1;
-          const hw = HALF_WIDTH[road.cls];
-          px = q[0] + (away[0] / l) * (hw + 3.5);
-          py = q[1] + (away[1] / l) * (hw + 3.5);
-          heading = Math.atan2(-away[0] / l, -away[1] / l);
-        }
-        const o = add(k, { type: "posto", kind, x: px, y: py, heading, mesh: window.Meshes.placeMarker(kind), name: p.name, real: true });
-        places.push(o);
+        if (!road) continue;
+        const q = nearestOn(road, p.x, p.y);
+        const away = [p.x - q[0], p.y - q[1]];
+        const l = Math.hypot(away[0], away[1]) || 1;
+        const was = items.has(k);
+        offer(k, placeCands(q[0], q[1], away[0] / l, away[1] / l, HALF_WIDTH[road.cls]), (c) => ({ type: "posto", kind, x: c.x, y: c.y, heading: c.h, mesh: M.placeMarker(kind), name: p.name, real: true }), { anySight: true, noRoom: true, occR: 3.5 });
+        if (!was && items.has(k)) places.push(items.get(k));
       }
       // via quelli lontani (ricordando quelli spostati)
       for (const [k, o] of items) {
         if (seen.has(k)) continue;
         if (Math.hypot(o.x - car.x, o.y - car.y) < FAR) continue;
-        if (o.type === "posto") places.splice(places.indexOf(o), 1);
         remove(k);
       }
       for (const [k, z] of zones) {
@@ -466,13 +782,119 @@
         zones.delete(k);
       }
     }
+    // Posti speciali: il cerchio sta a 3,5–6,5 m dal bordo; la pompa (al
+    // centro) e il muro in fondo (4 m più in là) devono essere liberi.
+    function placeCands(x, y, nx, ny, hw) {
+      const out = [];
+      const h = Math.atan2(-nx, -ny);
+      for (const d of [hw + 3.5, hw + 5, hw + 6.5]) {
+        const px = x + nx * d;
+        const py = y + ny * d;
+        out.push({ x: px, y: py, h, hx: 0.6, hz: 0.6, more: [{ x: px + nx * 4, y: py + ny * 4, h, hx: 2.2, hz: 0.2 }] });
+      }
+      return out;
+    }
+    // Davanti a un punto d'interesse: la strada più vicina (anche pedonale),
+    // il punto sulla strada, la direzione verso il locale e quella lungo la
+    // strada.
+    function frontOf(p, R) {
+      const road = world.nearestRoad(p.x, p.y, R, (rr) => DRIVABLE.has(rr.cls) || rr.cls === "pedestrian");
+      if (!road) return null;
+      const q = nearestOn(road, p.x, p.y);
+      const ax0 = p.x - q[0];
+      const ay0 = p.y - q[1];
+      const l = Math.hypot(ax0, ay0);
+      if (!(l > 0.5)) return null;
+      const ax = ax0 / l;
+      const ay = ay0 / l;
+      return { q, l, ax, ay, tx: -ay, ty: ax, hw: CLEAR_HW[road.cls] || 2 };
+    }
+    // Strade pedonali: fioriere, panchine, cestini e lampioni ai lati (mai
+    // nel passaggio di mezzo, dove l'auto può passare), dissuasori ai capi
+    // che toccano una strada delle auto, edicole nelle piazze del centro.
+    function pedestrianRoad(r) {
+      const M = window.Meshes;
+      const hw = CLEAR_HW.pedestrian;
+      const pts = r.pts;
+      let carry = 0;
+      let n = 0;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const [ax, ay] = pts[i];
+        const [bx, by] = pts[i + 1];
+        const len = Math.hypot(bx - ax, by - ay);
+        if (!(len >= 0.5)) continue;
+        const dx = (bx - ax) / len;
+        const dy = (by - ay) / len;
+        for (let s = carry; s < len; s += STEP, n++) {
+          const x = ax + dx * s;
+          const y = ay + dy * s;
+          if (Math.abs(x - car.x) > NEAR || Math.abs(y - car.y) > NEAR) continue;
+          const gx = Math.round(x / STEP);
+          const gy = Math.round(y / STEP);
+          if (nearJunction(x, y, 8)) continue;
+          const side = n % 2 ? 1 : -1;
+          const fh = Math.atan2(-dy * side, dx * side);
+          const at = (kd, gap, along) => curbCand(x, y, dx, dy, side, depthFor(hw, kd, gap), along || 0, fh, kd);
+          const h = hash(gx, gy, 17);
+          const k = `f${gx},${gy}`;
+          if (n % 3 === 0) {
+            offer(k, [at("lampione", 0.1)], (p) => {
+              // braccio verso il passaggio di mezzo
+              const o = { type: "palo", kind: "lampione", x: p.x, y: p.y, heading: fh, radius: 0.15, fallen: false, fallAngle: 0, fallDir: 0, mesh: M.pole("lampione") };
+              o.solid = true;
+              return o;
+            }, { gap: 0.6 });
+          } else if (h < 0.4) {
+            offer(k, [at("fioriera", 0.1)], (p) => dyn("fioriera", M.planter(), 450, p.x, p.y, p.h));
+          } else if (h < 0.58) {
+            const c = offer(k, [at("panchina", 0.3)], (p) => Object.assign(dyn("panchina", M.bench(), 110, p.x, p.y, p.h), { bench: true }), { group: k });
+            if (c) offer(`${k}k`, [at("cestino", 0.2, (c.x - x) * dx + (c.y - y) * dy + 1.6)], (p) => dyn("cestino", M.litterBin(), 15, p.x, p.y, p.h), { group: k });
+          } else if (h < 0.62 && zoneAt(x, y) === "centro") {
+            offer(k, [at("edicola", 0.4)], (p) => solid("edicola", M.kiosk(), p, 0, false, "muro"), { gap: 1.5 });
+          }
+        }
+        if (carry >= len) carry -= len;
+        else carry = carry + Math.floor((len - carry) / STEP) * STEP + STEP - len;
+      }
+      // dissuasori ai capi che toccano una strada delle auto: due per lato,
+      // ai fianchi del passaggio
+      for (const fromStart of [true, false]) {
+        const e = fromStart ? pts[0] : pts[pts.length - 1];
+        if (Math.abs(e[0] - car.x) > NEAR || Math.abs(e[1] - car.y) > NEAR) continue;
+        if (!inCarriageway(e[0], e[1], 1.5, true)) continue;
+        for (const side of [-1, 1]) {
+          for (let j = 0; j < 2; j++) {
+            const cands = [];
+            for (const back of [7, 9, 11]) {
+              const b = backFromEnd(pts, fromStart, back + j * 1.3);
+              if (!b) continue;
+              const d = hw + CURB + 0.15;
+              cands.push({ x: b[0] + b[3] * side * d, y: b[1] - b[2] * side * d, h: 0, hx: 0.1, hz: 0.1 });
+            }
+            if (cands.length) offer(`v${Math.round(e[0])},${Math.round(e[1])},${side},${j}`, cands, (p) => solid("paletto", M.bollard(), p, 0.1, true), { gap: 0.3 });
+          }
+        }
+      }
+    }
 
     // Velocità (m/s) oltre la quale un oggetto si rovescia: dipende da
     // quanto pesa e da quanto è alto rispetto alla base.
     const TIP_SPEED = { cono: 1.5, cestino: 2.5, tavolino: 2.5, bidone: 3, panchina: 5.5, cassonetto: 9 };
     function dyn(kind, mesh, mass, x, y, heading) {
-      const radius = mesh.radius || { tavolino: 0.5, campane: 1.9 }[kind] || 0.5;
-      return { type: "mobile", kind, mesh, mass, x, y, heading, vx: 0, vy: 0, spin: 0, tipped: false, radius };
+      const radius = mesh.radius || { tavolino: 0.5 }[kind] || 0.5;
+      const o = { type: "mobile", kind, mesh, mass, x, y, heading, vx: 0, vy: 0, spin: 0, tipped: false, radius };
+      // panchine e cassonetti sono lunghi: per gli urti contano più cerchi
+      if (PARTS[kind]) o.parts = PARTS[kind];
+      return o;
+    }
+    // Oggetto fermo: idranti, parchimetri e paletti si piegano
+    // (`breakable`); pensiline, edicole, campane, rastrelliere e ringhiere
+    // si urtano su tutta la loro forma (parti), col materiale giusto.
+    function solid(kind, mesh, p, radius, breakable, material) {
+      const o = { type: "solido", kind, x: p.x, y: p.y, heading: p.h, radius: radius || 0, solid: true, fallen: false, fallDir: 0, mesh, material: material || "muro" };
+      if (breakable) o.breakable = true;
+      if (PARTS[kind]) o.parts = PARTS[kind];
+      return o;
     }
 
     function roadDirAt(road, x, y) {
@@ -514,16 +936,27 @@
 
     // --- Urti dell'auto contro gli oggetti ---
     function carContact(o) {
-      // punto dell'auto (rettangolo) più vicino al centro dell'oggetto
+      if (!o.parts) return carContactAt(o.x, o.y, o.radius);
+      // forma fatta di più cerchi: conta quello che entra di più
+      const wp = o.type === "mobile" ? worldParts(o) : o.wparts || (o.wparts = worldParts(o));
+      let best = null;
+      for (const [px, py, r] of wp) {
+        const c = carContactAt(px, py, r);
+        if (!best || c.pen > best.pen) best = c;
+      }
+      return best || carContactAt(o.x, o.y, o.radius);
+    }
+    function carContactAt(ox, oy, radius) {
+      // punto dell'auto (rettangolo) più vicino al centro del cerchio
       const s = car.getShape();
-      const dx = o.x - car.x;
-      const dy = o.y - car.y;
+      const dx = ox - car.x;
+      const dy = oy - car.y;
       const along = Math.max(-car.halfLength, Math.min(car.halfLength, dx * s.fwd[0] + dy * s.fwd[1]));
       const lat = Math.max(-car.halfWidth, Math.min(car.halfWidth, dx * s.right[0] + dy * s.right[1]));
       const px = car.x + s.fwd[0] * along + s.right[0] * lat;
       const py = car.y + s.fwd[1] * along + s.right[1] * lat;
-      let nx = o.x - px;
-      let ny = o.y - py;
+      let nx = ox - px;
+      let ny = oy - py;
       let d = Math.hypot(nx, ny);
       if (d < 1e-4) {
         nx = s.fwd[0];
@@ -533,13 +966,13 @@
         nx /= d;
         ny /= d;
       }
-      return { pen: o.radius - d, nx, ny, px, py };
+      return { pen: radius - d, nx, ny, px, py };
     }
 
     function collideCar() {
       for (const o of items.values()) {
         if (o.type !== "mobile" && !(o.solid && !o.fallen)) continue;
-        if (Math.abs(o.x - car.x) > 6 || Math.abs(o.y - car.y) > 6) continue;
+        if (Math.abs(o.x - car.x) > 7 || Math.abs(o.y - car.y) > 7) continue;
         const c = carContact(o);
         if (c.pen <= 0) continue;
         if (o.type === "mobile") {
@@ -592,9 +1025,20 @@
             car.setImpactPoint(c.px, c.py);
           }
         } else {
-          // altri oggetti fissi (edicola): fermi come un muro
-          car.applyImpact([-c.nx * c.pen, -c.ny * c.pen], { material: "muro" });
+          // altri oggetti fissi: edicola (muro), pensilina e rastrelliera
+          // (tubi), campane (plastica), ringhiera (cede se presa forte)
+          const res = car.applyImpact([-c.nx * c.pen, -c.ny * c.pen], { material: o.material || "muro" });
           car.setImpactPoint(c.px, c.py);
+          if (o.kind === "ringhiera" && res && res.broken) {
+            const [vx, vy] = car.worldVelocity();
+            o.fallen = true;
+            // cade dal lato verso cui la spinge l'auto
+            const fz = vx * Math.sin(o.heading) + vy * Math.cos(o.heading);
+            o.fallDir = fz >= 0 ? o.heading : o.heading + Math.PI;
+            remember(o);
+            const fx = getCar3d() && getCar3d().effects();
+            if (fx) fx.sparks(c.px, c.py, 8, 0, 0);
+          }
         }
       }
     }
@@ -678,9 +1122,26 @@
         if (q === o) continue;
         const mobile = q.type === "mobile";
         if (!mobile && !(q.solid && !q.fallen)) continue;
-        const dx = q.x - o.x;
-        const dy = q.y - o.y;
-        const R = (o.radius || 0.5) + (q.radius || 0.3);
+        if (Math.abs(q.x - o.x) > 4 || Math.abs(q.y - o.y) > 4) continue;
+        // il cerchio di q più vicino (le forme lunghe ne hanno più d'uno)
+        let qx = q.x;
+        let qy = q.y;
+        let qr = q.radius || 0.3;
+        if (q.parts && !mobile) {
+          let bd = Infinity;
+          for (const [px, py, r] of q.wparts || (q.wparts = worldParts(q))) {
+            const dd = Math.hypot(px - o.x, py - o.y) - r;
+            if (dd < bd) {
+              bd = dd;
+              qx = px;
+              qy = py;
+              qr = r;
+            }
+          }
+        }
+        const dx = qx - o.x;
+        const dy = qy - o.y;
+        const R = (o.radius || 0.5) + qr;
         if (Math.abs(dx) > R || Math.abs(dy) > R) continue;
         const d = Math.hypot(dx, dy);
         if (d >= R || d < 1e-4) continue;

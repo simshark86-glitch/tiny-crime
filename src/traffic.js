@@ -142,21 +142,206 @@
       clusters = buildClusters(world.data.signals);
     }
 
+    // ------------------------------------------------------------------
+    // 0.9.0: ARREDO FISSO MAI IN CARREGGIATA
+    // Semafori, transenne, vigile e auto parcheggiate non stanno mai sulla
+    // carreggiata di una strada percorribile (entro mezza larghezza + 0,6 m
+    // dalla sua linea centrale), né dentro un palazzo o nell'acqua. I tratti
+    // delle strade stanno in una griglia, così il controllo costa poco.
+    // ------------------------------------------------------------------
+    const HALF_WIDTH = { motorway: 9, trunk: 8, primary: 7, secondary: 6, tertiary: 5.5, street: 4.5, residential: 4.5, street_limited: 3.5, service: 3.5 };
+    const ROAD_MARGIN = 0.6; // distanza minima dal bordo della carreggiata
+    function halfOf(cls) {
+      if (HALF_WIDTH[cls] !== undefined) return HALF_WIDTH[cls];
+      const base = String(cls || "").replace("_link", "");
+      if (HALF_WIDTH[base] !== undefined) return HALF_WIDTH[base] * 0.75; // rampe: più strette
+      return 4.5;
+    }
+    const CELL = 24; // lato delle celle della griglia (m)
+    const SEG_PAD = 7; // ogni tratto sta nelle celle entro mezza larghezza + 7 m
+    const NO_SEGS = [];
+    let segIdx = null;
+    const cellKey = (ix, iy) => (ix + 60000) * 200000 + (iy + 60000);
+    function segIndex() {
+      const roads = world.data.roads;
+      const rails = world.data.rails || NO_SEGS;
+      if (segIdx && segIdx.roads === roads && segIdx.rails === rails && segIdx.n === roads.length && segIdx.nr === rails.length) return segIdx;
+      const cells = new Map();
+      let count = 0;
+      const add = (ax, ay, bx, by, half, road) => {
+        if (!Number.isFinite(ax + ay + bx + by)) return;
+        const pad = half + SEG_PAD;
+        const x0 = Math.floor((Math.min(ax, bx) - pad) / CELL);
+        const x1 = Math.floor((Math.max(ax, bx) + pad) / CELL);
+        const y0 = Math.floor((Math.min(ay, by) - pad) / CELL);
+        const y1 = Math.floor((Math.max(ay, by) + pad) / CELL);
+        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 3000) return; // tratto assurdo: si salta
+        const s = { ax, ay, bx, by, half, road, id: count++ };
+        for (let ix = x0; ix <= x1; ix++) {
+          for (let iy = y0; iy <= y1; iy++) {
+            // solo le celle davvero vicine al tratto (le diagonali lunghe non riempiono il rettangolo)
+            const cx = (ix + 0.5) * CELL;
+            const cy = (iy + 0.5) * CELL;
+            if (window.World.distToSegment(cx, cy, ax, ay, bx, by) > pad + CELL * 0.71) continue;
+            const k = cellKey(ix, iy);
+            const list = cells.get(k);
+            if (list) list.push(s);
+            else cells.set(k, [s]);
+          }
+        }
+      };
+      for (const r of roads) {
+        if (!DRIVABLE.has(r.cls) || r.structure === "tunnel" || !r.pts) continue;
+        const h = halfOf(r.cls);
+        for (let i = 0; i < r.pts.length - 1; i++) add(r.pts[i][0], r.pts[i][1], r.pts[i + 1][0], r.pts[i + 1][1], h, r);
+      }
+      // binari del tram: niente pali né auto parcheggiate sopra
+      for (const r of rails) {
+        if (r.type !== "tram" || !r.pts) continue;
+        for (let i = 0; i < r.pts.length - 1; i++) add(r.pts[i][0], r.pts[i][1], r.pts[i + 1][0], r.pts[i + 1][1], 1.6, null);
+      }
+      segIdx = { roads, rails, n: roads.length, nr: rails.length, cells, count };
+      return segIdx;
+    }
+    function segsNear(x, y) {
+      return segIndex().cells.get(cellKey(Math.floor(x / CELL), Math.floor(y / CELL))) || NO_SEGS;
+    }
+    // Distanza dal bordo della carreggiata più vicina (negativa = dentro).
+    // `skip(seg)` esclude dei tratti (per esempio la strada su cui sta l'oggetto).
+    function clearance(x, y, skip) {
+      let best = Infinity;
+      for (const s of segsNear(x, y)) {
+        if (skip && skip(s)) continue;
+        const d = window.World.distToSegment(x, y, s.ax, s.ay, s.bx, s.by) - s.half;
+        if (d < best) best = d;
+      }
+      return best;
+    }
+    // Il punto (con un raggio r) cade dentro un palazzo o nell'acqua?
+    function inBuilding(x, y, r) {
+      const W = window.World;
+      if (!W || !W.pointInPolygon) return false;
+      const pts = r > 0 ? [[x, y], [x + r, y], [x - r, y], [x, y + r], [x, y - r]] : [[x, y]];
+      const bb = { minX: x - r - 0.1, minY: y - r - 0.1, maxX: x + r + 0.1, maxY: y + r + 0.1 };
+      const hit = (o) => {
+        const b = o.bbox;
+        if (b && (b.maxX < bb.minX || b.minX > bb.maxX || b.maxY < bb.minY || b.minY > bb.maxY)) return false;
+        return pts.some(([px, py]) => W.pointInPolygon(px, py, o.ring));
+      };
+      if (ctx.buildingsNear) for (const b of ctx.buildingsNear(bb)) if (b.ring && hit(b)) return true;
+      for (const o of world.data.obstacles || NO_SEGS) if (o.kind === "acqua" && o.ring && hit(o)) return true;
+      return false;
+    }
+    // Posto valido per un oggetto fisso: fuori da ogni carreggiata e dai palazzi.
+    function offRoad(x, y, r, skip) {
+      return Number.isFinite(x) && Number.isFinite(y) && clearance(x, y, skip) >= ROAD_MARGIN && !inBuilding(x, y, r || 0);
+    }
+    // Il tratto passa per il punto (x, y)? (la strada su cui sta l'oggetto)
+    const ownRoad = (x, y) => (s) => window.World.distToSegment(x, y, s.ax, s.ay, s.bx, s.by) < 0.6;
+    // C'è un marciapiede (linea pedonale) vicino?
+    function sidewalkNear(x, y) {
+      return !!world.nearestRoad(x, y, 5, (r) => r.cls === "path" || r.cls === "pedestrian" || r.cls === "footway");
+    }
+    const angDiff = (a, b) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
+    // angolo `a` tenuto entro `lim` da `around`
+    function clampAngle(a, around, lim) {
+      const d = Math.atan2(Math.sin(a - around), Math.cos(a - around));
+      return around + Math.max(-lim, Math.min(lim, d));
+    }
+
+    // Incroci con semaforo. 0.9.0: un registro tiene gli stessi incroci tra
+    // una lettura della mappa e l'altra (fase dei colori, asse, pali): niente
+    // semafori che cambiano colore di colpo né pali che saltano.
+    const clusterReg = [];
+    let clusterSeq = 1;
+    let deepNightNow = false; // 1-5 di notte: gialli lampeggianti agli incroci minori
     function buildClusters(signals) {
-      const out = [];
+      const raw = [];
       for (const p of signals) {
-        let c = out.find((k) => Math.hypot(k.x - p[0], k.y - p[1]) < 30);
+        if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
+        let c = raw.find((k) => Math.hypot(k.x - p[0], k.y - p[1]) < 30);
         if (!c) {
-          const seed = Math.abs(Math.sin(p[0] * 12.9898 + p[1] * 78.233)) * 43758.5453;
-          c = { x: p[0], y: p[1], pts: [], offset: (seed % 1) * LIGHT_CYCLE, ref: 0 };
-          out.push(c);
+          c = { x: p[0], y: p[1], pts: [] };
+          raw.push(c);
         }
         c.pts.push(p);
         c.x = c.pts.reduce((s, q) => s + q[0], 0) / c.pts.length;
         c.y = c.pts.reduce((s, q) => s + q[1], 0) / c.pts.length;
       }
-      // asse principale: direzione della strada più vicina al centro dell'incrocio
-      for (const c of out) {
+      const out = [];
+      const used = new Set();
+      for (const r of raw) {
+        let c = null;
+        let bd = 15;
+        for (const k of clusterReg) {
+          if (used.has(k)) continue;
+          const d = Math.hypot(k.sx - r.x, k.sy - r.y);
+          if (d < bd) {
+            bd = d;
+            c = k;
+          }
+        }
+        if (!c) {
+          // fase dal posto (arrotondato), non dall'ordine dei punti letti
+          const seed = Math.abs(Math.sin(Math.round(r.x / 5) * 12.9898 + Math.round(r.y / 5) * 78.233)) * 43758.5453;
+          c = { id: clusterSeq++, sx: r.x, sy: r.y, x: r.x, y: r.y, pts: r.pts, offset: (seed % 1) * LIGHT_CYCLE, ref: 0, refSet: false, poles: [], walk: [], corner: null, minor: false, sig: null, next: null, drawn: false };
+          clusterReg.push(c);
+        }
+        c.sx = r.x;
+        c.sy = r.y;
+        c.pts = r.pts;
+        used.add(c);
+        out.push(c);
+      }
+      for (const c of out) refreshCluster(c);
+      // il registro non cresce all'infinito: si dimenticano gli incroci lontani
+      for (let i = clusterReg.length - 1; i >= 0; i--) {
+        const k = clusterReg[i];
+        if (!used.has(k) && Math.hypot(k.x - car.x, k.y - car.y) > 1500) clusterReg.splice(i, 1);
+      }
+      return out;
+    }
+
+    // Impronta delle strade attorno all'incrocio: se non cambia, pali e
+    // bracci restano quelli già calcolati (niente conti ogni 2 s).
+    function localSig(x, y) {
+      const ix = Math.floor(x / CELL);
+      const iy = Math.floor(y / CELL);
+      const keys = new Set();
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (const s of segIndex().cells.get(cellKey(ix + dx, iy + dy)) || NO_SEGS) {
+            keys.add(`${Math.round(s.ax * 2)},${Math.round(s.ay * 2)},${Math.round(s.bx * 2)},${Math.round(s.by * 2)},${s.half}`);
+          }
+        }
+      }
+      let h = keys.size;
+      for (const k of keys) for (let i = 0; i < k.length; i++) h = (h * 31 + k.charCodeAt(i)) | 0;
+      return `${Math.round(x)},${Math.round(y)}|${h}`;
+    }
+
+    function refreshCluster(c) {
+      // centro: i nodi veri dell'incrocio (3 o più strade) vicino ai semafori;
+      // con le strade doppie i nodi sono due e si prende il punto di mezzo
+      if (graph && (c.nodeFor !== graph)) {
+        c.nodeFor = graph;
+        let sx = 0;
+        let sy = 0;
+        let n = 0;
+        for (const node of graph.nodes.values()) {
+          if (node.edges.length < 3) continue;
+          if (Math.abs(node.x - c.sx) > 20 || Math.abs(node.y - c.sy) > 20) continue;
+          if (Math.hypot(node.x - c.sx, node.y - c.sy) > 20) continue;
+          sx += node.x;
+          sy += node.y;
+          n++;
+        }
+        c.x = n ? sx / n : c.sx;
+        c.y = n ? sy / n : c.sy;
+      }
+      // asse principale: direzione della strada più vicina al centro (si fissa
+      // la prima volta che si trova, così la fase non si ribalta)
+      if (!c.refSet) {
         const r = world.nearestRoad(c.x, c.y, 25, (x) => DRIVABLE.has(x.cls));
         if (r) {
           let best = Infinity;
@@ -167,52 +352,215 @@
               c.ref = Math.atan2(r.pts[i + 1][0] - r.pts[i][0], r.pts[i + 1][1] - r.pts[i][1]);
             }
           }
+          c.refSet = true;
         }
       }
-      for (const c of out) c.poles = polesFor(c);
-      return out;
+      const sig = localSig(c.x, c.y);
+      if (sig === c.sig) return;
+      c.sig = sig;
+      const f = furnitureFor(c);
+      c.minor = f.minor;
+      // pali nuovi: si cambiano subito se quelli di prima ora cadono in
+      // carreggiata (la regola vale più di tutto), altrimenti solo fuori vista
+      const stale = c.poles.some((p) => !offRoad(p.x, p.y, 0)) || c.walk.some((p) => !offRoad(p.x, p.y, 0));
+      if (!c.drawn || stale) {
+        c.poles = f.poles;
+        c.walk = f.walk;
+        c.corner = f.corner;
+        c.next = null;
+      } else c.next = f;
     }
 
-    // Semafori agli angoli dell'incrocio. Le strade che entrano nell'incrocio
-    // si trovano dove le loro linee attraversano un cerchio di 14 m attorno al
-    // centro; per ogni braccio il palo sta sul marciapiede alla destra di chi
-    // arriva, poco prima dell'incrocio (dove le auto si fermano col rosso),
-    // girato verso chi arriva. Mai in mezzo alla strada.
-    const HALF_WIDTH = { motorway: 9, trunk: 8, primary: 7, secondary: 6, tertiary: 5.5, street: 4.5, residential: 4.5, service: 3.5 };
-    function polesFor(c) {
+    // Applica i pali nuovi quando nessuno li vede cambiare.
+    function settle(c) {
+      if (!c.next) return;
+      const all = c.poles.concat(c.walk, c.next.poles, c.next.walk);
+      if (c.drawn && !all.every((p) => outOfSight(p.x, p.y))) return;
+      c.poles = c.next.poles;
+      c.walk = c.next.walk;
+      c.corner = c.next.corner;
+      c.next = null;
+    }
+
+    // Bracci dell'incrocio: dove le strade attraversano un cerchio di 14 m
+    // attorno al centro. Per ogni braccio: direzione vera del tratto (anche
+    // negli incroci storti), mezza larghezza, se ci si arriva (i sensi unici
+    // in uscita e la metà in uscita delle strade doppie non hanno semaforo).
+    function armsOf(c) {
       const R = 14;
       const arms = [];
-      for (const r of world.data.roads) {
-        if (!DRIVABLE.has(r.cls) || r.structure === "tunnel") continue;
-        const pts = r.pts;
-        for (let i = 0; i < pts.length - 1; i++) {
-          const da = Math.hypot(pts[i][0] - c.x, pts[i][1] - c.y);
-          const db = Math.hypot(pts[i + 1][0] - c.x, pts[i + 1][1] - c.y);
-          if ((da < R) === (db < R)) continue;
-          // punto in cui il tratto esce dal cerchio: direzione del braccio
-          const [ix, iy] = da < R ? pts[i] : pts[i + 1];
-          const [ox, oy] = da < R ? pts[i + 1] : pts[i];
-          const t = Math.max(0, Math.min(1, (R - Math.min(da, db)) / (Math.abs(db - da) || 1)));
-          const px = ix + (ox - ix) * t;
-          const py = iy + (oy - iy) * t;
-          const l = Math.hypot(px - c.x, py - c.y) || 1;
-          const ang = Math.atan2(px - c.x, py - c.y);
-          if (arms.some((a) => Math.abs(Math.atan2(Math.sin(a.ang - ang), Math.cos(a.ang - ang))) < 0.45)) continue;
-          arms.push({ ang, ox: (px - c.x) / l, oy: (py - c.y) / l, half: HALF_WIDTH[r.cls] || 4.5 });
+      const seen = new Set();
+      const ix = Math.floor(c.x / CELL);
+      const iy = Math.floor(c.y / CELL);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (const s of segIndex().cells.get(cellKey(ix + dx, iy + dy)) || NO_SEGS) {
+            if (!s.road || seen.has(s)) continue;
+            seen.add(s);
+            const fx = s.bx - s.ax;
+            const fy = s.by - s.ay;
+            const A = fx * fx + fy * fy;
+            if (A < 1e-6) continue;
+            const gx = s.ax - c.x;
+            const gy = s.ay - c.y;
+            const B = 2 * (fx * gx + fy * gy);
+            const C = gx * gx + gy * gy - R * R;
+            const disc = B * B - 4 * A * C;
+            if (disc <= 0) continue;
+            const sq = Math.sqrt(disc);
+            const t1 = (-B - sq) / (2 * A);
+            const t2 = (-B + sq) / (2 * A);
+            const l = Math.sqrt(A);
+            const ends = [];
+            // capo a fuori dal cerchio: il braccio va verso a (ci si arriva da a)
+            if (C > 0 && t1 >= 0 && t1 <= 1) ends.push({ t: t1, ux: -fx / l, uy: -fy / l, inbound: true });
+            // capo b fuori dal cerchio: il braccio va verso b (sul senso unico se ne esce)
+            const Cb = (s.bx - c.x) ** 2 + (s.by - c.y) ** 2 - R * R;
+            if (Cb > 0 && t2 >= 0 && t2 <= 1) ends.push({ t: t2, ux: fx / l, uy: fy / l, inbound: !s.road.oneway });
+            for (const e of ends) {
+              const px = s.ax + fx * e.t;
+              const py = s.ay + fy * e.t;
+              const ang = Math.atan2(px - c.x, py - c.y);
+              const arm = { ang, ux: e.ux, uy: e.uy, px, py, half: s.half, cls: s.road.cls, oneway: !!s.road.oneway, inbound: e.inbound };
+              const j = arms.findIndex((a) => angDiff(a.ang, ang) < 0.45);
+              if (j >= 0) {
+                const a = arms[j];
+                // bracci sovrapposti: vale quello in entrata, poi il più largo
+                if ((!a.inbound && arm.inbound) || (a.inbound === arm.inbound && arm.half > a.half)) arms[j] = arm;
+                continue;
+              }
+              arms.push(arm);
+            }
+          }
         }
       }
-      return arms.slice(0, 6).map((a) => {
-        // chi arriva da questo braccio va verso il centro: direzione (-ox, -oy)
-        const hx = -a.ox;
-        const hy = -a.oy;
-        const back = 9.5; // prima dell'incrocio, all'altezza dello stop
-        const side = a.half + 1.2; // sul marciapiede a destra
-        return { x: c.x + a.ox * back + hy * side, y: c.y + a.oy * back - hx * side, heading: Math.atan2(hx, hy) };
-      });
+      return arms.slice(0, 8);
+    }
+
+    // Semafori (uno per braccio, sul marciapiede a destra di chi arriva,
+    // all'altezza dello stop), ripetuti oltre l'incrocio sulle strade larghe,
+    // semafori pedonali alle strisce e l'angolo per il vigile. Se il posto
+    // ideale cade in carreggiata si prova più fuori sul marciapiede (fino a
+    // 3 m) e più indietro lungo il braccio; se non c'è posto il palo non c'è.
+    function furnitureFor(c) {
+      const R = 14;
+      const arms = armsOf(c);
+      const poles = [];
+      const walk = [];
+      const free = (x, y, d) => !poles.some((p) => Math.hypot(p.x - x, p.y - y) < d) && !walk.some((p) => Math.hypot(p.x - x, p.y - y) < d);
+      const ok = (x, y) => offRoad(x, y, 0.3);
+      const findSpot = (a, rx, ry, backs, minGap) => {
+        // strade strette senza marciapiede (servizio, accessi): niente semaforo
+        const narrow = a.cls === "service" || a.cls === "street_limited";
+        for (const back of backs) {
+          const qx = a.px + a.ux * (back - R);
+          const qy = a.py + a.uy * (back - R);
+          for (const extra of [0, 0.75, 1.5, 2.25, 3]) {
+            const side = a.half + 1.2 + extra;
+            const x = qx + rx * side;
+            const y = qy + ry * side;
+            if (!free(x, y, minGap) || !ok(x, y)) continue;
+            if (narrow && !sidewalkNear(x, y)) continue;
+            return { x, y };
+          }
+        }
+        return null;
+      };
+      let maxRank = 0;
+      for (const a of arms) maxRank = Math.max(maxRank, RANK[a.cls] !== undefined ? RANK[a.cls] : 1);
+      for (const a of arms) {
+        if (!a.inbound) continue;
+        const hx = -a.ux; // verso di chi arriva
+        const hy = -a.uy;
+        const rx = hy; // la sua destra
+        const ry = -hx;
+        const lane = a.oneway ? 0 : 1.75;
+        const spot = findSpot(a, rx, ry, [9.5, 11, 12.5, 14, 15.5, 17], 2);
+        if (spot) {
+          // la testa guarda le auto che arrivano sulla loro corsia, 25 m prima
+          const tx = a.px + a.ux * 25 + rx * lane;
+          const ty = a.py + a.uy * 25 + ry * lane;
+          const face = clampAngle(Math.atan2(tx - spot.x, ty - spot.y), Math.atan2(a.ux, a.uy), 0.45);
+          poles.push({ x: spot.x, y: spot.y, heading: Math.atan2(hx, hy), face });
+        }
+        // strade larghe: un secondo semaforo oltre l'incrocio, sempre a destra
+        if (a.half >= 6) {
+          const o = arms.find((b) => b !== a && angDiff(b.ang, a.ang + Math.PI) < 0.5);
+          if (o) {
+            const far = findSpot({ px: o.px, py: o.py, ux: o.ux, uy: o.uy, half: o.half, cls: o.cls }, rx, ry, [9.5, 11, 12.5], 2.5);
+            if (far) {
+              const tx = a.px + a.ux * 20 + rx * lane;
+              const ty = a.py + a.uy * 20 + ry * lane;
+              const face = clampAngle(Math.atan2(tx - far.x, ty - far.y), Math.atan2(a.ux, a.uy), 0.5);
+              poles.push({ x: far.x, y: far.y, heading: Math.atan2(hx, hy), face, far: true });
+            }
+          }
+        }
+      }
+      // semafori pedonali: ai due capi delle strisce vicine all'incrocio,
+      // ognuno girato verso l'altro capo (chi aspetta guarda di là)
+      for (const [cx, cy] of world.data.crossings || NO_SEGS) {
+        if (walk.length >= 8) break;
+        if (Math.abs(cx - c.x) > 28 || Math.abs(cy - c.y) > 28 || Math.hypot(cx - c.x, cy - c.y) > 28) continue;
+        let best = null;
+        let bd = 4;
+        for (const s of segsNear(cx, cy)) {
+          if (!s.road) continue;
+          const d = window.World.distToSegment(cx, cy, s.ax, s.ay, s.bx, s.by);
+          if (d < bd) {
+            bd = d;
+            best = s;
+          }
+        }
+        if (!best) continue;
+        const l = Math.hypot(best.bx - best.ax, best.by - best.ay) || 1;
+        const dx = (best.bx - best.ax) / l;
+        const dy = (best.by - best.ay) / l;
+        const ends = [];
+        for (const sgn of [1, -1]) {
+          for (const extra of [0.9, 1.6, 2.4]) {
+            const x = cx - dy * sgn * (best.half + extra);
+            const y = cy + dx * sgn * (best.half + extra);
+            if (free(x, y, 1.5) && ok(x, y)) {
+              ends.push({ x, y });
+              break;
+            }
+          }
+        }
+        if (ends.length < 2) continue;
+        const roadHeading = Math.atan2(dx, dy);
+        walk.push({ x: ends[0].x, y: ends[0].y, face: Math.atan2(ends[1].x - ends[0].x, ends[1].y - ends[0].y), roadHeading });
+        walk.push({ x: ends[1].x, y: ends[1].y, face: Math.atan2(ends[0].x - ends[1].x, ends[0].y - ends[1].y), roadHeading });
+      }
+      // angolo per il vigile: tra due bracci, sul marciapiede, lontano dai pali
+      let corner = null;
+      const angs = arms.map((a) => a.ang).sort((p, q) => p - q);
+      for (let i = 0; i < angs.length && !corner && angs.length >= 2; i++) {
+        const a1 = angs[i];
+        const a2 = i + 1 < angs.length ? angs[i + 1] : angs[0] + Math.PI * 2;
+        if (a2 - a1 < 0.6) continue;
+        const mid = (a1 + a2) / 2;
+        for (const rad of [9, 11, 13, 15, 17]) {
+          const x = c.x + Math.sin(mid) * rad;
+          const y = c.y + Math.cos(mid) * rad;
+          if (free(x, y, 1.5) && clearance(x, y) >= 1.0 && !inBuilding(x, y, 0.4)) {
+            corner = { x, y, face: Math.atan2(c.x - x, c.y - y) };
+            break;
+          }
+        }
+      }
+      return { poles, walk, corner, minor: arms.length > 0 && maxRank <= 2 };
+    }
+
+    // Incrocio col giallo lampeggiante (notte fonda, incroci minori): vale
+    // la precedenza, come senza semaforo.
+    function isFlashing(c) {
+      return deepNightNow && !!c.minor;
     }
 
     // Colore del semaforo per chi arriva con direzione `heading` (rad).
     function lightFor(c, heading) {
+      if (isFlashing(c)) return "lampeggiante";
       const t = (clock + c.offset) % LIGHT_CYCLE;
       const axisA = Math.abs(Math.cos(heading - c.ref)) > 0.7071;
       if (axisA) return t < 17 ? "verde" : t < 20 ? "giallo" : "rosso";
@@ -298,6 +646,32 @@
     // Corsia dei posti auto, accostata al marciapiede (metri a destra della mezzeria).
     function parkLane(v) {
       return v.edge.oneway ? 2.4 : 3.5;
+    }
+
+    // 0.9.0: posto auto lungo il tratto `e` (a `s` m nel verso `dir`, a
+    // `lane` m dalla mezzeria): l'auto sta parallela al bordo (niente curve),
+    // lontana da incroci, semafori e strisce, mai sulla carreggiata di
+    // un'altra strada, sui binari o dentro un palazzo.
+    function parkSpotOk(e, s, dir, lane, len, width) {
+      if (!e || !(s > 12) || !(s < e.len - 12)) return false;
+      const p = RG().pointAt(e, s, dir);
+      const p1 = RG().pointAt(e, Math.max(0, s - len / 2 - 1), dir);
+      const p2 = RG().pointAt(e, Math.min(e.len, s + len / 2 + 1), dir);
+      if (p1.hx * p2.hx + p1.hy * p2.hy < 0.985 || p.hx * p1.hx + p.hy * p1.hy < 0.985) return false;
+      const x = p.x + p.hy * lane;
+      const y = p.y - p.hx * lane;
+      for (const c of clusters) if (Math.abs(c.x - x) < 20 && Math.abs(c.y - y) < 20 && Math.hypot(c.x - x, c.y - y) < 20) return false;
+      for (const [cx, cy] of world.data.crossings || NO_SEGS) if (Math.abs(cx - x) < 8 && Math.abs(cy - y) < 8 && Math.hypot(cx - x, cy - y) < 8) return false;
+      // incroci senza semaforo: i nodi con 3 o più strade
+      for (const node of [e.a, e.b]) {
+        if (node.edges.length >= 3 && Math.hypot(node.x - x, node.y - y) < 14) return false;
+      }
+      const own = ownRoad(p.x, p.y);
+      const ring = obb(x, y, p.hx, p.hy, len / 2 + 0.2, width / 2 + 0.1);
+      for (const [qx, qy] of ring.concat([[x, y]])) {
+        if (clearance(qx, qy, own) < ROAD_MARGIN || inBuilding(qx, qy, 0)) return false;
+      }
+      return true;
     }
 
     function spawnPointOn(g, filter, weight) {
@@ -629,10 +1003,11 @@
       return ok(car.x, car.y);
     }
 
-    // Incrocio con semaforo? (si calcola una volta per nodo)
+    // Incrocio con semaforo acceso? (l'incrocio si cerca una volta per nodo;
+    // col giallo lampeggiante vale la precedenza come senza semaforo)
     function nodeHasLight(node) {
-      if (node._light === undefined) node._light = clusters.some((c) => Math.hypot(c.x - node.x, c.y - node.y) < 25);
-      return node._light;
+      if (node._lightC === undefined) node._lightC = clusters.find((c) => Math.hypot(c.x - node.x, c.y - node.y) < 25) || null;
+      return !!node._lightC && !isFlashing(node._lightC);
     }
 
     // Precedenze agli incroci senza semaforo: si cede a chi viene dalla strada
@@ -978,7 +1353,7 @@
         if (v.parkD <= 0) {
           v.parkD = rnd(300, 900);
           const spotOk = PARK_CLS.has(v.edge.cls) && !(v.edge.oneway && MULTI.has(v.edge.cls)) && left > 30 && v.s > 6 && parkedCount < MAX_PARKED;
-          if (spotOk) {
+          if (spotOk && parkSpotOk(v.edge, v.s + 14, v.dir, parkLane(v), v.len, v.width)) {
             const spotS = v.s + 14;
             const spot = RG().pointAt(v.edge, spotS, v.dir);
             const pl = parkLane(v);
@@ -1559,7 +1934,9 @@
         // palazzo o una curva, così non compaiono dal nulla in mezzo alla strada
         if (rayToBuilding(fo.x, fo.y, dx / d, dy / d, d) >= d - 2) continue;
         const score = cos - Math.abs(d - 120) / 200;
-        if (score > bestScore) {
+        // 0.9.0: le pattuglie e le transenne non invadono altre strade, gli
+        // incroci o le strisce
+        if (score > bestScore && blockSpotOk(e, p)) {
           bestScore = score;
           best = e;
         }
@@ -1576,8 +1953,36 @@
         v.y = p.y - p.hx * side * 2.1;
         cars.push(v);
       }
-      roadblock = { cars, x: p.x, y: p.y };
+      // sulle strade larghe le transenne chiudono il resto della carreggiata,
+      // in fila con le pattuglie (di traverso), e solo dove c'è posto
+      const half = halfOf(best.cls);
+      const meshes = [];
+      const solids = [];
+      if (half > 5) {
+        const spots = barrierSpots(p, 5.05, half - 0.9).concat(barrierSpots(p, -half + 0.9, -5.05));
+        addBarriers(spots, meshes, solids);
+      }
+      roadblock = { cars, x: p.x, y: p.y, meshes, solids };
       message("Posto di blocco più avanti!");
+    }
+
+    // Posto per un posto di blocco al centro del tratto `e` (punto p): lontano
+    // dagli incroci e dalle strisce, con tutta la carreggiata (pattuglie di
+    // traverso comprese) fuori dalle altre strade e dai palazzi.
+    function blockSpotOk(e, p) {
+      if (e.len < 30) return false;
+      for (const c of clusters) if (Math.abs(c.x - p.x) < 22 && Math.abs(c.y - p.y) < 22) return false;
+      for (const [cx, cy] of world.data.crossings || NO_SEGS) if (Math.abs(cx - p.x) < 9 && Math.abs(cy - p.y) < 9) return false;
+      const own = ownRoad(p.x, p.y);
+      const reach = Math.max(4.6, halfOf(e.cls));
+      for (const lat of [-reach, -2.1, 0, 2.1, reach]) {
+        for (const along of [-1.2, 1.2]) {
+          const x = p.x + p.hy * lat + p.hx * along;
+          const y = p.y - p.hx * lat + p.hy * along;
+          if (clearance(x, y, own) < ROAD_MARGIN || inBuilding(x, y, 0)) return false;
+        }
+      }
+      return true;
     }
 
     function blockUpdate(v) {
@@ -1598,8 +2003,9 @@
             v.siren = false;
             v.lightsOnly = true;
           }
-          if (far || live.every((v) => outOfSight(v.x, v.y))) {
+          if (far || (live.every((v) => outOfSight(v.x, v.y)) && roadblock.meshes.every((m) => outOfSight(m.root.userData.x, m.root.userData.y)))) {
             for (const v of live) removeVehicle(v);
+            for (const m of roadblock.meshes) scene.remove(m.root);
             roadblock = null;
             roadblockTimer = 30;
           }
@@ -2105,7 +2511,8 @@
         if (c.wait) {
           st.wait = true;
           const cl = clusters.find((k) => Math.hypot(k.x - p.x, k.y - p.y) < 30);
-          if (!cl || lightFor(cl, c.roadHeading) === "rosso") c.wait = false;
+          const stP = cl ? lightFor(cl, c.roadHeading) : null;
+          if (!cl || stP === "rosso" || stP === "lampeggiante") c.wait = false;
           c.waited += dt;
           if (c.waited > 45) c.wait = false;
           return;
@@ -2391,16 +2798,51 @@
         return;
       }
       if (Math.random() >= 0.01) return;
-      const near = clusters.filter((c) => Math.hypot(c.x - car.x, c.y - car.y) < 180);
+      // 0.9.0: il vigile lavora di giorno, mai agli incroci col lampeggiante,
+      // e sta all'angolo dell'incrocio sul marciapiede (mai in carreggiata:
+      // le auto non gli passano attraverso)
+      const hour = world.hour();
+      if (hour < 7 || hour >= 20) return;
+      const near = clusters.filter((c) => c.corner && !isFlashing(c) && Math.hypot(c.x - car.x, c.y - car.y) < 180);
       if (!near.length) return;
       const c = pick(near);
-      // al centro dell'incrocio vero (il nodo delle strade), dove le auto gli girano attorno
-      const n = graph && RG().nearestNode(graph, c.x, c.y);
-      const at = n && Math.hypot(n.x - c.x, n.y - c.y) < 25 ? n : c;
-      if (!outOfSight(at.x, at.y)) return;
+      const at = c.corner;
+      if (!outOfSight(at.x, at.y) || !offRoad(at.x, at.y, 0.4)) return;
       const mesh = window.Meshes.person({ shirt: 0x1d2b52, pants: 0x1d2b52, helmet: true, gloves: true });
-      vigile = { mesh, x: at.x, y: at.y, cluster: c };
+      vigile = { mesh, x: at.x, y: at.y, cluster: c, face: at.face };
       scene.add(mesh.root);
+    }
+
+    // Fila di transenne di traverso alla strada nel punto p (con la sua
+    // direzione), da `from` a `to` metri a destra della mezzeria. Ogni
+    // transenna sta dove deve: mai sulla carreggiata di un'altra strada,
+    // mai dentro un palazzo (quelle senza posto si saltano).
+    function barrierSpots(p, from, to) {
+      const out = [];
+      const own = ownRoad(p.x, p.y);
+      const n = Math.max(1, Math.round((to - from) / 2) + 1);
+      const step = n > 1 ? (to - from) / (n - 1) : 0;
+      for (let i = 0; i < n; i++) {
+        const lat = from + step * i;
+        const x = p.x + p.hy * lat;
+        const y = p.y - p.hx * lat;
+        const ends = [[x, y], [x + p.hy * 0.9, y - p.hx * 0.9], [x - p.hy * 0.9, y + p.hx * 0.9]];
+        if (!ends.every(([qx, qy]) => clearance(qx, qy, own) >= ROAD_MARGIN && !inBuilding(qx, qy, 0))) continue;
+        // il lato lungo della transenna (asse x del modello) va di traverso
+        out.push({ x, y, heading: Math.atan2(p.hx, p.hy), roadX: p.x, roadY: p.y, hx: p.hx, hy: p.hy });
+      }
+      return out;
+    }
+    function addBarriers(spots, meshes, solids) {
+      if (!window.Meshes.barrier) return;
+      for (const b of spots) {
+        const m = window.Meshes.barrier();
+        Object.assign(m.root.userData, { x: b.x, y: b.y, heading: b.heading, roadX: b.roadX, roadY: b.roadY });
+        scene.add(m.root);
+        meshes.push(m);
+        const ring = obb(b.x, b.y, b.hx, b.hy, 0.25, 1.0);
+        solids.push({ ring, bbox: CU.bboxOf(ring) });
+      }
     }
 
     // --- Eventi: strada chiusa con le transenne ---
@@ -2418,22 +2860,34 @@
         const mid = RG().pointAt(e, e.len / 2, 1);
         const d = Math.hypot(mid.x - car.x, mid.y - car.y);
         if (d < 80 || d > 220) continue;
-        closed.add(ekey(e));
+        // 0.9.0: transenne di traverso su tutta la larghezza della strada
+        // chiusa, appena fuori dalla carreggiata della strada che incrocia
         const meshes = [];
         const solids = [];
-        for (const end of [3, e.len - 3]) {
-          const p = RG().pointAt(e, end, 1);
-          for (const side of [-1.5, 1.5]) {
-            const m = window.Meshes.barrier();
-            m.root.userData.x = p.x + p.hy * side;
-            m.root.userData.y = p.y - p.hx * side;
-            m.root.userData.heading = Math.atan2(p.hy, -p.hx);
-            scene.add(m.root);
-            meshes.push(m);
-            const ring = obb(m.root.userData.x, m.root.userData.y, -p.hy, p.hx, 0.25, 1.0);
-            solids.push({ ring, bbox: CU.bboxOf(ring) });
+        const half = halfOf(e.cls);
+        const lines = [];
+        for (const atA of [true, false]) {
+          const node = atA ? e.a : e.b;
+          let crossHalf = 0;
+          for (const o of node.edges) if (o !== e) crossHalf = Math.max(crossHalf, halfOf(o.cls));
+          // se la fila non sta tutta (incrocio storto), si arretra un po'
+          let best = [];
+          for (const extra of [1.6, 3, 4.5, 6.5]) {
+            const back = Math.min(e.len / 2 - 2, crossHalf + extra);
+            if (back < 2) break;
+            const p = RG().pointAt(e, atA ? back : e.len - back, 1);
+            const spots = barrierSpots(p, -half + 1, half - 1);
+            if (spots.length > best.length) best = spots;
+            if (best.length >= Math.round((2 * half - 2) / 2) + 1) break;
           }
+          lines.push(best);
         }
+        // una fila con dei buchi non chiude la strada: niente evento qui
+        const full = Math.round((2 * half - 2) / 2) + 1;
+        if (lines.some((l) => l.length < full)) continue;
+        for (const l of lines) addBarriers(l, meshes, solids);
+        if (!meshes.length) continue;
+        closed.add(ekey(e));
         event = { edge: e, x: mid.x, y: mid.y, meshes, solids };
         // gente all'evento
         for (let i = 0; i < 6; i++) addPed({ e, s: rnd(5, e.len - 5), dir: Math.random() < 0.5 ? 1 : -1 });
@@ -2599,33 +3053,114 @@
         m.root.position.set(m.root.userData.x - pose.x, 0, m.root.userData.y - pose.y);
         m.root.rotation.y = m.root.userData.heading;
       }
-      // semafori vicini
+      if (roadblock) for (const m of roadblock.meshes) {
+        m.root.position.set(m.root.userData.x - pose.x, 0, m.root.userData.y - pose.y);
+        m.root.rotation.y = m.root.userData.heading;
+      }
+      // semafori vicini (0.9.0: compaiono entro 160 m e restano fino a 185 m,
+      // niente lampeggi al confine; un palo che non serve più se ne va solo
+      // fuori vista)
       const seen = new Set();
       for (const c of clusters) {
-        if (Math.hypot(c.x - car.x, c.y - car.y) > 160) continue;
+        const d = Math.hypot(c.x - car.x, c.y - car.y);
+        settle(c);
+        if (d > 185 || (d > 160 && !c.drawn)) {
+          c.drawn = false;
+          continue;
+        }
+        c.drawn = true;
         // un semaforo per braccio, all'angolo: mostra il colore per chi arriva da lì
-        for (const p of c.poles || []) {
-          const k = `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
-          seen.add(k);
-          let m = lightMeshes.get(k);
-          if (!m) {
-            m = window.Meshes.trafficLight({ single: true });
-            m.cluster = c;
-            lightMeshes.set(k, m);
-            scene.add(m.root);
-          }
-          m.root.position.set(p.x - pose.x, 0, p.y - pose.y);
-          // le lampade (lato +z del modello) guardano chi arriva
-          m.root.rotation.y = p.heading + Math.PI;
-          m.set(lightFor(c, p.heading), night);
-        }
+        for (const p of c.poles) drawLight(c, p, "auto", seen, pose, night);
+        if (walkModel() !== "none") for (const p of c.walk) drawLight(c, p, "pedoni", seen, pose, night);
       }
-      for (const [k, m] of lightMeshes) {
-        if (!seen.has(k)) {
-          scene.remove(m.root);
+      for (const [k, L] of lightMeshes) {
+        if (seen.has(k)) continue;
+        if (Math.hypot(L.p.x - car.x, L.p.y - car.y) > 185 || outOfSight(L.p.x, L.p.y)) {
+          scene.remove(L.mesh.root);
+          if (L.pool) scene.remove(L.pool.root);
           lightMeshes.delete(k);
-        }
+        } else paintLight(L, pose, night);
       }
+    }
+
+    // Modello del semaforo pedonale: "ped" (Meshes.pedestrianLight), "tl"
+    // (Meshes.trafficLight({ pedestrian: true }) che lo sa fare) o "none"
+    // (nessun modello adatto: i semafori pedonali non si disegnano).
+    let walkKind = null;
+    let walkSpare = null;
+    function walkModel() {
+      if (walkKind) return walkKind;
+      const M = window.Meshes;
+      if (typeof M.pedestrianLight === "function") walkKind = "ped";
+      else if (typeof M.trafficLight === "function") {
+        const m = M.trafficLight({ single: true, pedestrian: true });
+        if (m && m.root && m.pedestrian) {
+          walkKind = "tl";
+          walkSpare = m;
+        } else walkKind = "none";
+      } else walkKind = "none";
+      return walkKind;
+    }
+    function makeWalkLight() {
+      if (walkSpare) {
+        const m = walkSpare;
+        walkSpare = null;
+        return m;
+      }
+      const M = window.Meshes;
+      return walkKind === "ped" ? M.pedestrianLight() : M.trafficLight({ single: true, pedestrian: true });
+    }
+
+    function drawLight(c, p, kind, seen, pose, night) {
+      const k = `${c.id}|${kind}|${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+      seen.add(k);
+      let L = lightMeshes.get(k);
+      if (!L) {
+        const mesh = kind === "pedoni" ? makeWalkLight() : window.Meshes.trafficLight({ single: true });
+        if (!mesh || !mesh.root) return;
+        L = { mesh, c, p, kind, pool: null, poolHex: -1 };
+        lightMeshes.set(k, L);
+        scene.add(mesh.root);
+      }
+      L.c = c;
+      L.p = p;
+      paintLight(L, pose, night);
+    }
+
+    const LAMP_HEX = { rosso: 0xff2a1a, giallo: 0xffb000, verde: 0x22dd55 };
+    function paintLight(L, pose, night) {
+      const { c, p, mesh } = L;
+      mesh.root.position.set(p.x - pose.x, 0, p.y - pose.y);
+      // le lampade (lato +z del modello) guardano chi arriva
+      mesh.root.rotation.y = p.face;
+      const flash = isFlashing(c);
+      let st;
+      if (L.kind === "pedoni") st = flash ? "spento" : lightFor(c, p.roadHeading) === "rosso" ? "verde" : "rosso";
+      // notte fonda agli incroci minori: giallo lampeggiante (1 s)
+      else st = flash ? (clock % 1 < 0.55 ? "giallo" : "spento") : lightFor(c, p.heading);
+      if (mesh.set) mesh.set(st, night);
+      // di notte la luce accesa fa una pozza colorata sull'asfalto davanti al palo
+      if (L.kind !== "auto" || typeof window.Meshes.wallGlow !== "function") return;
+      const near = Math.abs(p.x - car.x) < 90 && Math.abs(p.y - car.y) < 90;
+      const hex = LAMP_HEX[st];
+      if (!night || !near || !hex) {
+        if (L.pool) L.pool.root.visible = false;
+        return;
+      }
+      if (!L.pool) {
+        L.pool = window.Meshes.wallGlow(hex);
+        L.poolHex = hex;
+        scene.add(L.pool.root);
+      }
+      if (L.poolHex !== hex) {
+        L.pool.mat.color.setHex(hex);
+        L.poolHex = hex;
+      }
+      L.pool.mat.opacity = 0.22;
+      L.pool.root.visible = true;
+      L.pool.root.position.set(p.x + Math.sin(p.face) * 1.4 - pose.x, 0.04, p.y + Math.cos(p.face) * 1.4 - pose.y);
+      L.pool.root.rotation.set(-Math.PI / 2, 0, 0);
+      L.pool.root.scale.set(3.4, 3.4, 1);
     }
 
     // --- Aggiornamento ---
@@ -2638,6 +3173,10 @@
         rebuildGraphs();
       }
       if (!graph) return;
+      {
+        const h0 = world.hour();
+        deepNightNow = h0 >= 1 && h0 < 5;
+      }
       shapeNow = car.getShape();
       hornNow = !!(ctx.hornOn && ctx.hornOn());
       // velocità di chi scappa (media morbida; i salti di posizione non contano)
@@ -2712,7 +3251,7 @@
       // ogni tanto un'auto in doppia fila con le quattro frecce
       if (!vehicles.some((v) => v.doubleParked) && Math.random() < dt * 0.02) {
         const at = spawnPointOn(graph, (e) => e.cls === "street" && e.len > 30 && !e.oneway);
-        if (at) {
+        if (at && parkSpotOk(at.e, at.s, at.dir, 3.0, 4.6, 2.0)) {
           const v2 = addVehicle("auto", at, { update: () => {}, hazard: true, doubleParked: true });
           v2.lane = 3.0;
           v2.speed = 0;
@@ -2722,7 +3261,7 @@
       // 0.8.0: auto parcheggiate lungo il marciapiede (compaiono solo fuori vista)
       if (parkedCount < Math.min(MAX_PARKED, Math.round(7 * w.traffic)) && Math.random() < dt * 0.6) {
         const at = spawnPointOn(graph, (e) => PARK_CLS.has(e.cls) && e.len > 30 && !(e.oneway && MULTI.has(e.cls)));
-        if (at && at.s > 8 && at.s < at.e.len - 15) {
+        if (at && at.s > 8 && at.s < at.e.len - 15 && parkSpotOk(at.e, at.s, at.dir, at.e.oneway ? 2.4 : 3.5, 4.6, 2.0)) {
           const p = RG().pointAt(at.e, at.s, at.dir);
           const pl = at.e.oneway ? 2.4 : 3.5;
           const px = p.x + p.hy * pl;
@@ -2935,6 +3474,7 @@
           out.push({ ring, bbox: CU.bboxOf(ring), vehicle: v });
         }
         if (event) out.push(...event.solids);
+        if (roadblock) out.push(...roadblock.solids);
         return out;
       },
       minimapDots() {
@@ -3010,9 +3550,36 @@
       vehicles,
       lightFor,
       clusters: () => clusters,
+      // 0.9.0: arredo fisso gestito dal traffico (semafori, semafori pedonali,
+      // vigile, transenne, auto parcheggiate), per i controlli. `road` è il
+      // punto della strada su cui l'oggetto sta apposta (transenne, auto).
+      furniture() {
+        const out = [];
+        for (const c of clusters) {
+          for (const p of c.poles) out.push({ kind: "semaforo", x: p.x, y: p.y });
+          for (const p of c.walk) out.push({ kind: "pedonale", x: p.x, y: p.y });
+        }
+        if (vigile) out.push({ kind: "vigile", x: vigile.x, y: vigile.y });
+        for (const list of [event && event.meshes, roadblock && roadblock.meshes]) {
+          for (const m of list || []) {
+            const u = m.root.userData;
+            out.push({ kind: "transenna", x: u.x, y: u.y, road: [u.roadX, u.roadY], ring: obb(u.x, u.y, Math.sin(u.heading), Math.cos(u.heading), 0.25, 0.9) });
+          }
+        }
+        for (const v of vehicles) {
+          if (v.parkState !== "stay" && !v.doubleParked) continue;
+          const lane = v.lane || 0;
+          out.push({ kind: v.doubleParked ? "doppia fila" : "parcheggiata", x: v.x, y: v.y, road: [v.x - v.hy * lane, v.y + v.hx * lane], ring: obb(v.x, v.y, v.hx, v.hy, v.len / 2, v.width / 2) });
+        }
+        return out;
+      },
       reset() {
         for (const v of vehicles.slice()) removeVehicle(v);
         for (const p of peds.slice()) removePed(p);
+        if (roadblock) {
+          for (const m of roadblock.meshes) scene.remove(m.root);
+          roadblock = null;
+        }
         setWanted(0);
       },
     };

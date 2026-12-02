@@ -692,7 +692,8 @@
           rain.plane.visible = rain.drops.length > 0;
         }
         const rad = Math.PI / 180;
-        const fov = mapFovYDeg * FOV_SCALE;
+        // con il campo largo della mappa l'abitacolo non va oltre 80° (si deformerebbe)
+        const fov = Math.min(80, mapFovYDeg * FOV_SCALE);
         // Inclinazione scelta perché l'orizzonte cada alla stessa altezza
         // dello schermo in cui cade quello della mappa.
         const down = Math.atan(

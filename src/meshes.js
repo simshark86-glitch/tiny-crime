@@ -200,8 +200,9 @@
       g.fillRect(0, 0, 64, 128);
       glowTex = new THREE.CanvasTexture(c);
     }
+    // piano condiviso per misura; il materiale resta di ognuno
     const m = new THREE.Mesh(
-      new THREE.PlaneGeometry(w, l),
+      cachedGeo("gg" + r3(w) + "|" + r3(l), () => new THREE.PlaneGeometry(w, l)),
       new THREE.MeshBasicMaterial({ map: glowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })
     );
     m.rotation.x = -Math.PI / 2;
@@ -1235,65 +1236,252 @@
     };
   }
 
+  // --- Aiuti per l'arredo urbano ---
+  // Varianti deterministiche: con opts.seed (un numero qualsiasi, per esempio
+  // l'hash della posizione) lo stesso punto della mappa ha sempre lo stesso
+  // modello, anche quando esce e rientra dalla scena. Senza seed: a caso.
+  function rng(opts) {
+    if (!opts || typeof opts.seed !== "number" || !isFinite(opts.seed)) return Math.random;
+    let s = (Math.floor(Math.abs(opts.seed) * 1000003) ^ 0x9e3779b9) >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = s;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const pickR = (r, list) => list[Math.floor(r() * list.length) % list.length];
+  // Cilindri e tronchi di cono condivisi (prima ogni oggetto ne creava di nuovi).
+  function cylGeo(rt, rb, h, seg, open, t0, tl) {
+    const key = "c" + r3(rt) + "|" + r3(rb) + "|" + r3(h) + "|" + seg + (open ? "o" : "") + (t0 !== undefined ? "|" + r3(t0) + "|" + r3(tl) : "");
+    return cachedGeo(key, () => new THREE.CylinderGeometry(rt, rb, h, seg, 1, !!open, t0 || 0, tl === undefined ? Math.PI * 2 : tl));
+  }
+  const cyl = (rt, rb, h, seg, m) => new THREE.Mesh(cylGeo(rt, rb, h, seg), m);
+  // Tubo curvo (bracci dei lampioni): tre o quattro punti di controllo.
+  function tubeGeo(pts, r, seg) {
+    const key = "tubo" + pts.map((p) => p.map(r3).join(",")).join(";") + "|" + r3(r);
+    return cachedGeo(key, () => {
+      const v = pts.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+      const curve = v.length === 3 ? new THREE.QuadraticBezierCurve3(v[0], v[1], v[2]) : new THREE.CubicBezierCurve3(v[0], v[1], v[2], v[3]);
+      return new THREE.TubeGeometry(curve, seg || 10, r, 6, false);
+    });
+  }
+  // Texture disegnate una volta sola e materiali che le usano (cache).
+  const TEX_CACHE = new Map();
+  function canvasTex(key, w, h, draw) {
+    let t = TEX_CACHE.get(key);
+    if (!t) {
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      draw(c.getContext("2d"), w, h);
+      t = new THREE.CanvasTexture(c);
+      TEX_CACHE.set(key, t);
+    }
+    return t;
+  }
+  function texMat(key, w, h, draw, extra) {
+    const mk = "tex|" + key + "|" + (extra ? JSON.stringify(extra) : "");
+    let m = MAT_CACHE.get(mk);
+    if (!m) {
+      m = new THREE.MeshPhongMaterial(Object.assign({ color: 0xffffff, shininess: 30, map: canvasTex(key, w, h, draw) }, extra || {}));
+      MAT_CACHE.set(mk, m);
+    }
+    return m;
+  }
+  // Strisce oblique bianche e rosse (transenne, cassonetti): una texture sola.
+  function stripesMat() {
+    return texMat("strisceBR", 128, 32, (g) => {
+      g.fillStyle = "#f4f4f4";
+      g.fillRect(0, 0, 128, 32);
+      g.fillStyle = "#d01818";
+      for (let x = -32; x < 160; x += 32) {
+        g.beginPath();
+        g.moveTo(x, 32);
+        g.lineTo(x + 16, 32);
+        g.lineTo(x + 32, 0);
+        g.lineTo(x + 16, 0);
+        g.closePath();
+        g.fill();
+      }
+    });
+  }
+
+  // Transenna stradale: pannello unico a strisce oblique bianche e rosse
+  // (una mesh invece di quattro), due gambe e i piedi a T, alta 1 m.
   function barrier() {
     const root = new THREE.Group();
-    const red = mat(0xd01818);
-    const white = mat(0xf4f4f4);
-    for (let i = 0; i < 4; i++) {
-      const s = box(0.5, 0.25, 0.12, i % 2 ? white : red);
-      s.position.set(-0.75 + i * 0.5, 0.85, 0);
-      root.add(s);
+    const board = box(2.0, 0.25, 0.04, stripesMat());
+    board.position.set(0, 0.85, 0);
+    const lower = box(1.8, 0.05, 0.03, mat(0xf4f4f4));
+    lower.position.set(0, 0.45, 0);
+    root.add(board, lower);
+    const iron = mat(0x55585e, { shininess: 50 });
+    for (const x of [-0.92, 0.92]) {
+      const leg = cyl(0.022, 0.022, 0.98, 6, iron);
+      leg.position.set(x, 0.49, 0);
+      const foot = box(0.06, 0.04, 0.6, iron);
+      foot.position.set(x, 0.02, 0);
+      root.add(leg, foot);
     }
-    for (const x of [-0.9, 0.9]) {
-      const leg = box(0.08, 0.9, 0.5, mat(0x333333));
-      leg.position.set(x, 0.45, 0);
-      root.add(leg);
-    }
+    root.add(shadow(2.0, 0.5));
+    fuse(root);
     return { root };
   }
 
-  // opts.single: lampade solo davanti (semaforo all'angolo, per un braccio)
+  // Semaforo all'italiana: palo di 3 m con lanterna a tre luci (lenti
+  // piatte con le visiere), pannello di contrasto nero bordato di bianco,
+  // lanterna pedonale con l'omino e pulsante di chiamata.
+  // opts.single: lampade solo davanti (semaforo all'angolo, per un braccio).
+  function pedFigureTex(walk) {
+    return canvasTex(walk ? "omVerde" : "omRosso", 64, 64, (g) => {
+      g.fillStyle = "#000";
+      g.fillRect(0, 0, 64, 64);
+      g.fillStyle = "#fff";
+      g.strokeStyle = "#fff";
+      g.lineCap = "round";
+      g.lineWidth = 7;
+      g.beginPath();
+      g.arc(32, 13, 6, 0, Math.PI * 2);
+      g.fill();
+      g.beginPath();
+      g.moveTo(32, 22);
+      g.lineTo(32, 40);
+      if (walk) {
+        g.moveTo(32, 40);
+        g.lineTo(22, 56);
+        g.moveTo(32, 40);
+        g.lineTo(42, 56);
+        g.moveTo(32, 26);
+        g.lineTo(21, 36);
+        g.moveTo(32, 26);
+        g.lineTo(43, 34);
+      } else {
+        g.moveTo(29, 40);
+        g.lineTo(29, 57);
+        g.moveTo(35, 40);
+        g.lineTo(35, 57);
+        g.moveTo(26, 25);
+        g.lineTo(26, 40);
+        g.moveTo(38, 25);
+        g.lineTo(38, 40);
+      }
+      g.stroke();
+    });
+  }
+  // Lanterna pedonale (omino rosso fermo sopra, verde che cammina sotto,
+  // con le visiere) e pulsante di chiamata giallo a 1,1 m. Le lenti stanno
+  // sul lato +z. Restituisce set(stato, notte): "verde", "rosso", "spento".
+  function addPedLantern(root, y0, dark) {
+    const pb = box(0.22, 0.46, 0.14, dark);
+    pb.position.set(0, y0, 0.02);
+    root.add(pb);
+    const pedR = new THREE.MeshPhongMaterial({ color: 0x140606, emissive: 0xff3020, emissiveMap: pedFigureTex(false), emissiveIntensity: 0 });
+    const pedG = new THREE.MeshPhongMaterial({ color: 0x061408, emissive: 0x30ff70, emissiveMap: pedFigureTex(true), emissiveIntensity: 0 });
+    const lg = cachedGeo("lentePed", () => new THREE.PlaneGeometry(0.16, 0.16));
+    [[pedR, y0 + 0.11], [pedG, y0 - 0.11]].forEach(([pm, y]) => {
+      const l = new THREE.Mesh(lg, pm);
+      l.position.set(0, y, 0.092);
+      const v = box(0.19, 0.012, 0.07, dark);
+      v.position.set(0, y + 0.095, 0.125);
+      root.add(l, v);
+    });
+    const btn = box(0.1, 0.17, 0.07, mat(0xf2c200, { shininess: 50 }));
+    btn.position.set(0, 1.1, 0.085);
+    const btnFace = box(0.05, 0.05, 0.01, mat(0x202225));
+    btnFace.position.set(0, 1.08, 0.124);
+    root.add(btn, btnFace);
+    return {
+      set(state, night) {
+        const on = (night ? 6 : 3) * 0.7;
+        pedG.emissiveIntensity = state === "verde" ? on : 0;
+        pedR.emissiveIntensity = state === "rosso" ? on : 0;
+      },
+    };
+  }
+  // Semaforo pedonale da solo: palo di 2,6 m con la lanterna dell'omino a
+  // 2,3 m e il pulsante. Le lenti guardano +z (verso chi deve attraversare).
+  // set(state, night) con state "verde", "rosso" o "spento".
+  function pedestrianLight() {
+    const root = new THREE.Group();
+    const grey = mat(0x3a3d42, { shininess: 40 });
+    const dark = mat(0x1c1e21, { shininess: 30 });
+    const pole = cyl(0.05, 0.06, 2.55, 10, grey);
+    pole.position.y = 1.275;
+    const base = cyl(0.1, 0.12, 0.25, 10, dark);
+    base.position.y = 0.125;
+    const cap = cyl(0.055, 0.055, 0.03, 10, dark);
+    cap.position.y = 2.565;
+    root.add(pole, base, cap);
+    const ped = addPedLantern(root, 2.3, dark);
+    fuse(root);
+    return { root, set: ped.set, pedestrian: true };
+  }
   function trafficLight(opts) {
     const single = !!(opts && opts.single);
     const root = new THREE.Group();
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 3.2, 8), mat(0x3a3d42));
-    pole.position.y = 1.6;
-    const head = box(0.32, 0.95, 0.28, mat(0x202225));
-    head.position.y = 3.25;
-    root.add(pole, head);
+    const grey = mat(0x3a3d42, { shininess: 40 });
+    const dark = mat(0x1c1e21, { shininess: 30 });
+    const HY = 3.0; // centro della lanterna: la cima arriva a 3,46 m
+    const pole = cyl(0.055, 0.065, 2.6, 10, grey);
+    pole.position.y = 1.3;
+    const base = cyl(0.11, 0.13, 0.3, 10, dark);
+    base.position.y = 0.15;
+    const head = box(0.3, 0.92, 0.22, dark);
+    head.position.y = HY;
+    const cap = box(0.34, 0.03, 0.26, dark);
+    cap.position.y = HY + 0.475;
+    root.add(pole, base, head, cap);
+    if (single) {
+      // pannello di contrasto nero con il bordo bianco dietro le lampade
+      const border = box(0.52, 1.16, 0.015, mat(0xf2f2f2));
+      border.position.set(0, HY, -0.135);
+      const panel = box(0.47, 1.11, 0.02, dark);
+      panel.position.set(0, HY, -0.12);
+      root.add(border, panel);
+    }
     const colors = [0xff2a1a, 0xffb000, 0x22dd55];
+    // lente spenta appena colorata: di giorno si capisce quale luce è quale
+    const offColors = [0x3a0c08, 0x3a2a06, 0x08301a];
+    const lensGeo = cylGeo(0.1, 0.1, 0.03, 16);
+    const visorMat = mat(0x1c1e21, { shininess: 30, side: THREE.DoubleSide });
+    // visiera: mezzo tubo sopra la lente, sporge di 18 cm
+    const visorFront = cylGeo(0.12, 0.12, 0.18, 10, true, Math.PI / 2, Math.PI);
+    const visorBack = cylGeo(0.12, 0.12, 0.18, 10, true, -Math.PI / 2, Math.PI);
     // alone attorno alla lampada accesa (molto più visibile col buio)
     const halos = [];
     const lamps = colors.map((c, i) => {
-      const m = new THREE.MeshPhongMaterial({ color: 0x222222, emissive: c, emissiveIntensity: 0 });
-      const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 8), m);
-      lamp.position.set(0, 3.55 - i * 0.3, 0.15);
-      root.add(lamp);
+      const y = HY + 0.3 - i * 0.3;
+      const m = new THREE.MeshPhongMaterial({ color: offColors[i], emissive: c, emissiveIntensity: 0, shininess: 90 });
+      for (const sz of single ? [1] : [1, -1]) {
+        const lens = new THREE.Mesh(lensGeo, m);
+        lens.rotation.x = Math.PI / 2;
+        lens.position.set(0, y, sz * 0.112);
+        const visor = new THREE.Mesh(sz > 0 ? visorFront : visorBack, visorMat);
+        visor.rotation.x = sz > 0 ? Math.PI / 2 : -Math.PI / 2;
+        visor.position.set(0, y, sz * 0.2);
+        root.add(lens, visor);
+      }
       const hm = new THREE.MeshBasicMaterial({ color: c, map: glowTexRound(), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
       const list = [];
       for (const sz of single ? [1] : [1, -1]) {
         const halo = new THREE.Mesh(cachedGeo("plane1", () => new THREE.PlaneGeometry(1, 1)), hm);
         halo.scale.setScalar(0.62);
-        halo.position.set(0, 3.55 - i * 0.3, sz * 0.21);
+        halo.position.set(0, y, sz * 0.3);
         if (sz < 0) halo.rotation.y = Math.PI;
         halo.visible = false;
         root.add(halo);
         list.push(halo);
       }
       halos.push({ mat: hm, list });
-      // lato opposto: si vede da entrambe le direzioni dello stesso asse
-      if (!single) {
-        const back = lamp.clone();
-        back.position.z = -0.15;
-        root.add(back);
-      } else {
-        // visiera sopra ogni lampada
-        const visor = box(0.24, 0.03, 0.12, mat(0x202225));
-        visor.position.set(0, 3.55 - i * 0.3 + 0.1, 0.2);
-        root.add(visor);
-      }
       return m;
     });
+    // con opts.pedestrian anche la lanterna pedonale sotto (sul lato delle
+    // lampade) e il pulsante di chiamata
+    const ped = single && opts.pedestrian ? addPedLantern(root, 2.05, dark) : null;
+    // gli aloni si accendono uno per uno: restano fuori dalla fusione
+    fuse(root, new Set(halos.flatMap((h) => h.list)));
     return {
       root,
       set(state, night) {
@@ -1306,7 +1494,12 @@
           halos[i].mat.opacity = night ? 0.85 : 0.3;
           for (const hl of halos[i].list) hl.visible = lit;
         });
+        // i pedoni che camminano nel verso delle auto attraversano la strada
+        // laterale: verde insieme al verde delle auto, rosso col giallo e
+        // col rosso, spenta quando il semaforo è spento
+        if (ped) ped.set(state === "verde" ? "verde" : state === "spento" ? "spento" : "rosso", night);
       },
+      pedestrian: !!ped,
     };
   }
 
@@ -1331,115 +1524,433 @@
   }
 
   // --- Oggetti in strada ---
+  // Cono da cantiere da 50 cm: base quadrata, due fasce bianche
+  // rifrangenti, una mesh per colore.
   function cone() {
     const root = new THREE.Group();
-    const c = new THREE.Mesh(new THREE.ConeGeometry(0.17, 0.6, 14), mat(0xff5a10, { shininess: 60 }));
-    c.position.y = 0.33;
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.12, 0.08, 14), mat(0xffffff));
-    band.position.y = 0.38;
-    const base = box(0.38, 0.04, 0.38, mat(0x222222));
-    base.position.y = 0.02;
-    root.add(c, band, base);
-    return { root, radius: 0.22, height: 0.64 };
+    const orange = mat(0xff5a10, { shininess: 60 });
+    const white = mat(0xffffff, { shininess: 80 });
+    const H = 0.47;
+    const rAt = (y) => 0.14 - (0.115 * (y - 0.03)) / H; // raggio del cono all'altezza y
+    const c = cyl(0.025, 0.14, H, 12, orange);
+    c.position.y = 0.03 + H / 2;
+    root.add(c);
+    for (const y of [0.22, 0.36]) {
+      const b = cyl(rAt(y + 0.035) + 0.004, rAt(y - 0.035) + 0.004, 0.07, 12, white);
+      b.position.y = y;
+      root.add(b);
+    }
+    const base = box(0.34, 0.03, 0.34, mat(0x222222));
+    base.position.y = 0.015;
+    root.add(base);
+    fuse(root);
+    return { root, radius: 0.22, height: 0.5 };
   }
 
-  function bin() {
-    // bidone carrellato
+  // Bidone carrellato da 240 litri: coperchio con la cerniera dietro,
+  // maniglia e due ruote. opts.seed: colore deterministico.
+  function bin(opts) {
+    const r = rng(opts);
     const root = new THREE.Group();
-    const color = [0x2e6b34, 0x7a7d82, 0x2f5d9f, 0xd9a400][Math.floor(Math.random() * 4)];
-    const b = box(0.58, 0.95, 0.7, mat(color, { shininess: 40 }));
-    b.position.y = 0.5;
-    const lid = box(0.62, 0.05, 0.76, mat(color, { shininess: 40 }));
-    lid.position.y = 1.0;
-    root.add(b, lid, shadow(0.7, 0.8));
+    const color = pickR(r, [0x2e6b34, 0x7a7d82, 0x2f5d9f, 0xd9a400, 0x5a3b22]);
+    const body = mat(color, { shininess: 40 });
+    const b = box(0.58, 0.95, 0.7, body);
+    b.position.y = 0.52;
+    const lid = box(0.62, 0.05, 0.76, body);
+    lid.position.set(0, 1.02, 0.02);
+    const dark = mat(0x1a1a1a);
+    const handle = box(0.5, 0.04, 0.04, dark);
+    handle.position.set(0, 0.98, -0.4);
+    const axle = box(0.62, 0.05, 0.05, dark);
+    axle.position.set(0, 0.1, -0.33);
+    root.add(b, lid, handle, axle, shadow(0.7, 0.8));
+    wheelsAt(root, [[0.33, -0.33], [-0.33, -0.33]], 0.1, 0.05);
+    fuse(root);
     return { root, radius: 0.4, height: 1.05 };
   }
 
-  function dumpster() {
-    // cassonetto grande
+  // Cassonetto stradale: coperchio bombato, pedale per aprirlo, maniglie e
+  // pellicole rifrangenti bianche e rosse agli angoli. opts.seed: colore.
+  function dumpster(opts) {
+    const r = rng(opts);
     const root = new THREE.Group();
-    const color = [0x2e6b34, 0x6d7075, 0xb0b3b8][Math.floor(Math.random() * 3)];
-    const b = box(1.7, 1.25, 1.0, mat(color, { shininess: 30 }));
-    b.position.y = 0.72;
-    const lid = box(1.74, 0.06, 1.04, mat(0x2a2a2a));
-    lid.position.y = 1.38;
-    root.add(b, lid, shadow(1.9, 1.2));
+    const color = pickR(r, [0x2e6b34, 0x6d7075, 0xb0b3b8, 0x8a5a22]);
+    const b = box(1.7, 1.2, 1.0, mat(color, { shininess: 30 }));
+    b.position.y = 0.76;
+    // coperchio bombato: mezzo cilindro schiacciato lungo tutta la larghezza
+    const lid = new THREE.Mesh(cylGeo(0.52, 0.52, 1.74, 10, false, 0, Math.PI), mat(0x2a2a2a, { shininess: 40 }));
+    lid.rotation.set(0, 0, Math.PI / 2);
+    lid.scale.set(0.22, 1, 1);
+    lid.position.y = 1.36;
+    const dark = mat(0x1d1d1d);
+    const pedal = box(0.5, 0.05, 0.16, dark);
+    pedal.position.set(0, 0.2, 0.56);
+    const handleF = box(1.2, 0.04, 0.05, dark);
+    handleF.position.set(0, 1.2, 0.53);
+    root.add(b, lid, pedal, handleF, shadow(1.9, 1.2));
+    const refl = stripesMat();
+    for (const sx of [1, -1]) {
+      const st = box(0.1, 0.5, 0.012, refl);
+      st.position.set(sx * 0.78, 0.9, 0.506);
+      const st2 = st.clone();
+      st2.position.z = -0.506;
+      root.add(st, st2);
+    }
     wheelsAt(root, [[0.7, 0.35], [-0.7, 0.35], [0.7, -0.35], [-0.7, -0.35]], 0.08, 0.06);
-    return { root, radius: 0.95, height: 1.4 };
+    fuse(root);
+    return { root, radius: 0.95, height: 1.48 };
+  }
+
+  // --- Cartelli stradali italiani ---
+  // Disegnati su texture (una per tipo, condivisa): forma, bordo e simbolo
+  // giusti, retro in lamiera grigia, dimensioni del formato normale
+  // (cerchio, quadrato e ottagono 60 cm, triangolo 90 cm di lato).
+  function signPath(g, shape, k) {
+    const cx = 64;
+    const cy = shape === "triangolo" ? 79.3 : shape === "triangoloGiu" ? 48.7 : 64;
+    const s = k || 1;
+    const P = (x, y) => [cx + (x - cx) * s, cy + (y - cy) * s];
+    g.beginPath();
+    if (shape === "cerchio") g.arc(64, 64, 62 * s, 0, Math.PI * 2);
+    else if (shape === "ottagono") {
+      for (let i = 0; i < 8; i++) {
+        const a = Math.PI / 8 + (i * Math.PI) / 4;
+        const px = 64 + 62 * s * Math.cos(a);
+        const py = 64 + 62 * s * Math.sin(a);
+        if (i) g.lineTo(px, py);
+        else g.moveTo(px, py);
+      }
+    } else if (shape === "triangolo" || shape === "triangoloGiu") {
+      const pts = shape === "triangolo" ? [[64, 8], [126, 115], [2, 115]] : [[2, 13], [126, 13], [64, 120]];
+      pts.forEach(([x, y], i) => {
+        const [px, py] = P(x, y);
+        if (i) g.lineTo(px, py);
+        else g.moveTo(px, py);
+      });
+    } else {
+      const m = 3 + 61 * (1 - s);
+      g.rect(m, m, 128 - 2 * m, 128 - 2 * m);
+    }
+    g.closePath();
+  }
+  function fillShape(g, shape, k, color) {
+    g.fillStyle = color;
+    signPath(g, shape, k);
+    g.fill();
+  }
+  function bigText(g, text, size, color, y) {
+    g.fillStyle = color;
+    g.font = `bold ${size}px Arial`;
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText(text, 64, y || 66);
+  }
+  const RED = "#c8161b";
+  const BLUE = "#1f4fa8";
+  const SIGN_TYPES = {
+    stop: { shape: "ottagono", size: 0.6, draw(g) {
+      fillShape(g, "ottagono", 1, RED);
+      g.strokeStyle = "#fff";
+      g.lineWidth = 4;
+      signPath(g, "ottagono", 0.9);
+      g.stroke();
+      bigText(g, "STOP", 34, "#fff");
+    } },
+    precedenza: { shape: "triangoloGiu", size: 0.9, draw(g) {
+      fillShape(g, "triangoloGiu", 1, RED);
+      fillShape(g, "triangoloGiu", 0.66, "#fff");
+    } },
+    pericolo: { shape: "triangolo", size: 0.9, draw(g) {
+      fillShape(g, "triangolo", 1, RED);
+      fillShape(g, "triangolo", 0.66, "#fff");
+      bigText(g, "!", 46, "#111", 84);
+    } },
+    divietoSosta: { shape: "cerchio", size: 0.6, draw(g) {
+      fillShape(g, "cerchio", 1, RED);
+      fillShape(g, "cerchio", 0.78, BLUE);
+      g.strokeStyle = RED;
+      g.lineWidth = 11;
+      g.beginPath();
+      g.moveTo(30, 30);
+      g.lineTo(98, 98);
+      g.stroke();
+    } },
+    divietoAccesso: { shape: "cerchio", size: 0.6, draw(g) {
+      fillShape(g, "cerchio", 1, RED);
+      g.fillStyle = "#fff";
+      g.fillRect(20, 54, 88, 20);
+    } },
+    limite50: { shape: "cerchio", size: 0.6, draw(g) {
+      fillShape(g, "cerchio", 1, RED);
+      fillShape(g, "cerchio", 0.8, "#fff");
+      bigText(g, "50", 52, "#111");
+    } },
+    obbligoDritto: { shape: "cerchio", size: 0.6, draw(g) {
+      fillShape(g, "cerchio", 1, BLUE);
+      g.fillStyle = "#fff";
+      g.fillRect(56, 46, 16, 58);
+      g.beginPath();
+      g.moveTo(64, 20);
+      g.lineTo(90, 50);
+      g.lineTo(38, 50);
+      g.closePath();
+      g.fill();
+    } },
+    passaggioPedonale: { shape: "quadrato", size: 0.6, draw(g) {
+      fillShape(g, "quadrato", 1, BLUE);
+      g.fillStyle = "#fff";
+      g.beginPath();
+      g.moveTo(64, 14);
+      g.lineTo(114, 106);
+      g.lineTo(14, 106);
+      g.closePath();
+      g.fill();
+      g.strokeStyle = "#111";
+      g.fillStyle = "#111";
+      g.lineWidth = 5;
+      g.lineCap = "round";
+      g.beginPath();
+      g.arc(66, 46, 6, 0, Math.PI * 2);
+      g.fill();
+      g.beginPath();
+      g.moveTo(64, 55);
+      g.lineTo(61, 76);
+      g.lineTo(52, 94);
+      g.moveTo(61, 76);
+      g.lineTo(72, 94);
+      g.moveTo(63, 60);
+      g.lineTo(54, 70);
+      g.moveTo(63, 60);
+      g.lineTo(74, 68);
+      g.stroke();
+      for (let i = 0; i < 4; i++) g.fillRect(30 + i * 18, 98, 10, 5);
+    } },
+    parcheggio: { shape: "quadrato", size: 0.6, draw(g) {
+      fillShape(g, "quadrato", 1, BLUE);
+      g.strokeStyle = "#fff";
+      g.lineWidth = 3;
+      signPath(g, "quadrato", 0.92);
+      g.stroke();
+      bigText(g, "P", 92, "#fff", 68);
+    } },
+  };
+  const SIGN_NAMES = Object.keys(SIGN_TYPES);
+  function signFront(type) {
+    const t = SIGN_TYPES[type];
+    return texMat("cartello_" + type, 128, 128, t.draw, { alphaTest: 0.5, shininess: 60 });
+  }
+  function signBack(shape) {
+    return texMat("retro_" + shape, 128, 128, (g) => fillShape(g, shape, 1, "#8b8f94"), { alphaTest: 0.5, shininess: 20 });
+  }
+  // Pannello integrativo sotto il divieto di sosta.
+  function plateMat() {
+    return texMat("integr0-24", 128, 64, (g) => {
+      g.fillStyle = "#fff";
+      g.fillRect(0, 0, 128, 64);
+      g.strokeStyle = "#111";
+      g.lineWidth = 3;
+      g.strokeRect(4, 4, 120, 56);
+      g.fillStyle = "#111";
+      g.font = "bold 34px Arial";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText("0-24", 64, 34);
+    });
+  }
+  // Mette un cartello sul palo, girato verso chi arriva (lato -x del
+  // modello, appena aperto verso la carreggiata, come quelli veri).
+  function addSign(parent, type, cy) {
+    const t = SIGN_TYPES[type];
+    const a = -Math.PI / 2 + 0.12;
+    const nx = Math.sin(a);
+    const nz = Math.cos(a);
+    const g = cachedGeo("cartPiano" + t.size, () => new THREE.PlaneGeometry(t.size, t.size));
+    const front = new THREE.Mesh(g, signFront(type));
+    front.rotation.y = a;
+    front.position.set(nx * 0.045, cy, nz * 0.045);
+    const back = new THREE.Mesh(g, signBack(t.shape));
+    back.rotation.y = a + Math.PI;
+    back.position.set(nx * 0.038, cy, nz * 0.038);
+    parent.add(front, back);
+    // staffe che stringono il cartello al palo
+    const clampM = mat(0x6d7075, { shininess: 60 });
+    for (const dy of [-0.18, 0.18]) {
+      const c = cyl(0.04, 0.04, 0.05, 8, clampM);
+      c.position.y = cy + dy;
+      parent.add(c);
+    }
+  }
+
+  // Alone attorno alla lampada accesa: segue da solo l'accensione decisa da
+  // props.js (che cambia emissiveIntensity del materiale lamp). Niente
+  // Sprite: la telecamera dentro Mapbox ha tutto nella proiezione e gli
+  // sprite non si girerebbero verso di lei. Tre quadrati incrociati
+  // (due in piedi e uno steso) danno un bagliore che si vede da ogni lato.
+  function haloGeo() {
+    return cachedGeo("aloneCroce", () => {
+      const parts = [];
+      const rots = [new THREE.Euler(0, 0, 0), new THREE.Euler(0, Math.PI / 2, 0), new THREE.Euler(-Math.PI / 2, 0, 0)];
+      for (const e of rots) {
+        const g = new THREE.PlaneGeometry(1, 1).toNonIndexed();
+        g.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(e));
+        parts.push(g);
+      }
+      const n = parts.reduce((k, g) => k + g.attributes.position.count, 0);
+      const pos = new Float32Array(n * 3);
+      const nor = new Float32Array(n * 3);
+      const uv = new Float32Array(n * 2);
+      let o = 0;
+      for (const g of parts) {
+        pos.set(g.attributes.position.array, o * 3);
+        nor.set(g.attributes.normal.array, o * 3);
+        uv.set(g.attributes.uv.array, o * 2);
+        o += g.attributes.position.count;
+        g.dispose();
+      }
+      const out = new THREE.BufferGeometry();
+      out.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      out.setAttribute("normal", new THREE.BufferAttribute(nor, 3));
+      out.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+      out.computeBoundingSphere();
+      return out;
+    });
+  }
+  function lampHalo(parent, lampMat, x, y, z, size) {
+    const hm = new THREE.MeshBasicMaterial({ map: glowTexRound(), color: 0xffd58a, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending });
+    const s = new THREE.Mesh(haloGeo(), hm);
+    s.scale.setScalar(size);
+    s.position.set(x, y, z);
+    s.onBeforeRender = () => {
+      const k = Math.max(0, Math.min(1, (lampMat.emissiveIntensity - 0.4) / 1.8));
+      hm.opacity = 0.45 * k;
+    };
+    parent.add(s);
+    return s;
+  }
+  // Armatura stradale moderna: scocca piatta appena alzata verso la strada,
+  // con la coppa luminosa sotto (è il materiale lamp che si accende).
+  function lampHead(parent, housing, lampMat, y, z) {
+    const s = Math.sign(z) || 1;
+    const h = box(0.3, 0.1, 0.66, housing);
+    h.position.set(0, y, z);
+    h.rotation.x = -0.08 * s;
+    const d = box(0.22, 0.02, 0.46, lampMat);
+    d.position.set(0, y - 0.055, z + 0.03 * s);
+    d.rotation.x = -0.08 * s;
+    parent.add(h, d);
+    lampHalo(parent, lampMat, 0, y - 0.12, z + 0.03 * s, 1.5);
+  }
+  // Basamento del palo: collare, sportello d'ispezione e targhetta.
+  function poleBase(parent, r, colorBase) {
+    const base = cyl(r + 0.035, r + 0.045, 0.5, 10, mat(colorBase, { shininess: 40 }));
+    base.position.y = 0.25;
+    const door = box(0.09, 0.28, 0.02, mat(0x5a5d62, { shininess: 50 }));
+    door.position.set(0, 0.95, -r - 0.005);
+    const tag = box(0.1, 0.14, 0.01, mat(0xf2e6a0));
+    tag.position.set(0, 2.4, r - 0.005);
+    parent.add(base, door, tag);
   }
 
   // Palo della luce o cartello stradale: cade ruotando attorno alla base.
-  function pole(kind) {
+  // Il braccio e la lampada stanno verso +z (la strada): props.js mette la
+  // macchia di luce a 1,05 m (singolo) e a ±1,45 m (doppio) dal palo.
+  // opts.style "ghisa": lampione in ghisa a pastorale con la lanterna
+  //   (centro storico); senza: lampione stradale moderno.
+  // opts.sign: tipo di cartello (vedi SIGN_TYPES); opts.seed: varianti fisse.
+  function pole(kind, opts) {
+    const r = rng(opts);
     const root = new THREE.Group();
     const tiltG = new THREE.Group();
     root.add(tiltG);
     const grey = mat(0x4a4d52, { shininess: 50 });
     if (kind === "lampione doppio") {
-      const p = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.1, 8, 8), grey);
-      p.position.y = 4;
+      // palo da 9,5 m con due bracci curvi verso le due carreggiate
+      const H = 9.5;
+      const p = cyl(0.065, 0.12, H, 10, grey);
+      p.position.y = H / 2;
       tiltG.add(p);
+      poleBase(tiltG, 0.12, 0x34373b);
       const lampMat = new THREE.MeshPhongMaterial({ color: 0xfff1c2, emissive: 0xffd27a, emissiveIntensity: 0.2 });
       for (const s2 of [1, -1]) {
-        const arm = box(0.06, 0.06, 1.6, grey);
-        arm.position.set(0, 7.9, s2 * 0.75);
-        const lamp = box(0.3, 0.1, 0.45, lampMat);
-        lamp.position.set(0, 7.83, s2 * 1.45);
-        tiltG.add(arm, lamp);
+        const arm = new THREE.Mesh(tubeGeo([[0, H - 0.45, 0], [0, H + 0.12, 0.12 * s2], [0, H + 0.02, 1.17 * s2]], 0.04), grey);
+        tiltG.add(arm);
+        lampHead(tiltG, grey, lampMat, H + 0.03, 1.45 * s2);
       }
+      const capD = cyl(0.075, 0.075, 0.06, 10, grey);
+      capD.position.y = H + 0.03;
+      tiltG.add(capD);
+      fuse(tiltG);
       return { root, tilt: tiltG, lamp: lampMat, radius: 0.12 };
     }
-        if (kind === "lampione") {
-      const p = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 6, 8), grey);
-      p.position.y = 3;
-      const arm = box(0.06, 0.06, 1.2, grey);
-      arm.position.set(0, 5.9, 0.55);
+    if (kind === "lampione") {
       const lampMat = new THREE.MeshPhongMaterial({ color: 0xfff1c2, emissive: 0xffd27a, emissiveIntensity: 0.2 });
-      const lamp = box(0.3, 0.1, 0.45, lampMat);
-      lamp.position.set(0, 5.83, 1.05);
-      tiltG.add(p, arm, lamp);
+      if (opts && opts.style === "ghisa") {
+        // ghisa verde scuro: basamento a tronco di cono, collarini, fusto
+        // sottile e pastorale che regge la lanterna a quattro lati (5,4 m)
+        const iron = mat(0x2a332e, { shininess: 45 });
+        const H = 4.6;
+        const base = cyl(0.13, 0.2, 0.9, 8, iron);
+        base.position.y = 0.45;
+        const shaft = cyl(0.055, 0.085, H - 0.9, 8, iron);
+        shaft.position.y = 0.9 + (H - 0.9) / 2;
+        tiltG.add(base, shaft);
+        for (const y of [0.95, 1.7, H - 0.05]) {
+          const ring = cyl(0.1, 0.1, 0.07, 8, iron);
+          ring.position.y = y;
+          tiltG.add(ring);
+        }
+        const arm = new THREE.Mesh(tubeGeo([[0, H - 0.05, 0], [0, H + 0.8, 0], [0, H + 0.8, 1.05], [0, H + 0.38, 1.05]], 0.03, 12), iron);
+        const roof = new THREE.Mesh(cachedGeo("tettoLant", () => new THREE.ConeGeometry(0.22, 0.18, 4)), iron);
+        roof.position.set(0, H + 0.3, 1.05);
+        roof.rotation.y = Math.PI / 4;
+        const glass = new THREE.Mesh(cylGeo(0.17, 0.11, 0.36, 4), lampMat);
+        glass.position.set(0, H + 0.03, 1.05);
+        glass.rotation.y = Math.PI / 4;
+        const tip = cyl(0.04, 0.005, 0.1, 4, iron);
+        tip.position.set(0, H - 0.2, 1.05);
+        tiltG.add(arm, roof, glass, tip);
+        lampHalo(tiltG, lampMat, 0, H + 0.03, 1.05, 1.3);
+        fuse(tiltG);
+        return { root, tilt: tiltG, lamp: lampMat, radius: 0.15 };
+      }
+      // stradale: palo conico di 7,5 m a sbraccio con armatura piatta
+      const H = 7.5;
+      const p = cyl(0.05, 0.095, H, 10, grey);
+      p.position.y = H / 2;
+      const arm = new THREE.Mesh(tubeGeo([[0, H - 0.4, 0], [0, H + 0.08, 0.1], [0, H + 0.01, 0.77]], 0.035), grey);
+      const capS = cyl(0.06, 0.06, 0.05, 10, grey);
+      capS.position.y = H;
+      tiltG.add(p, arm, capS);
+      poleBase(tiltG, 0.095, 0x34373b);
+      lampHead(tiltG, grey, lampMat, H + 0.02, 1.05);
+      fuse(tiltG);
       return { root, tilt: tiltG, lamp: lampMat, radius: 0.12 };
     }
-    const p = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 2.4, 8), grey);
-    p.position.y = 1.2;
-    tiltG.add(p);
-    const signs = [
-      { color: 0xd01818, shape: "round" },
-      { color: 0x1f4fbf, shape: "round" },
-      { color: 0x1f4fbf, shape: "square" },
-      { color: 0xd01818, shape: "stop" },
-      { color: 0xd01818, shape: "triangolo" },
-    ];
-    const sg = signs[Math.floor(Math.random() * signs.length)];
-    if (sg.shape === "stop" || sg.shape === "triangolo") {
-      const n = sg.shape === "stop" ? 8 : 3;
-      const geo = new THREE.CylinderGeometry(0.34, 0.34, 0.03, n);
-      const pl = new THREE.Mesh(geo, mat(sg.color));
-      pl.rotation.x = Math.PI / 2;
-      pl.rotation.y = sg.shape === "stop" ? Math.PI / 8 : Math.PI;
-      pl.position.y = 2.2;
-      const inGeo = new THREE.CylinderGeometry(sg.shape === "stop" ? 0.27 : 0.2, sg.shape === "stop" ? 0.27 : 0.2, 0.035, n);
-      const inner = new THREE.Mesh(inGeo, mat(sg.shape === "stop" ? 0xd01818 : 0xffffff));
-      inner.rotation.copy(pl.rotation);
-      inner.position.y = 2.2 + (sg.shape === "stop" ? 0 : -0.03);
-      tiltG.add(pl, inner);
-      if (sg.shape === "stop") {
-        const word = new THREE.Mesh(new THREE.PlaneGeometry(0.4, 0.14), new THREE.MeshBasicMaterial({ map: textTex("STOP", "#d01818", "#ffffff", 256, 96) }));
-        word.position.set(0, 2.2, 0.02);
-        tiltG.add(word);
-      }
-      return { root, tilt: tiltG, radius: 0.1 };
+    // cartello: palo zincato Ø 6 cm con tappo, cartello italiano a norma
+    const type = opts && SIGN_TYPES[opts.sign] ? opts.sign : pickR(r, SIGN_NAMES);
+    const t = SIGN_TYPES[type];
+    const cy = t.shape.startsWith("triangolo") ? 2.65 : 2.5;
+    const zinc = mat(0x9ea3a8, { shininess: 80 });
+    const top = cy + t.size / 2 + 0.02;
+    const p = cyl(0.03, 0.03, top, 8, zinc);
+    p.position.y = top / 2;
+    const capC = cyl(0.034, 0.034, 0.03, 8, mat(0x55585e));
+    capC.position.y = top + 0.01;
+    tiltG.add(p, capC);
+    addSign(tiltG, type, cy);
+    // pannello integrativo "0-24" sotto metà dei divieti di sosta
+    if (type === "divietoSosta" && r() < 0.5) {
+      const a = -Math.PI / 2 + 0.12;
+      const pl = new THREE.Mesh(cachedGeo("integrPiano", () => new THREE.PlaneGeometry(0.4, 0.2)), plateMat());
+      pl.rotation.y = a;
+      pl.position.set(Math.sin(a) * 0.045, cy - 0.45, Math.cos(a) * 0.045);
+      const plB = new THREE.Mesh(cachedGeo("integrPiano", () => new THREE.PlaneGeometry(0.4, 0.2)), mat(0x8b8f94));
+      plB.rotation.y = a + Math.PI;
+      plB.position.set(Math.sin(a) * 0.038, cy - 0.45, Math.cos(a) * 0.038);
+      tiltG.add(pl, plB);
     }
-    const plate =
-      sg.shape === "round"
-        ? new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.03, 20), mat(sg.color))
-        : box(0.55, 0.55, 0.03, mat(sg.color));
-    if (sg.shape === "round") plate.rotation.x = Math.PI / 2;
-    plate.position.y = 2.2;
-    const inner = sg.shape === "round" ? new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.035, 20), mat(0xffffff)) : box(0.35, 0.35, 0.035, mat(0xffffff));
-    if (sg.shape === "round") inner.rotation.x = Math.PI / 2;
-    inner.position.y = 2.2;
-    tiltG.add(plate, inner);
-    return { root, tilt: tiltG, radius: 0.1 };
+    fuse(tiltG);
+    return { root, tilt: tiltG, radius: 0.1, sign: type };
   }
 
   // Autovelox: colonnina grigia con la cassa davanti.
@@ -1568,11 +2079,52 @@
   }
 
   // Tombino (cerchio scuro) e dosso (fascia a strisce gialle e nere).
-  function manhole() {
-    const m = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 0.02, 18), mat(0x2b2b2d, { shininess: 70 }));
-    m.position.y = 0.015;
+  // Chiusino in ghisa (Ø 70 cm) con il disegno a cerchi e raggi e il telaio;
+  // un quarto delle volte (o con opts.kind "caditoia") una griglia quadrata
+  // di scolo. opts.seed: scelta fissa.
+  function manhole(opts) {
+    const r = rng(opts);
     const root = new THREE.Group();
-    root.add(m);
+    const grate = (opts && opts.kind === "caditoia") || (!(opts && opts.kind) && r() < 0.25);
+    if (grate) {
+      const m = texMat("caditoia", 64, 64, (g) => {
+        g.fillStyle = "#2b2b2d";
+        g.fillRect(0, 0, 64, 64);
+        g.fillStyle = "#0d0d0e";
+        for (let i = 0; i < 7; i++) g.fillRect(8, 6 + i * 8, 48, 4);
+      }, { shininess: 70 });
+      const top = box(0.5, 0.02, 0.5, m);
+      top.position.y = 0.012;
+      const frame = box(0.58, 0.016, 0.58, mat(0x3a3a3c, { shininess: 40 }));
+      frame.position.y = 0.008;
+      root.add(frame, top);
+      return { root };
+    }
+    const m = texMat("tombino", 128, 128, (g) => {
+      g.fillStyle = "#2b2b2d";
+      g.fillRect(0, 0, 128, 128);
+      g.strokeStyle = "#1a1a1b";
+      g.lineWidth = 4;
+      for (const rr of [22, 40, 58]) {
+        g.beginPath();
+        g.arc(64, 64, rr, 0, Math.PI * 2);
+        g.stroke();
+      }
+      for (let i = 0; i < 12; i++) {
+        const a = (i * Math.PI) / 6;
+        g.beginPath();
+        g.moveTo(64 + Math.cos(a) * 22, 64 + Math.sin(a) * 22);
+        g.lineTo(64 + Math.cos(a) * 58, 64 + Math.sin(a) * 58);
+        g.stroke();
+      }
+    }, { shininess: 70 });
+    const lid = new THREE.Mesh(cachedGeo("tombinoDisco", () => new THREE.CircleGeometry(0.33, 18)), m);
+    lid.rotation.x = -Math.PI / 2;
+    lid.position.y = 0.016;
+    const ring = new THREE.Mesh(cachedGeo("tombinoTelaio", () => new THREE.RingGeometry(0.32, 0.38, 18)), mat(0x3a3a3c, { shininess: 40 }));
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.014;
+    root.add(ring, lid);
     return { root };
   }
 
@@ -1592,10 +2144,29 @@
     return { root };
   }
 
-  // Pozzanghera: lucida, scura, riflette le luci col buio.
-  function puddle(w, l) {
+  // Pozzanghera: lucida, scura, riflette le luci col buio. Bordo irregolare
+  // (quattro forme in cache, scelte da opts.seed o dalle misure) invece del
+  // cerchio perfetto.
+  function puddleGeo(v) {
+    return cachedGeo("pozza" + v, () => {
+      const shape = new THREE.Shape();
+      const n = 22;
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2;
+        const rr = 0.82 + 0.12 * Math.sin(a * 2 + v * 1.7) + 0.07 * Math.sin(a * 3 + v * 2.9) + 0.04 * Math.cos(a * 5 + v);
+        const x = Math.cos(a) * rr;
+        const y = Math.sin(a) * rr;
+        if (i) shape.lineTo(x, y);
+        else shape.moveTo(x, y);
+      }
+      shape.closePath();
+      return new THREE.ShapeGeometry(shape);
+    });
+  }
+  function puddle(w, l, opts) {
+    const v = opts && typeof opts.seed === "number" ? Math.floor(rng(opts)() * 4) : Math.abs(Math.round((w || 1) * 7 + (l || 1) * 13)) % 4;
     const m = new THREE.Mesh(
-      new THREE.CircleGeometry(1, 20),
+      puddleGeo(v),
       new THREE.MeshPhongMaterial({ color: 0x23272e, shininess: 200, specular: 0xcfd8e6, transparent: true, opacity: 0.7, depthWrite: false })
     );
     m.rotation.x = -Math.PI / 2;
@@ -1607,9 +2178,10 @@
   }
 
   // Luce colorata riflessa su un muro (lampeggianti) o luce dei fari.
+  // Il piano è condiviso; il materiale resta di ognuno (opacità propria).
   function wallGlow(color) {
     const m = new THREE.Mesh(
-      new THREE.PlaneGeometry(1, 1),
+      cachedGeo("plane1", () => new THREE.PlaneGeometry(1, 1)),
       new THREE.MeshBasicMaterial({ color, map: glowTexRound(), transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending })
     );
     return { root: m, mat: m.material };
@@ -1631,58 +2203,86 @@
 
 
   // --- Arredo urbano ---
+  // Tutte le funzioni accettano opts facoltative: opts.seed sceglie una
+  // variante fissa (stessa posizione, stesso modello), senza è a caso.
   const IRON = 0x2f3236;
-  function bench() {
+  // Panchina: quattro doghe di seduta, tre di schienale, fianchi e braccioli
+  // in ghisa fissati a terra con le piastre. Legno di tre tinte o, a volte,
+  // doghe in metallo verniciato verde scuro.
+  function bench(opts) {
+    const r = rng(opts);
     const root = new THREE.Group();
-    const wood = mat(0x8a5a32, { shininess: 20 });
+    const wood = r() < 0.2 ? mat(0x2f4a3a, { shininess: 50 }) : mat(pickR(r, [0x8a5a32, 0x6e4526, 0x9a6a3a]), { shininess: 20 });
     const iron = mat(IRON, { shininess: 50 });
-    for (let i = 0; i < 3; i++) {
-      const slat = box(1.8, 0.04, 0.12, wood);
-      slat.position.set(0, 0.45, -0.14 + i * 0.14);
+    for (let i = 0; i < 4; i++) {
+      const slat = box(1.8, 0.035, 0.09, wood);
+      slat.position.set(0, 0.45, -0.17 + i * 0.105);
       root.add(slat);
     }
-    for (let i = 0; i < 2; i++) {
-      const back = box(1.8, 0.1, 0.03, wood);
-      back.position.set(0, 0.62 + i * 0.16, -0.24);
+    for (let i = 0; i < 3; i++) {
+      const back = box(1.8, 0.08, 0.03, wood);
+      back.position.set(0, 0.56 + i * 0.12, -0.25 - i * 0.018);
       back.rotation.x = -0.15;
       root.add(back);
     }
     for (const x of [-0.8, 0.8]) {
       const leg = box(0.06, 0.45, 0.45, iron);
       leg.position.set(x, 0.22, -0.02);
+      const upright = box(0.05, 0.38, 0.05, iron);
+      upright.position.set(x, 0.63, -0.27);
+      upright.rotation.x = -0.15;
       // braccioli in ghisa
       const arm = box(0.06, 0.04, 0.42, iron);
       arm.position.set(x, 0.66, -0.02);
       const post = box(0.04, 0.2, 0.04, iron);
       post.position.set(x, 0.56, 0.16);
-      root.add(leg, arm, post);
+      const plate = box(0.12, 0.012, 0.5, iron);
+      plate.position.set(x, 0.006, -0.02);
+      root.add(leg, upright, arm, post, plate);
     }
     root.add(shadow(1.9, 0.6));
     fuse(root);
     return { root, radius: 0.5, seat: [0, 0.05] };
   }
 
+  // Pensilina: tetto con la gronda, vetri, seduta, pannello pubblicitario
+  // illuminato, tabella degli orari, display con i minuti di attesa e
+  // palina gialla con la scritta FERMATA.
   function busShelter() {
     const root = new THREE.Group();
     const frame = mat(0x7a7f86, { shininess: 60 });
     const glassM = mat(0xbfd6e6, { transparent: true, opacity: 0.35, shininess: 120 });
     const roof = box(3.2, 0.08, 1.5, frame);
     roof.position.y = 2.5;
+    const fascia = box(3.24, 0.14, 0.04, mat(0x3a3d42, { shininess: 40 }));
+    fascia.position.set(0, 2.47, 0.76);
     const back = box(3.0, 2.0, 0.03, glassM);
     back.position.set(0, 1.25, -0.65);
-    root.add(roof, back);
+    root.add(roof, fascia, back);
     for (const x of [-1.5, 1.5]) {
       const post = box(0.07, 2.5, 0.07, frame);
       post.position.set(x, 1.25, -0.65);
       const side = box(0.03, 2.0, 1.1, glassM);
       side.position.set(x, 1.25, -0.1);
-      root.add(post, side);
+      const foot = box(0.16, 0.02, 0.16, frame);
+      foot.position.set(x, 0.01, -0.65);
+      root.add(post, side, foot);
     }
     const seat = box(1.6, 0.05, 0.35, frame);
     seat.position.set(0, 0.5, -0.45);
-    const sign = box(0.5, 0.5, 0.04, mat(0xf2c200));
+    const sign = box(0.5, 0.5, 0.04, texMat("fermata", 128, 128, (g) => {
+      g.fillStyle = "#f2c200";
+      g.fillRect(0, 0, 128, 128);
+      g.fillStyle = "#111";
+      g.font = "bold 22px Arial";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText("FERMATA", 64, 40);
+      g.font = "bold 48px Arial";
+      g.fillText("BUS", 64, 84);
+    }));
     sign.position.set(1.85, 2.3, 0.4);
-    const signPole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 2.6, 8), frame);
+    const signPole = cyl(0.04, 0.04, 2.6, 8, frame);
     signPole.position.set(1.85, 1.3, 0.4);
     root.add(seat, sign, signPole, shadow(3.4, 1.7));
     // pannello pubblicitario illuminato sul lato e tabella degli orari
@@ -1694,173 +2294,348 @@
     adBack.rotation.y = -Math.PI / 2;
     const table = box(0.4, 0.55, 0.02, mat(0xf4f4f0));
     table.position.set(-0.9, 1.4, -0.62);
-    root.add(ad, adBack, table);
+    // display delle attese sotto il tetto, cifre arancioni su fondo nero
+    const disp = box(0.7, 0.16, 0.06, texMat("displayBus", 128, 32, (g) => {
+      g.fillStyle = "#050505";
+      g.fillRect(0, 0, 128, 32);
+      g.fillStyle = "#ff9a1a";
+      g.font = "bold 20px monospace";
+      g.textBaseline = "middle";
+      g.textAlign = "left";
+      g.fillText("90", 8, 17);
+      g.textAlign = "right";
+      g.fillText("3'", 120, 17);
+    }, { emissive: 0xffffff, emissiveIntensity: 0.6 }));
+    disp.position.set(-0.6, 2.3, 0.3);
+    const dispHang = box(0.03, 0.12, 0.03, frame);
+    dispHang.position.set(-0.6, 2.42, 0.3);
+    root.add(ad, adBack, table, disp, dispHang);
     fuse(root);
     return { root, radius: 0.0 };
   }
 
-  function litterBin() {
+  // Cestino gettacarte su palo: rosso, grigio o verde, con il bordo, il
+  // sacco scuro dentro, il posacenere in cima al palo e la piastra a terra.
+  function litterBin(opts) {
+    const r = rng(opts);
     const root = new THREE.Group();
-    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.18, 0.7, 12, 1, true), mat(0x2f6b34, { side: THREE.DoubleSide }));
-    b.position.y = 0.55;
-    const p = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.9, 8), mat(IRON));
-    p.position.y = 0.45;
-    p.position.z = -0.22;
+    const color = pickR(r, [0x9a1c1c, 0x6d7075, 0x2f6b34, 0x9a1c1c]);
+    const b = new THREE.Mesh(cylGeo(0.2, 0.18, 0.62, 12, true), mat(color, { side: THREE.DoubleSide, shininess: 40 }));
+    b.position.y = 0.62;
+    const bottom = new THREE.Mesh(cylGeo(0.18, 0.18, 0.02, 12), mat(color, { shininess: 40 }));
+    bottom.position.y = 0.32;
+    const p = cyl(0.035, 0.035, 1.0, 8, mat(IRON));
+    p.position.set(0, 0.5, -0.22);
     // bordo e sacco scuro dentro
     const rim = new THREE.Mesh(cachedGeo("bordoCestino", () => new THREE.TorusGeometry(0.2, 0.018, 5, 14)), mat(IRON));
     rim.rotation.x = Math.PI / 2;
-    rim.position.y = 0.9;
+    rim.position.y = 0.93;
     const liner = new THREE.Mesh(cachedGeo("saccoCestino", () => new THREE.CircleGeometry(0.19, 12)), mat(0x111111));
     liner.rotation.x = -Math.PI / 2;
-    liner.position.y = 0.8;
-    root.add(b, p, rim, liner);
+    liner.position.y = 0.84;
+    const ash = cyl(0.06, 0.05, 0.08, 8, mat(0x9aa0a6, { shininess: 80 }));
+    ash.position.set(0, 1.04, -0.22);
+    const plate = box(0.16, 0.012, 0.16, mat(IRON));
+    plate.position.set(0, 0.006, -0.22);
+    root.add(b, bottom, p, rim, liner, ash, plate);
     fuse(root);
     return { root, radius: 0.22 };
   }
 
-  function planter() {
+  // Fioriera: vaso (cemento, cotto o acciaio corten) con la cornice, la
+  // terra e due o tre cespugli, a volte fioriti.
+  function planter(opts) {
+    const r = rng(opts);
     const root = new THREE.Group();
-    const pot = box(1.0, 0.55, 1.0, mat(0x9a948a, { shininess: 10 }));
-    pot.position.y = 0.28;
-    const bush = new THREE.Mesh(new THREE.IcosahedronGeometry(0.55, 1), mat(0x3f7a35, { shininess: 5 }));
-    bush.position.y = 0.85;
-    bush.scale.set(1, 0.75, 1);
-    root.add(pot, bush, shadow(1.2, 1.2));
+    const potC = pickR(r, [0x9a948a, 0x9a948a, 0xa8573a, 0x7a4a2a]);
+    const pot = box(1.0, 0.5, 1.0, mat(potC, { shininess: 10 }));
+    pot.position.y = 0.25;
+    const lip = box(1.06, 0.06, 1.06, mat(potC, { shininess: 15 }));
+    lip.position.y = 0.52;
+    const soil = box(0.9, 0.02, 0.9, mat(0x3b2a1e, { shininess: 2 }));
+    soil.position.y = 0.54;
+    root.add(pot, lip, soil, shadow(1.2, 1.2));
+    const leaf = mat(pickR(r, [0x3f7a35, 0x36692e, 0x4a8a3a]), { shininess: 5, flatShading: true });
+    const bushG = cachedGeo("cespuglio", () => new THREE.IcosahedronGeometry(0.3, 0));
+    const n = 2 + Math.floor(r() * 2);
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2 + r();
+      const bsh = new THREE.Mesh(bushG, leaf);
+      const s = 0.9 + r() * 0.5;
+      bsh.scale.set(s, s * 0.8, s);
+      bsh.position.set(Math.cos(a) * 0.18, 0.72 + r() * 0.12, Math.sin(a) * 0.18);
+      bsh.rotation.y = r() * 3;
+      root.add(bsh);
+    }
+    if (r() < 0.5) {
+      const fl = mat(pickR(r, [0xd83a5a, 0xf2c200, 0xf2f2f2, 0x9a5ad8]), { shininess: 10 });
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2;
+        const f = box(0.06, 0.06, 0.06, fl);
+        f.position.set(Math.cos(a) * 0.3, 0.86 + (i % 2) * 0.1, Math.sin(a) * 0.3);
+        root.add(f);
+      }
+    }
+    fuse(root);
     return { root, radius: 0.6 };
   }
 
+  // Dissuasore in ghisa alto 0,92 m: collare alla base, fusto rastremato,
+  // fascia bianca rifrangente e testa tonda.
   function bollard() {
     const root = new THREE.Group();
-    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.09, 0.9, 10), mat(IRON, { shininess: 60 }));
+    const iron = mat(IRON, { shininess: 60 });
+    const b = cyl(0.065, 0.085, 0.78, 10, iron);
     b.position.y = 0.45;
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 0.06, 10), mat(0xf2f2f2));
-    band.position.y = 0.78;
-    root.add(b, band);
+    const collar = cyl(0.11, 0.12, 0.12, 10, iron);
+    collar.position.y = 0.06;
+    const ring = cyl(0.08, 0.08, 0.04, 10, iron);
+    ring.position.y = 0.84;
+    const head = new THREE.Mesh(sphereGeo(0.075, 10, 6, Math.PI / 2), iron);
+    head.position.y = 0.85;
+    const band = cyl(0.07, 0.072, 0.06, 10, mat(0xf2f2f2, { shininess: 90 }));
+    band.position.y = 0.74;
+    root.add(b, collar, ring, head, band);
+    fuse(root);
     return { root, radius: 0.1 };
   }
 
-  function bikeRack() {
+  // Rastrelliera: archetti a U rovesciata alti 80 cm piantati a terra, con
+  // due bici legate accanto (parallele agli archetti, non attraverso).
+  function bikeRack(opts) {
+    const r = rng(opts);
     const root = new THREE.Group();
     const iron = mat(0x9aa0a6, { shininess: 70 });
+    const arcG = cachedGeo("archetto", () => new THREE.TorusGeometry(0.35, 0.024, 5, 10, Math.PI));
     for (let i = 0; i < 4; i++) {
-      const hoop = new THREE.Mesh(new THREE.TorusGeometry(0.35, 0.025, 6, 16, Math.PI), iron);
-      hoop.position.set(-0.9 + i * 0.6, 0, 0);
+      const x = -0.9 + i * 0.6;
+      const hoop = new THREE.Mesh(arcG, iron);
+      hoop.position.set(x, 0.45, 0);
       hoop.rotation.y = Math.PI / 2;
       root.add(hoop);
+      for (const z of [-0.35, 0.35]) {
+        const leg = cyl(0.024, 0.024, 0.45, 6, iron);
+        leg.position.set(x, 0.225, z);
+        root.add(leg);
+      }
     }
-    // due bici parcheggiate
-    for (let i = 0; i < 2; i++) {
-      const b = bikeParked();
-      b.position.set(-0.6 + i * 1.2, 0, 0);
-      root.add(b);
+    // due bici parcheggiate, ognuna accanto a un archetto
+    for (const x of [-0.9, 0.3]) {
+      if (r() < 0.25) continue;
+      const b = bikeParked(r);
+      b.position.set(x + 0.14, 0, (r() - 0.5) * 0.2);
+      addFlat(root, b);
     }
+    fuse(root);
     return { root, radius: 0.0 };
   }
-  function bikeParked() {
+  // Bici ferma lungo z: ruote da 66 cm, telaio a diamante, sella e manubrio.
+  function bikeParked(r) {
     const g = new THREE.Group();
-    const fr = mat([0x2f6fb0, 0xb03030, 0x222222][Math.floor(Math.random() * 3)]);
-    for (const z of [0.5, -0.5]) {
-      const w = new THREE.Mesh(new THREE.TorusGeometry(0.33, 0.03, 6, 16), mat(0x111111));
+    const fr = mat(pickR(r || Math.random, [0x2f6fb0, 0xb03030, 0x222222, 0xe8e8e8, 0x2f8f5a]), { shininess: 60 });
+    const black = mat(0x111111);
+    const wheelG = cachedGeo("ruotaBiciFerma", () => new THREE.TorusGeometry(0.31, 0.025, 4, 14));
+    for (const z of [0.52, -0.52]) {
+      const w = new THREE.Mesh(wheelG, black);
       w.rotation.y = Math.PI / 2;
-      w.position.set(0, 0.35, z);
+      w.position.set(0, 0.33, z);
       g.add(w);
     }
-    const bar = box(0.04, 0.04, 1.0, fr);
-    bar.position.y = 0.75;
-    const seat = box(0.12, 0.05, 0.24, mat(0x111111));
-    seat.position.set(0, 0.92, -0.2);
-    g.add(bar, seat);
-    g.rotation.y = Math.PI / 2;
+    const top = box(0.035, 0.035, 0.62, fr);
+    top.position.set(0, 0.78, 0.02);
+    const down = box(0.035, 0.035, 0.7, fr);
+    down.position.set(0, 0.58, 0.16);
+    down.rotation.x = 0.62;
+    const seatTube = box(0.035, 0.5, 0.035, fr);
+    seatTube.position.set(0, 0.6, -0.24);
+    seatTube.rotation.x = -0.25;
+    const chain = box(0.03, 0.03, 0.5, fr);
+    chain.position.set(0, 0.35, -0.27);
+    const fork = box(0.03, 0.5, 0.03, fr);
+    fork.position.set(0, 0.58, 0.46);
+    fork.rotation.x = -0.3;
+    const seat = box(0.12, 0.05, 0.24, black);
+    seat.position.set(0, 0.92, -0.3);
+    const bar = box(0.5, 0.03, 0.03, black);
+    bar.position.set(0, 0.98, 0.38);
+    g.add(top, down, seatTube, chain, fork, seat, bar);
     return g;
+  }
+  // Mette le parti di un gruppo direttamente in parent, con la posizione del
+  // gruppo: così fuse() le può fondere con il resto (non entra nei gruppi).
+  function addFlat(parent, g) {
+    g.updateMatrix();
+    for (const ch of g.children.slice()) {
+      ch.applyMatrix4(g.matrix);
+      parent.add(ch);
+    }
   }
 
   function hydrant() {
     const root = new THREE.Group();
     const red = mat(0xc0201a, { shininess: 60 });
-    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.14, 0.7, 12), red);
+    const steel = mat(0x8a8f96, { shininess: 60 });
+    const b = cyl(0.12, 0.14, 0.7, 12, red);
     b.position.y = 0.35;
-    const top = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 8, 0, Math.PI * 2, 0, Math.PI / 2), red);
+    const top = new THREE.Mesh(sphereGeo(0.13, 10, 6, Math.PI / 2), red);
     top.position.y = 0.7;
-    const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.36, 8), red);
+    const nozzle = cyl(0.05, 0.05, 0.36, 8, red);
     nozzle.rotation.z = Math.PI / 2;
     nozzle.position.y = 0.5;
     // tappi delle bocchette, dado in cima, collare alla base
     for (const sx of [1, -1]) {
-      const capH = box(0.04, 0.11, 0.11, mat(0x8a8f96, { shininess: 60 }));
+      const capH = box(0.04, 0.11, 0.11, steel);
       capH.position.set(sx * 0.19, 0.5, 0);
       root.add(capH);
     }
-    const nut = box(0.06, 0.06, 0.06, mat(0x8a8f96, { shininess: 60 }));
+    const nut = box(0.06, 0.06, 0.06, steel);
     nut.position.y = 0.84;
     nut.rotation.y = Math.PI / 4;
     const collar = new THREE.Mesh(cachedGeo("collareIdr", () => new THREE.CylinderGeometry(0.18, 0.18, 0.06, 12)), red);
     collar.position.y = 0.03;
-    root.add(b, top, nozzle, nut, collar);
+    // bulloni della flangia di base
+    for (let i = 0; i < 6; i++) {
+      const a = (i * Math.PI) / 3;
+      const bolt = box(0.03, 0.03, 0.03, steel);
+      bolt.position.set(Math.cos(a) * 0.155, 0.07, Math.sin(a) * 0.155);
+      root.add(bolt);
+    }
+    // anello del sigillo sotto la cupola
+    const seal = cyl(0.135, 0.135, 0.03, 12, steel);
+    seal.position.y = 0.68;
+    root.add(b, top, nozzle, nut, collar, seal);
     fuse(root);
     return { root, radius: 0.15 };
   }
 
+  // Parcometro a colonna alto 1,7 m: piede, corpo grigio, display, tastiera,
+  // fessura per le monete, tettuccio e la P blu in cima.
   function parkingMeter() {
     const root = new THREE.Group();
-    const p = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 1.1, 8), mat(IRON));
-    p.position.y = 0.55;
-    const head = box(0.32, 0.45, 0.22, mat(0x3a5a8a, { shininess: 50 }));
-    head.position.y = 1.3;
-    const screen = box(0.2, 0.1, 0.01, mat(0x9fd6a0, { emissive: 0x2a5a2a, emissiveIntensity: 0.6 }));
-    screen.position.set(0, 1.4, 0.115);
-    root.add(p, head, screen);
+    const body = mat(0x6d7075, { shininess: 50 });
+    const dark = mat(0x202225, { shininess: 40 });
+    const foot = box(0.32, 0.08, 0.26, dark);
+    foot.position.y = 0.04;
+    const col = box(0.26, 1.42, 0.2, body);
+    col.position.y = 0.79;
+    const roofM = box(0.32, 0.04, 0.26, dark);
+    roofM.position.y = 1.52;
+    const screen = box(0.16, 0.08, 0.01, mat(0x9fd6a0, { emissive: 0x2a5a2a, emissiveIntensity: 0.6 }));
+    screen.position.set(0, 1.36, 0.103);
+    const keys = box(0.14, 0.12, 0.012, dark);
+    keys.position.set(0, 1.2, 0.103);
+    const slot = box(0.06, 0.012, 0.012, mat(0x0a0a0a));
+    slot.position.set(0.07, 1.06, 0.103);
+    const ticket = box(0.12, 0.03, 0.012, mat(0x0a0a0a));
+    ticket.position.set(0, 0.85, 0.103);
+    const stem = cyl(0.015, 0.015, 0.12, 6, dark);
+    stem.position.y = 1.6;
+    const pSign = box(0.18, 0.18, 0.02, texMat("segnoP", 64, 64, (g) => {
+      g.fillStyle = "#1f4fa8";
+      g.fillRect(0, 0, 64, 64);
+      g.fillStyle = "#fff";
+      g.font = "bold 46px Arial";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText("P", 32, 35);
+    }));
+    pSign.position.y = 1.75;
+    root.add(foot, col, roofM, screen, keys, slot, ticket, stem, pSign);
+    fuse(root);
     return { root, radius: 0.12 };
   }
 
-  // Tavolino del bar con due sedie e l'ombrellone.
-  function cafeTable() {
+  // Tavolino del bar: piano tondo su piede in ghisa, due sedie da bistrot
+  // e l'ombrellone a otto spicchi con la balza, sulla sua zavorra.
+  function cafeTable(opts) {
+    const r = rng(opts);
     const root = new THREE.Group();
     const iron = mat(IRON, { shininess: 40 });
-    const top = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 0.03, 16), mat(0xe8e4d8));
+    const top = cyl(0.35, 0.35, 0.03, 16, mat(pickR(r, [0xe8e4d8, 0xd8d8d4, 0x6e4526])));
     top.position.y = 0.74;
-    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.74, 8), iron);
+    const leg = cyl(0.03, 0.03, 0.72, 8, iron);
     leg.position.y = 0.37;
-    root.add(top, leg);
+    const foot = cyl(0.2, 0.24, 0.03, 12, iron);
+    foot.position.y = 0.015;
+    root.add(top, leg, foot);
+    const seatG = cylGeo(0.2, 0.2, 0.035, 12);
     for (const s of [1, -1]) {
       const chair = new THREE.Group();
-      const seat = box(0.4, 0.04, 0.4, iron);
+      const seat = new THREE.Mesh(seatG, iron);
       seat.position.y = 0.45;
-      const back = box(0.4, 0.4, 0.03, iron);
-      back.position.set(0, 0.67, -0.19);
+      const back = box(0.36, 0.28, 0.025, iron);
+      back.position.set(0, 0.7, -0.19);
+      back.rotation.x = -0.12;
       chair.add(seat, back);
-      for (const [x, z] of [[-0.17, -0.17], [0.17, -0.17], [-0.17, 0.17], [0.17, 0.17]]) {
-        const l = box(0.025, 0.45, 0.025, iron);
+      for (const [x, z] of [[-0.14, -0.14], [0.14, -0.14], [-0.14, 0.14], [0.14, 0.14]]) {
+        const l = box(0.022, 0.45, 0.022, iron);
         l.position.set(x, 0.22, z);
         chair.add(l);
       }
       chair.position.z = s * 0.6;
       chair.rotation.y = s > 0 ? Math.PI : 0;
-      root.add(chair);
+      addFlat(root, chair);
     }
-    const umb = new THREE.Mesh(new THREE.ConeGeometry(1.2, 0.4, 12, 1, true), mat([0xb03030, 0xf2f2ee, 0x2f5d9f, 0x2f8f5a][Math.floor(Math.random() * 4)], { side: THREE.DoubleSide }));
+    const cloth = mat(pickR(r, [0xb03030, 0xf2f2ee, 0x2f5d9f, 0x2f8f5a, 0xe8d8b0]), { side: THREE.DoubleSide, shininess: 10 });
+    const umb = new THREE.Mesh(cachedGeo("ombrellone", () => new THREE.ConeGeometry(1.2, 0.4, 8, 1, true)), cloth);
     umb.position.y = 2.3;
-    const pole2 = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 2.2, 8), mat(0xdddddd));
-    pole2.position.y = 1.15;
-    root.add(umb, pole2, shadow(1.6, 1.6));
-    return { root, radius: 0.0 };
-  }
-
-  // Campane della raccolta differenziata (vetro, carta, plastica).
-  function recycling() {
-    const root = new THREE.Group();
-    [[0x2f8f5a, -1], [0x2f5d9f, 0], [0xd9a400, 1]].forEach(([c, i]) => {
-      const bell = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.65, 1.5, 14), mat(c, { shininess: 30 }));
-      bell.position.set(i * 1.4, 0.75, 0);
-      const cap = new THREE.Mesh(new THREE.SphereGeometry(0.55, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2), mat(c, { shininess: 30 }));
-      cap.position.set(i * 1.4, 1.5, 0);
-      root.add(bell, cap);
-    });
-    root.add(shadow(4.2, 1.5));
+    const valance = new THREE.Mesh(cylGeo(1.2, 1.2, 0.15, 8, true), cloth);
+    valance.position.y = 2.03;
+    const pole2 = cyl(0.025, 0.025, 2.4, 8, mat(0xdddddd));
+    pole2.position.y = 1.2;
+    const finial = cyl(0.03, 0.05, 0.08, 8, mat(0xdddddd));
+    finial.position.y = 2.54;
+    root.add(umb, valance, pole2, finial, shadow(1.6, 1.6));
     fuse(root);
     return { root, radius: 0.0 };
   }
 
-  // Ringhiera pedonale agli incroci.
+  // Campane della raccolta differenziata: vetro (verde, bocche tonde),
+  // carta (bianca, fessura) e plastica (gialla), con il gancio in cima per
+  // il camion; alte circa 1,75 m.
+  function recycling() {
+    const root = new THREE.Group();
+    const dark = mat(0x141414);
+    const hookM = mat(0x55585e, { shininess: 60 });
+    const bellG = cylGeo(0.6, 0.68, 1.35, 14);
+    const capG = sphereGeo(0.6, 14, 6, Math.PI / 2);
+    const holeG = cylGeo(0.11, 0.11, 0.03, 10);
+    const hookG = cachedGeo("gancioCampana", () => new THREE.TorusGeometry(0.1, 0.022, 4, 8));
+    [[0x2f7a45, -1, "vetro"], [0xe8e8e2, 0, "carta"], [0xe0b000, 1, "plastica"]].forEach(([c, i, kind]) => {
+      const m = mat(c, { shininess: 30 });
+      const x = i * 1.45;
+      const bell = new THREE.Mesh(bellG, m);
+      bell.position.set(x, 0.675, 0);
+      const cap = new THREE.Mesh(capG, m);
+      cap.scale.set(1, 0.45, 1);
+      cap.position.set(x, 1.35, 0);
+      const post = cyl(0.03, 0.03, 0.16, 6, hookM);
+      post.position.set(x, 1.66, 0);
+      const hook = new THREE.Mesh(hookG, hookM);
+      hook.position.set(x, 1.8, 0);
+      root.add(bell, cap, post, hook);
+      for (const sz of [1, -1]) {
+        if (kind === "carta") {
+          const slot = box(0.42, 0.06, 0.03, dark);
+          slot.position.set(x, 1.15, sz * 0.62);
+          root.add(slot);
+        } else {
+          for (const dx of kind === "vetro" ? [-0.2, 0.2] : [0]) {
+            const hole = new THREE.Mesh(holeG, dark);
+            hole.rotation.x = Math.PI / 2;
+            hole.position.set(x + dx, 1.15, sz * 0.6);
+            root.add(hole);
+          }
+        }
+      }
+    });
+    root.add(shadow(4.4, 1.5));
+    fuse(root);
+    return { root, radius: 0.0 };
+  }
+
+  // Ringhiera parapedonale: corrimano, traverso basso, montanti tubolari con
+  // il tappo e le barre verticali in mezzo; tutto fuso in una mesh.
   function railing(len) {
     const root = new THREE.Group();
     const iron = mat(0x9aa0a6, { shininess: 70 });
@@ -1868,31 +2643,71 @@
     top.position.y = 1.0;
     const mid = box(len, 0.04, 0.04, iron);
     mid.position.y = 0.55;
-    root.add(top, mid);
+    const low = box(len, 0.035, 0.035, iron);
+    low.position.y = 0.12;
+    root.add(top, mid, low);
     const n = Math.max(2, Math.round(len / 1.2));
     for (let i = 0; i <= n; i++) {
-      const p = box(0.05, 1.0, 0.05, iron);
+      const p = cyl(0.03, 0.03, 1.0, 8, iron);
       p.position.set(-len / 2 + (i * len) / n, 0.5, 0);
-      root.add(p);
+      const capR = cyl(0.036, 0.036, 0.03, 8, iron);
+      capR.position.set(-len / 2 + (i * len) / n, 1.035, 0);
+      root.add(p, capR);
     }
+    const nb = Math.max(1, Math.round(len / 0.15));
+    for (let i = 1; i < nb; i++) {
+      const x = -len / 2 + (i * len) / nb;
+      const bar = box(0.016, 0.43, 0.016, iron);
+      bar.position.set(x, 0.335, 0);
+      root.add(bar);
+    }
+    fuse(root);
     return { root };
   }
 
-  // Edicola: chiosco verde con le riviste.
+  // Edicola: chiosco verde con il tetto sporgente, l'insegna GIORNALI, la
+  // tenda sopra il banco, le riviste e il gradino.
   function kiosk() {
     const root = new THREE.Group();
     const green = mat(0x2f5a3a, { shininess: 40 });
     const body = box(2.6, 2.4, 1.8, green);
-    body.position.y = 1.2;
+    body.position.y = 1.25;
+    const step = box(2.7, 0.05, 1.9, mat(0x8a857c, { shininess: 10 }));
+    step.position.y = 0.025;
     const roof = box(3.0, 0.15, 2.2, green);
     roof.position.y = 2.5;
+    const roofTop = box(2.7, 0.12, 1.9, green);
+    roofTop.position.y = 2.63;
+    const sign = box(2.2, 0.32, 0.04, texMat("giornali", 256, 40, (g) => {
+      g.fillStyle = "#f2e6c8";
+      g.fillRect(0, 0, 256, 40);
+      g.fillStyle = "#1d3a26";
+      g.font = "bold 28px Arial";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText("GIORNALI", 128, 22);
+    }));
+    sign.position.set(0, 2.84, 0.6);
+    const awning = box(2.4, 0.03, 0.6, mat(0x2f5a3a, { shininess: 10, side: THREE.DoubleSide }));
+    awning.position.set(0, 2.2, 1.12);
+    awning.rotation.x = 0.35;
     const front = box(2.2, 1.0, 0.05, mat(0xf2e6c8));
     front.position.set(0, 1.3, 0.93);
-    root.add(body, roof, front, shadow(3.2, 2.4));
+    const counter = box(2.3, 0.05, 0.25, green);
+    counter.position.set(0, 0.8, 1.0);
+    root.add(body, step, roof, roofTop, sign, awning, front, counter, shadow(3.2, 2.4));
     for (let i = 0; i < 6; i++) {
       const mag = box(0.3, 0.4, 0.02, mat([0xd01818, 0x1f4fbf, 0xf2c200, 0x2f8f5a, 0xe8e8e8, 0x7a4fa0][i]));
       mag.position.set(-0.9 + i * 0.36, 1.3, 0.96);
       root.add(mag);
+    }
+    // riviste appese anche sui fianchi
+    for (const sx of [1, -1]) {
+      for (let i = 0; i < 3; i++) {
+        const mag = box(0.02, 0.4, 0.3, mat([0xf2c200, 0xd01818, 0x1f4fbf][i]));
+        mag.position.set(sx * 1.31, 1.4, -0.5 + i * 0.4);
+        root.add(mag);
+      }
     }
     fuse(root);
     return { root, radius: 0.0 };
@@ -1900,6 +2715,8 @@
 
   window.Meshes = {
     car, police, ambulance, bus, tram, person, bike, pigeon, barrier, trafficLight, beacon,
-    cone, bin, dumpster, pole, speedCamera, taxi, deliveryVan, scooter, bench, busShelter, litterBin, planter, bollard, bikeRack, hydrant, parkingMeter, cafeTable, recycling, railing, kiosk, helicopter, placeMarker, zoneLine, manhole, speedBump, puddle, wallGlow, groundGlow,
+    cone, bin, dumpster, pole, speedCamera, taxi, deliveryVan, scooter, bench, busShelter, litterBin, planter, bollard, bikeRack, hydrant, parkingMeter, cafeTable, recycling, railing, kiosk, helicopter, placeMarker, zoneLine, manhole, speedBump, puddle, wallGlow, groundGlow, pedestrianLight,
+    // tipi di cartello accettati da pole("cartello", { sign })
+    signTypes: SIGN_NAMES.slice(),
   };
 })();

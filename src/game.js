@@ -528,7 +528,9 @@
     if (!tr || typeof tr.fov !== "number") return;
     if (baseFov === null) baseFov = tr.fov;
     const fast = view === "terza" || view === "prima" || view === "muso" ? Math.max(0, Math.min(1, (car.speedKmh - 40) / 160)) : 0;
-    const target = baseFov + fast * 16;
+    // in prima persona campo più largo (dal posto di guida si vede di più
+    // ai lati); poi si allarga ancora con la velocità
+    const target = baseFov + (view === "prima" ? 20 : 0) + fast * 16;
     const next = tr.fov + (target - tr.fov) * Math.min(1, 3 * dt);
     if (Math.abs(next - tr.fov) > 0.01) tr.fov = next;
   }
@@ -676,6 +678,7 @@
   // qualche volta al secondo e si tengono solo quelle vicine all'auto.
   const CACHE_REFRESH_S = 0.25;
   const CACHE_RADIUS_M = 120;
+  const ROADS_RADIUS_M = 185;
   let buildingCache = [];
   // Indice a griglia (celle da 25 m): per le collisioni si guardano solo i
   // palazzi delle celle toccate dall'auto, non tutti quelli letti.
@@ -758,7 +761,10 @@
     }
     buildingCache = list;
     buildingGrid = buildGrid(list);
-    world.refresh(CACHE_RADIUS_M, fo.x, fo.y);
+    // strade e dati del mondo fino a 185 m: l'arredo si mette fino a 150 m e
+    // deve conoscere tutte le strade intorno, o un palo può finire su una via
+    // laterale non ancora letta (i palazzi per le collisioni restano a 120 m)
+    world.refresh(ROADS_RADIUS_M, fo.x, fo.y);
 
     // Quanto è "chiusa" la via (per l'eco): palazzi entro 18 m dall'auto.
     let close = 0;
