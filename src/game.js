@@ -9,6 +9,32 @@
 (function () {
   const cfg = window.GAME_CONFIG;
   // Punto di partenza scelto (ricerca "Porta l'auto qui" in un'altra città)
+  // Prima partita: si parte da dove si è (posizione del browser, se chi gioca
+  // la concede), non da un punto fisso. Lo si chiede una volta sola; con un
+  // no si resta sul punto predefinito e si può sempre scegliere un altro
+  // posto dalla mappa (M, cerca, "Porta l'auto qui").
+  const SET0 = window.GameSettings.settings;
+  // un punto già scelto prima (diverso da quello predefinito) resta valido
+  const defaultStart = SET0.start && Math.abs(SET0.start.lng - 9.19) < 1e-6 && Math.abs(SET0.start.lat - 45.4642) < 1e-6;
+  if (SET0.start && !SET0.start.user && defaultStart && !SET0.geoAsked && navigator.geolocation) {
+    SET0.geoAsked = true;
+    window.GameSettings.save();
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const { longitude, latitude } = pos.coords;
+        if (!isFinite(longitude) || !isFinite(latitude)) return;
+        SET0.start = { name: "La tua posizione", lng: longitude, lat: latitude, heading: 0, user: true };
+        window.GameSettings.save();
+        if (window.Career) {
+          window.Career.setResume(null);
+          window.Career.save();
+        }
+        location.reload();
+      },
+      () => {},
+      { timeout: 15000, maximumAge: 600000 }
+    );
+  }
   const startPref = window.GameSettings.settings.start;
   if (startPref && isFinite(startPref.lng) && isFinite(startPref.lat)) {
     cfg.START_LNG = startPref.lng;
@@ -1046,7 +1072,7 @@
   function teleport(lngLat, name) {
     const [x, y] = origin.toLocal(lngLat[0], lngLat[1]);
     if (Math.hypot(x, y) > 25000) {
-      SET.start = { name, lng: lngLat[0], lat: lngLat[1], heading: 0 };
+      SET.start = { name, lng: lngLat[0], lat: lngLat[1], heading: 0, user: true };
       window.Career.setResume(null);
       window.Career.save();
       window.GameSettings.save();
@@ -1065,6 +1091,32 @@
     buildingGrid = new Map();
     cacheAge = Infinity;
     carMarker.setLngLat(lngLat);
+    // Percorso del GPS dopo il salto. Prima restava quello vecchio: se il
+    // punto scelto era anche la meta (clic sulla mappa, poi "Porta l'auto
+    // qui") l'auto ci cadeva sopra e il navigatore diceva "Sei arrivato",
+    // contando pure il viaggio come fatto.
+    if (guide.destination) {
+      const [dx, dy] = origin.toLocal(guide.destination[0], guide.destination[1]);
+      if (Math.hypot(dx - x, dy - y) < 60) {
+        // portati sulla meta: niente arrivo, il percorso non serve più
+        guide.clear();
+        trip = null;
+        navPanel.hidden = true;
+        btnClearRoute.hidden = true;
+        routeOptionsEl.innerHTML = "";
+        setMapStatus(`Auto spostata: ${name}. Premi M per guidare.`);
+        return;
+      }
+      // meta altrove: il percorso si rifà dal punto nuovo, viaggio da capo
+      trip = null;
+      guide
+        .plan(lngLat, gameTimeS)
+        .then(() => {
+          startTrip();
+          renderRouteOptions();
+        })
+        .catch(() => {});
+    }
     setMapStatus(`Auto spostata: ${name}. Premi M per guidare.`);
   }
 

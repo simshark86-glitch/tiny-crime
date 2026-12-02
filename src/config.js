@@ -3,14 +3,14 @@
 // ============================================================================
 // Token Mapbox pubblico (pk.xxxxx): in src/token.js, vedi sotto.
 window.GAME_CONFIG = {
-  VERSION: "0.9.1",
+  VERSION: "0.9.2",
 
   // Il token NON sta qui: si legge da src/token.js, file locale escluso da git
   // (copia src/token.example.js). Nel container Docker lo scrive l'avvio dalla
   // variabile MAPBOX_TOKEN.
   MAPBOX_TOKEN: window.MAPBOX_TOKEN_LOCALE || "INSERISCI_IL_TUO_TOKEN",
 
-  // Punto di partenza (lng, lat). Default: centro di Milano, zona con
+  // Punto di partenza se il browser non dà la posizione (lng, lat): centro di Milano, zona con
   // griglia stradale densa e tanti edifici per guidare e scontrarsi.
   START_LNG: 9.1900,
   START_LAT: 45.4642,

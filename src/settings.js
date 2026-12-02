@@ -16,7 +16,9 @@
     hud: { speedo: "digitale", compass: true, minimap: true, newRoads: true, hints: true },
     world: { timeMode: "reale", hour: 12, weather: "sereno", traffic: 0.5, pedestrians: 0.5, police: true, fuel: true },
     resume: true,
-    start: { name: "Duomo di Milano", lng: 9.19, lat: 45.4642, heading: 0 },
+    // punto predefinito, usato solo se il browser non dà la posizione
+    start: { name: "Duomo di Milano", lng: 9.19, lat: 45.4642, heading: 0, user: false },
+    geoAsked: false, // posizione già chiesta al browser (una volta sola)
   };
 
   const STATS_DEFAULTS = {

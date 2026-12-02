@@ -268,7 +268,7 @@
       const w = S.world;
       card.append(
         el("h3", { text: "Mondo" }),
-        row("Ora del giorno", select([["reale", "Ora reale di Milano"], ["scelta", "Scelta qui sotto"], ["ciclo", "Ciclo veloce (un giorno in 24 min)"]], () => w.timeMode, (v) => { w.timeMode = v; h.onWorld(w); })),
+        row("Ora del giorno", select([["reale", "Ora reale (orologio del computer)"], ["scelta", "Scelta qui sotto"], ["ciclo", "Ciclo veloce (un giorno in 24 min)"]], () => w.timeMode, (v) => { w.timeMode = v; h.onWorld(w); })),
         row("Ora scelta", slider(() => w.hour, (v) => { w.hour = v; h.onWorld(w); }, 0, 23.5, 0.5)),
         row("Meteo", select([["sereno", "Sereno"], ["pioggia", "Pioggia"], ["neve", "Neve"], ["nebbia", "Nebbia"], ["variabile", "Variabile"]], () => w.weather, (v) => { w.weather = v; h.onWorld(w); })),
         row("Traffico", slider(() => w.traffic, (v) => { w.traffic = v; h.onWorld(w); }, 0, 1, 0.1)),

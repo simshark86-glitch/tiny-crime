@@ -54,29 +54,29 @@
     return [];
   }
 
-  // Ora di Milano adesso (0..24), dall'orologio del computer.
-  function romeHour() {
-    try {
-      const parts = new Intl.DateTimeFormat("it-IT", { timeZone: "Europe/Rome", hour: "numeric", minute: "numeric", hour12: false }).formatToParts(new Date());
-      const h = Number(parts.find((p) => p.type === "hour").value);
-      const m = Number(parts.find((p) => p.type === "minute").value);
-      return (h % 24) + m / 60;
-    } catch (e) {
-      const d = new Date();
-      return d.getHours() + d.getMinutes() / 60;
-    }
+  // Ora reale (0..24): quella dell'orologio del computer, ovunque si giochi.
+  function realHour() {
+    const d = new Date();
+    return d.getHours() + d.getMinutes() / 60;
+  }
+  // Fuso del computer in ore (es. +1 d'inverno in Italia, +2 d'estate).
+  function clockZone() {
+    return -new Date().getTimezoneOffset() / 60;
   }
 
   // Altezza e direzione del sole (radianti): az da nord in senso orario.
-  // Formula approssimata (declinazione e angolo orario), ora dell'Europa
-  // centrale: basta per ombre e riflessi, non per l'astronomia.
-  function sunPosition(hour, latDeg, lngDeg) {
+  // Formula approssimata (declinazione e angolo orario): basta per ombre e
+  // riflessi, non per l'astronomia. `zone`: fuso dell'ora data (ore); senza,
+  // l'ora è già quella solare del posto (ora scelta o ciclo veloce).
+  function sunPosition(hour, latDeg, lngDeg, zone) {
     const now = new Date();
     const start = new Date(now.getFullYear(), 0, 0);
     const day = Math.floor((now - start) / 86400000);
     const rad = Math.PI / 180;
     const decl = 23.44 * rad * Math.sin(((2 * Math.PI) / 365) * (284 + day));
-    const solar = hour - 1 + lngDeg / 15; // ora solare da ora dell'Europa centrale
+    // ora solare del posto in cui si guida: dall'ora del computer si passa
+    // al tempo universale e poi alla longitudine vera
+    const solar = typeof zone === "number" ? hour - zone + lngDeg / 15 : hour;
     const H = (solar - 12) * 15 * rad;
     const lat = latDeg * rad;
     const sinEl = Math.sin(lat) * Math.sin(decl) + Math.cos(lat) * Math.cos(decl) * Math.cos(H);
@@ -85,8 +85,8 @@
     return { az, el };
   }
 
-  // Luce della mappa dall'altezza del sole (segue le stagioni: a dicembre
-  // a Milano fa buio verso le 17, a giugno dopo le 21). Sotto i -6° (fine
+  // Luce della mappa dall'altezza del sole (segue le stagioni e il posto:
+  // in Italia a dicembre fa buio verso le 17, a giugno dopo le 21). Sotto i -6° (fine
   // del crepuscolo civile) è notte, fino a +4° alba o tramonto. Senza sole
   // valido si torna agli orari fissi di prima.
   function presetFor(hour, el) {
@@ -154,6 +154,7 @@
     let fogSet = null;
     let sunEl = undefined; // altezza del sole (radianti), aggiornata con la luce
     let tunnelNow = false; // galleria sotto l'auto, letta ogni 0,2 s
+    let tunnelFor = 0; // da quanto (s) la strada sotto l'auto è una galleria
     // Fulmini nei temporali: lampo 0..1 e tempo al prossimo.
     let lightning = 0;
     let lightningT = 0;
@@ -360,7 +361,16 @@
       const onRoad = nearestRoad(car.x, car.y, 4, (r) => !["path", "footway", "steps", "pedestrian", "corridor"].includes(r.cls));
       const onFoot = nearestRoad(car.x, car.y, 5, (r) => r.cls === "pedestrian");
       const inGrass = (gr) => car.x >= gr.bbox.minX && car.x <= gr.bbox.maxX && car.y >= gr.bbox.minY && car.y <= gr.bbox.maxY && pointInPolygon(car.x, car.y, gr.ring);
-      const tunnel = !!nearestRoad(car.x, car.y, 6, (r) => r.structure === "tunnel");
+      // In galleria solo se la strada su cui si è (la più vicina, entro 4 m)
+      // è una galleria e non c'è una strada in superficie a meno di 2,5 m, per
+      // almeno mezzo secondo di fila. Prima bastava una galleria entro 6 m
+      // (un sottopasso o la strada sotto un ponte): buio e fari si
+      // accendevano di colpo e poi tornava giorno.
+      const here = nearestRoad(car.x, car.y, 4, (r) => !["path", "footway", "steps", "corridor"].includes(r.cls));
+      const surfaceNear = nearestRoad(car.x, car.y, 2.5, (r) => r.structure !== "tunnel" && !["path", "footway", "steps", "corridor"].includes(r.cls));
+      const tunnelRaw = !!here && here.structure === "tunnel" && !surfaceNear;
+      tunnelFor = tunnelRaw ? tunnelFor + 0.2 : 0;
+      const tunnel = tunnelRaw && tunnelFor >= 0.6;
       tunnelNow = tunnel; // anche per i fari: niente ricerca a ogni fotogramma
       const bridge = !tunnel && !!nearestRoad(car.x, car.y, 8, (r) => r.structure === "bridge");
       if (!onRoad && data.grass.some(inGrass)) {
@@ -440,7 +450,7 @@
       const w = S.world;
       if (w.timeMode === "scelta") return w.hour;
       if (w.timeMode === "ciclo") return cycleHour;
-      return romeHour();
+      return realHour();
     }
 
     function updateLight(dt) {
@@ -448,7 +458,7 @@
       const hr = hourNow();
       let el;
       try {
-        el = sunPosition(hr, origin.lat0 !== undefined ? origin.lat0 : 45.46, origin.lng0 !== undefined ? origin.lng0 : 9.19).el;
+        el = sunPosition(hr, origin.lat0, origin.lng0, S.world.timeMode === "scelta" || S.world.timeMode === "ciclo" ? undefined : clockZone()).el;
       } catch (e) {
         el = undefined;
       }
@@ -835,7 +845,7 @@
       refresh,
       // Sotto una galleria i palazzi sopra non contano.
       inTunnel() {
-        return !!nearestRoad(car.x, car.y, 6, (r) => r.structure === "tunnel");
+        return tunnelNow; // stessa regola dei fari (vedi updateSurface)
       },
       onBridge() {
         return !!nearestRoad(car.x, car.y, 8, (r) => r.structure === "bridge");
@@ -859,7 +869,7 @@
         if (i >= 0) data.obstacles.splice(i, 1);
       },
       sun() {
-        return sunPosition(hourNow(), origin.lat0 !== undefined ? origin.lat0 : 45.46, origin.lng0 !== undefined ? origin.lng0 : 9.19);
+        return sunPosition(hourNow(), origin.lat0, origin.lng0, S.world.timeMode === "scelta" || S.world.timeMode === "ciclo" ? undefined : clockZone());
       },
       get preset() {
         return preset;
