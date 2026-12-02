@@ -185,4 +185,33 @@ function bboxIntersects(a, b, margin) {
   );
 }
 
-window.CollisionUtils = { collideCarPolygon, bboxOf, bboxIntersects };
+// 1.1.0 — Binari sotto l'auto (0..1) per l'aderenza (CarPhysics.onRails).
+// rails: elenco { pts: [[x,y],...], type } (world.data.rails, la linea di
+// mezzo del binario). Conta di più guidando lungo il binario (le ruote stanno
+// sull'acciaio e nelle gole) che attraversandolo di traverso (un attimo).
+function railsAt(x, y, theta, rails) {
+  if (!rails || !rails.length || !Number.isFinite(x) || !Number.isFinite(y)) return 0;
+  const fx = Math.sin(theta || 0);
+  const fy = Math.cos(theta || 0);
+  let best = 0;
+  for (const r of rails) {
+    const pts = r && r.pts;
+    if (!pts || pts.length < 2) continue;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [ax, ay] = pts[i];
+      const [bx, by] = pts[i + 1];
+      if ((ax - x > 40 && bx - x > 40) || (x - ax > 40 && x - bx > 40)) continue;
+      if ((ay - y > 40 && by - y > 40) || (y - ay > 40 && y - by > 40)) continue;
+      const [qx, qy] = closestPointOnSegment(x, y, ax, ay, bx, by);
+      const d = Math.hypot(qx - x, qy - y);
+      if (d > 1.6) continue;
+      const len = Math.hypot(bx - ax, by - ay) || 1;
+      const along = Math.abs(((bx - ax) * fx + (by - ay) * fy) / len); // 1 = lungo il binario
+      const k = (1 - d / 1.6) * (0.35 + 0.65 * along * along);
+      if (k > best) best = k;
+    }
+  }
+  return Math.max(0, Math.min(1, best));
+}
+
+window.CollisionUtils = { collideCarPolygon, bboxOf, bboxIntersects, railsAt };

@@ -3,7 +3,9 @@
 // piedi o in bici; istruzioni in italiano), percorsi alternativi, linea
 // animata sulla strada, avanzamento: prossima manovra, corsia consigliata
 // (dove Mapbox la indica), limite di velocità del tratto, arrivo e
-// ricalcolo se si esce di strada.
+// ricalcolo se si esce di strada. Tappe intermedie, scelta tra percorso
+// consigliato, più veloce o più breve (tra le proposte già avute) e freccia
+// a terra sottile prima delle svolte.
 // Ogni calcolo è una richiesta Directions sulla quota dell'account Mapbox:
 // si fa quando si sceglie la destinazione e, fuori percorso, al massimo una
 // volta ogni REROUTE_MIN_S secondi.
@@ -19,7 +21,18 @@
   const JOINED_M = 20; // entro questa distanza dalla linea si è "sul percorso"
   const REROUTE_MIN_S = 3;
   const ARRIVED_M = 20;
+  const WAYPOINT_M = 30; // una tappa conta come raggiunta entro questa distanza
   const PROFILES = { auto: "driving", piedi: "walking", bici: "cycling" };
+
+  // Freccia a terra prima della svolta: sottile e trasparente come la linea
+  // del GPS (circa 35 cm alle vedute di guida), solo negli ultimi metri.
+  const ARROW_SOURCE = "gps-arrow";
+  const ARROW_LINE_ID = "gps-arrow-line";
+  const ARROW_HEAD_ID = "gps-arrow-head";
+  const ARROW_SHOW_M = 140; // si disegna da questa distanza dalla svolta
+  const ARROW_BEFORE_M = 12; // metri di linea prima del punto di svolta
+  const ARROW_AFTER_M = 9; // metri dopo (dentro la via nuova)
+  const ARROW_WIDTH = ["interpolate", ["exponential", 2], ["zoom"], 16, 0.5, 20, 3.3, 22, 13];
 
   // Larghezza della linea che segue lo zoom. Sulla mappa si vede bene; alle
   // vedute di guida è una striscia sottile (circa 60 cm) e trasparente in
@@ -72,6 +85,68 @@
     return best;
   }
 
+  // Coordinate per Directions: partenza; tappe; meta.
+  function coordsPath(a, vias, b) {
+    return [a, ...(vias || []), b].map((c) => `${c[0]},${c[1]}`).join(";");
+  }
+
+  // Indice della proposta da scegliere: "veloce" = durata minima, "breve" =
+  // distanza minima, altrimenti la prima (consigliata da Mapbox).
+  function preferredIndex(routes, preference) {
+    if (!routes || !routes.length) return 0;
+    const field = preference === "veloce" ? "duration" : preference === "breve" ? "distance" : null;
+    if (!field) return 0;
+    let best = 0;
+    for (let i = 1; i < routes.length; i++) if (routes[i][field] < routes[best][field]) best = i;
+    return best;
+  }
+
+  // Punto della polilinea a `at` metri dall'inizio, con la direzione.
+  function pointAt(pts, cum, at) {
+    const end = cum[cum.length - 1];
+    const a = Math.max(0, Math.min(end, at));
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (cum[i + 1] >= a) {
+        const seg = cum[i + 1] - cum[i] || 1;
+        const k = (a - cum[i]) / seg;
+        return { x: pts[i][0] + (pts[i + 1][0] - pts[i][0]) * k, y: pts[i][1] + (pts[i + 1][1] - pts[i][1]) * k, i };
+      }
+    }
+    const l = pts[pts.length - 1];
+    return { x: l[0], y: l[1], i: pts.length - 2 };
+  }
+
+  // Freccia sulla strada intorno alla svolta (metri locali): asta che segue il
+  // percorso da `before` metri prima a `after` metri dopo, punta triangolare
+  // larga 1,4 m e lunga 1,8 m. null se il percorso è troppo corto.
+  function arrowGeometry(pts, cum, along, before, after) {
+    if (!pts || pts.length < 2) return null;
+    const end = cum[cum.length - 1];
+    const a0 = Math.max(0, along - before);
+    const a1 = Math.min(end, along + after);
+    const HEAD = 1.8;
+    if (a1 - a0 < HEAD + 2) return null;
+    const shaft = [];
+    const tipAt = a1;
+    const baseAt = a1 - HEAD;
+    for (let s = a0; s < baseAt; s += 1.5) {
+      const q = pointAt(pts, cum, s);
+      shaft.push([q.x, q.y]);
+    }
+    const base = pointAt(pts, cum, baseAt);
+    shaft.push([base.x, base.y]);
+    const tip = pointAt(pts, cum, tipAt);
+    let dx = tip.x - base.x;
+    let dy = tip.y - base.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.2) return null;
+    dx /= len;
+    dy /= len;
+    const w = 0.7;
+    const head = [[base.x - dy * w, base.y + dx * w], [tip.x, tip.y], [base.x + dy * w, base.y - dx * w], [base.x - dy * w, base.y + dx * w]];
+    return { shaft, head };
+  }
+
   class RouteGuide {
     constructor(map, origin, token) {
       this.map = map;
@@ -88,6 +163,41 @@
       this.arrived = false;
       this.dashStep = 0;
       this.dashAge = 0;
+      // tappe intermedie: [{ lngLat: [lng, lat], name }] nell'ordine di visita
+      this.waypoints = [];
+      this.reached = []; // tappe raggiunte e non ancora lette (takeReached)
+      // tipo di percorso: "consigliato" (il primo di Mapbox), "veloce", "breve"
+      this.preference = "consigliato";
+      this.arrowKey = null;
+    }
+
+    // Quale delle proposte avute va scelta secondo la preferenza. Non fa
+    // richieste: sceglie tra le risposte già arrivate.
+    preferredIndex() {
+      return preferredIndex(this.routes, this.preference);
+    }
+
+    setPreference(p) {
+      this.preference = p === "veloce" || p === "breve" ? p : "consigliato";
+      if (this.routes.length) this.select(this.preferredIndex());
+    }
+
+    // Tappe: si aggiungono prima della meta, nell'ordine in cui si scelgono.
+    addWaypoint(lngLat, name) {
+      if (this.waypoints.length >= 8) return false; // Directions ne accetta 25 in tutto
+      this.waypoints.push({ lngLat: [lngLat[0], lngLat[1]], name: name || "" });
+      return true;
+    }
+
+    removeWaypoint(i) {
+      this.waypoints.splice(i, 1);
+    }
+
+    // Tappe raggiunte dall'ultima chiamata (per i messaggi e le schede).
+    takeReached() {
+      const out = this.reached;
+      this.reached = [];
+      return out;
     }
 
     ensureLayers() {
@@ -128,9 +238,57 @@
       this.routes = [];
       this.destination = null;
       this.arrived = false;
+      this.waypoints = [];
+      this.reached = [];
       if (this.destMarker) this.destMarker.remove();
       const src = this.map.getSource(SOURCE_ID);
       if (src) src.setData({ type: "FeatureCollection", features: [] });
+      this.hideArrow();
+    }
+
+    // --- Freccia a terra ----------------------------------------------------
+    ensureArrowLayers() {
+      const map = this.map;
+      if (map.getSource(ARROW_SOURCE)) return;
+      map.addSource(ARROW_SOURCE, { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+      map.addLayer({
+        id: ARROW_LINE_ID, type: "line", source: ARROW_SOURCE, slot: "middle",
+        filter: ["==", ["geometry-type"], "LineString"],
+        layout: { "line-cap": "butt", "line-join": "round" },
+        paint: { "line-color": "#ffffff", "line-width": ARROW_WIDTH, "line-emissive-strength": 1, "line-opacity": 0.55 },
+      });
+      map.addLayer({
+        id: ARROW_HEAD_ID, type: "fill", source: ARROW_SOURCE, slot: "middle",
+        filter: ["==", ["geometry-type"], "Polygon"],
+        paint: { "fill-color": "#ffffff", "fill-emissive-strength": 1, "fill-opacity": 0.55 },
+      });
+    }
+
+    hideArrow() {
+      if (this.arrowKey === null) return;
+      this.arrowKey = null;
+      const src = this.map.getSource(ARROW_SOURCE);
+      if (src) src.setData({ type: "FeatureCollection", features: [] });
+    }
+
+    // Disegna la freccia alla svolta `step` (una volta per manovra).
+    showArrow(step) {
+      const key = step.along;
+      if (this.arrowKey === key) return;
+      const geo = arrowGeometry(this.route.pts, this.route.cum, step.along, ARROW_BEFORE_M, ARROW_AFTER_M);
+      if (!geo) return this.hideArrow();
+      this.arrowKey = key;
+      const ll = (p) => this.origin.toLngLat(p[0], p[1]);
+      try {
+        this.ensureArrowLayers();
+        this.map.getSource(ARROW_SOURCE).setData({
+          type: "FeatureCollection",
+          features: [
+            { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: geo.shaft.map(ll) } },
+            { type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [geo.head.map(ll)] } },
+          ],
+        });
+      } catch (e) {}
     }
 
     // Calcola il percorso dalla posizione dell'auto alla destinazione.
@@ -141,13 +299,19 @@
       this.lastRequestTime = nowS;
       const [a, b] = [fromLngLat, this.destination];
       const profile = PROFILES[this.profile] || "driving";
+      const vias = this.waypoints.map((w) => w.lngLat);
+      // con le tappe niente alternative: si chiede un solo percorso
       const url =
         `https://api.mapbox.com/directions/v5/mapbox/${profile}/` +
-        `${a[0]},${a[1]};${b[0]},${b[1]}` +
-        "?geometries=geojson&overview=full&steps=true&language=it&alternatives=true" +
+        coordsPath(a, vias, b) +
+        "?geometries=geojson&overview=full&steps=true&language=it" +
+        (vias.length ? "" : "&alternatives=true") +
         (profile === "driving" ? "&annotations=maxspeed" : "") +
         `&access_token=${encodeURIComponent(this.token)}`;
-      const cacheKey = `${profile}:${a[0].toFixed(4)},${a[1].toFixed(4)};${b[0].toFixed(5)},${b[1].toFixed(5)}`;
+      const cacheKey =
+        `${profile}:${a[0].toFixed(4)},${a[1].toFixed(4)};` +
+        vias.map((v) => `${v[0].toFixed(5)},${v[1].toFixed(5)};`).join("") +
+        `${b[0].toFixed(5)},${b[1].toFixed(5)}`;
       try {
         let json = cached(directionsCache, cacheKey);
         if (!json) {
@@ -160,7 +324,7 @@
           remember(directionsCache, cacheKey, json);
         }
         this.routes = json.routes;
-        this.select(0);
+        this.select(this.preferredIndex());
       } finally {
         this.pending = false;
       }
@@ -219,6 +383,7 @@
       // lontana dall'auto (es. una piazza pedonale): finché non la si
       // raggiunge non si è "fuori percorso" e non si ricalcola.
       this.joined = false;
+      this.hideArrow();
     }
 
     // Riepilogo delle proposte per il pannello della mappa.
@@ -265,6 +430,19 @@
         const m = r.maxspeed[p.index];
         speedLimit = m.unit === "mph" ? Math.round(m.speed * 1.609) : m.speed;
       }
+      // tappe: la prima della lista si toglie quando ci si passa vicino, così
+      // un ricalcolo non riporta indietro
+      while (this.waypoints.length) {
+        const w = this.waypoints[0];
+        const [wx, wy] = this.origin.toLocal(w.lngLat[0], w.lngLat[1]);
+        if (Math.hypot(wx - x, wy - y) > WAYPOINT_M) break;
+        this.reached.push(this.waypoints.shift());
+      }
+      // freccia a terra: solo sul percorso, vicino a una svolta vera
+      const turning = next && next.type !== "arrive" && next.type !== "depart" && maneuverAngle(next.type, next.modifier) !== 0;
+      const dNext = next ? next.along - p.along : Infinity;
+      if (this.joined && p.dist <= OFF_ROUTE_M && !this.arrived && turning && dNext < ARROW_SHOW_M && dNext > -ARROW_AFTER_M) this.showArrow(next);
+      else this.hideArrow();
       return {
         joined: this.joined,
         offRoute: this.joined && p.dist > OFF_ROUTE_M,
@@ -358,5 +536,5 @@
   }
 
   window.RouteGuide = RouteGuide;
-  window.RouteFormat = { formatDistance, formatDuration, maneuverAngle, searchPlaces };
+  window.RouteFormat = { formatDistance, formatDuration, maneuverAngle, searchPlaces, coordsPath, preferredIndex, arrowGeometry, pointAt };
 })();

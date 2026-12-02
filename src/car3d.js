@@ -14,6 +14,9 @@
 // ribaltamento. Fumo e scintille sono in effects3d.js, l'abitacolo della
 // prima persona in cockpit.js. Le parti ferme si fondono in una mesh per
 // materiale (mergeStatic): meno disegni con tante auto in strada.
+// 1.1: ombra che si allunga dalla parte opposta al sole, riflesso col colore
+// del cielo dell'ora, fumo e fiammate dallo scarico, nitro blu, dischi dei
+// freni roventi, antenna che oscilla, rimorchio (dati da state.phys).
 // Assi del modello: x = destra dell'auto, y = alto, z = avanti (metri).
 // ============================================================================
 
@@ -434,6 +437,205 @@
     return mergeStatic(g);
   }
 
+  // --- 1.1: antenna, fiammate e nitro dallo scarico, dischi roventi ---
+  // Geometrie in cache (una per misura) e materiali condivisi.
+  const antennaGeo = new THREE.BoxGeometry(0.008, 0.3, 0.008);
+  let flameGeo = null;
+  const flameMats = new Map();
+  function flameMaterial(hex) {
+    let m = flameMats.get(hex);
+    if (!m) {
+      m = new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.85, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+      flameMats.set(hex, m);
+    }
+    return m;
+  }
+  const FLAME_OUT = 0xff7a20;
+  const FLAME_IN = 0xffe2a0;
+  const NITRO_OUT = 0x2f68ff;
+  const NITRO_IN = 0xcfe4ff;
+  // Fiamma: cono aperto con la base sulla bocca dello scarico e la punta
+  // verso dietro (−z); uno esterno arancio e uno interno chiaro, più corto.
+  function exhaustFlames(body, pts) {
+    if (!flameGeo) {
+      flameGeo = new THREE.ConeGeometry(1, 1, 10, 1, true);
+      flameGeo.rotateX(-Math.PI / 2); // punta verso −z
+      flameGeo.translate(0, 0, -0.5); // base sull'origine
+    }
+    const out = [];
+    for (const p of pts) {
+      const g = new THREE.Group();
+      g.position.set(p[0], p[1], p[2]);
+      const outer = new THREE.Mesh(flameGeo, flameMaterial(FLAME_OUT));
+      const inner = new THREE.Mesh(flameGeo, flameMaterial(FLAME_IN));
+      g.add(outer);
+      g.add(inner);
+      g.visible = false;
+      body.add(g);
+      out.push({ g, outer, inner, nitro: false });
+    }
+    return out;
+  }
+  // Alone del disco rovente: anello tra il cerchio e la gomma (il cerchio è
+  // pieno, il disco vero non si vedrebbe). Un materiale per asse e per auto.
+  const discGeoCache = new Map();
+  function discGlowGeo(r) {
+    const key = r.toFixed(3);
+    let g = discGeoCache.get(key);
+    if (!g) {
+      g = new THREE.RingGeometry(r * 0.6, r * 0.76, 24);
+      discGeoCache.set(key, g);
+    }
+    return g;
+  }
+  function discGlowMat() {
+    return new THREE.MeshBasicMaterial({ color: 0xff3a0a, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+  }
+
+  // --- 1.1: rimorchio (car.trailer dalla fisica) ---
+  // Pianale con le sponde, due ruote, timone verso il gancio dell'auto,
+  // fanali e ombra. Una mesh per misura, costruita solo quando serve.
+  const trailerMats = {};
+  function trailerMaterials() {
+    if (!trailerMats.bed) {
+      trailerMats.bed = phong(0x4b4f55, { shininess: 20 });
+      trailerMats.side = phong(0x9aa1a8, { shininess: 60, specular: 0x666666 });
+      trailerMats.dark = phong(0x141414, { shininess: 15 });
+      trailerMats.rim = phong(0xb8bcc2, { shininess: 90 });
+    }
+    return trailerMats;
+  }
+  const trailerWheelGeo = new THREE.CylinderGeometry(0.29, 0.29, 0.16, 18);
+  const trailerHubGeo = new THREE.CylinderGeometry(0.15, 0.15, 0.17, 12);
+  const unitBox = new THREE.BoxGeometry(1, 1, 1);
+  function buildTrailerMesh(len, wid) {
+    const M = trailerMaterials();
+    const root = new THREE.Group();
+    const body = new THREE.Group();
+    root.add(body);
+    const bedY = 0.5;
+    const box = (w, h, l, x, y, z, mat) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), mat);
+      m.position.set(x, y, z);
+      body.add(m);
+      return m;
+    };
+    box(wid, 0.07, len, 0, bedY, 0, M.bed);
+    // sponde basse
+    const sh = 0.32;
+    box(0.04, sh, len, wid / 2 - 0.02, bedY + sh / 2, 0, M.side);
+    box(0.04, sh, len, -wid / 2 + 0.02, bedY + sh / 2, 0, M.side);
+    box(wid, sh, 0.04, 0, bedY + sh / 2, len / 2 - 0.02, M.side);
+    box(wid, sh, 0.04, 0, bedY + sh / 2, -len / 2 + 0.02, M.side);
+    // telaio sotto e parafanghi sopra le ruote
+    box(0.08, 0.08, len * 0.95, wid * 0.3, bedY - 0.07, 0, M.dark);
+    box(0.08, 0.08, len * 0.95, -wid * 0.3, bedY - 0.07, 0, M.dark);
+    box(wid + 0.1, 0.05, 0.08, 0, bedY - 0.12, 0, M.dark);
+    for (const sx of [1, -1]) box(0.2, 0.025, 0.72, sx * (wid / 2 + 0.1), bedY + 0.12, 0, M.dark);
+    // fanali dietro: materiale suo (si accendono con gli stop dell'auto)
+    const tail = new THREE.MeshPhongMaterial({ color: 0xd01010, emissive: 0x900000, emissiveIntensity: 0.5 });
+    for (const sx of [1, -1]) box(0.16, 0.07, 0.03, sx * (wid / 2 - 0.12), bedY - 0.02, -len / 2 - 0.03, tail);
+    mergeStatic(body);
+    // ruote sull'asse a metà
+    const wheels = [];
+    for (const sx of [1, -1]) {
+      const spin = new THREE.Group();
+      spin.position.set(sx * (wid / 2 + 0.1), 0.29, 0);
+      const tire = new THREE.Mesh(trailerWheelGeo, M.dark);
+      tire.rotation.z = Math.PI / 2;
+      const hub = new THREE.Mesh(trailerHubGeo, M.rim);
+      hub.rotation.z = Math.PI / 2;
+      spin.add(tire);
+      spin.add(hub);
+      root.add(spin);
+      wheels.push(spin);
+    }
+    // timone: un parallelepipedo lungo 1 m, girato e allungato fino al gancio
+    const bar = new THREE.Mesh(unitBox, M.dark);
+    bar.scale.set(0.07, 0.07, 1);
+    root.add(bar);
+    // ombra morbida
+    const shadow = new THREE.Mesh(new THREE.PlaneGeometry(wid * 1.25, len * 1.12), new THREE.MeshBasicMaterial({ map: shadowTexture(), transparent: true, depthWrite: false, opacity: 0.8 }));
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = 0.02;
+    root.add(shadow);
+    return { root, wheels, bar, tail, len, wid, bedY };
+  }
+
+  // --- 1.1: colore del cielo riflesso dalla carrozzeria (alba, giorno,
+  // tramonto, notte, nuvole, galleria) secondo il mondo attuale ---
+  const SKY = {
+    day: new THREE.Color(0xdce9ff),
+    dawn: new THREE.Color(0xffb69a),
+    dusk: new THREE.Color(0xff9454),
+    night: new THREE.Color(0x34405e),
+    grey: new THREE.Color(0xc4c8ce),
+    tunnel: new THREE.Color(0xffcf8a),
+  };
+  // Scrive il colore in out e restituisce l'intensità del riflesso (0..0,22).
+  function skyLook(out, nightFallback) {
+    const w = window.World && window.World.current;
+    let el = w && typeof w.sunElevation === "number" && isFinite(w.sunElevation) ? (w.sunElevation * 180) / Math.PI : null;
+    const preset = w ? w.preset : null;
+    let hour = 12;
+    try {
+      if (w && typeof w.hour === "function") hour = w.hour();
+    } catch (e) {}
+    if (el === null) el = preset === "night" ? -10 : preset === "dawn" || preset === "dusk" ? 0 : preset ? 30 : nightFallback ? -10 : 30;
+    const golden = hour < 12 ? SKY.dawn : SKY.dusk;
+    let op;
+    if (el < -6) {
+      out.copy(SKY.night);
+      op = 0.05;
+    } else if (el < 2) {
+      const k = (el + 6) / 8;
+      out.copy(SKY.night).lerp(golden, k);
+      op = 0.05 + 0.15 * k;
+    } else if (el < 18) {
+      const k = (el - 2) / 16;
+      out.copy(golden).lerp(SKY.day, k);
+      op = 0.2 + 0.02 * k;
+    } else {
+      out.copy(SKY.day);
+      op = 0.22;
+    }
+    const cl = w && typeof w.clouds === "number" ? Math.max(0, Math.min(1, w.clouds)) : 0;
+    if (cl > 0 && el > -6) {
+      out.lerp(SKY.grey, 0.6 * cl);
+      op *= 1 - 0.35 * cl;
+    }
+    let tunnel = false;
+    try {
+      tunnel = !!(w && typeof w.inTunnel === "function" && w.inTunnel());
+    } catch (e) {}
+    if (tunnel) {
+      out.copy(SKY.tunnel);
+      op = 0.06;
+    }
+    return op;
+  }
+
+  // Quanto fa freddo (0..1) per il vapore dallo scarico: brina, neve,
+  // inverno di mattina e di sera. Stime del gioco, non temperature vere.
+  function coldNow() {
+    const w = window.World && window.World.current;
+    if (!w) return 0;
+    let k = 0;
+    if (typeof w.frost === "number") k = Math.max(k, w.frost);
+    if (typeof w.snowCover === "number") k = Math.max(k, w.snowCover);
+    if (w.weather === "neve") k = 1;
+    let h = 12;
+    try {
+      if (typeof w.hour === "function") h = w.hour();
+    } catch (e) {}
+    const s = w.season;
+    if (s && !s.tropical) {
+      if (s.name === "inverno") k = Math.max(k, h < 9 || h >= 19 ? 0.8 : 0.45);
+      else if ((s.name === "autunno" || s.name === "primavera") && (h < 8 || h >= 21)) k = Math.max(k, 0.3);
+    }
+    return Math.max(0, Math.min(1, k));
+  }
+
   function buildCarMesh(modelId, colorHex, plateText, options) {
     const model = window.CarModels.CAR_MODELS[modelId] || window.CarModels.CAR_MODELS.utilitaria;
     if (model.body.style === "moto") return buildBikeMesh(model, colorHex, plateText, options);
@@ -478,6 +680,9 @@
     const chrome = phong(0xb8bcc2, { shininess: 90 });
     const detachable = [];
     const contact = []; // ombre a contatto (si nascondono se l'auto si ribalta)
+    // bocche degli scarichi (fumo, fiammate, nitro) e antenna mobile
+    const exhaustPts = [[-W * 0.3, sillY + 0.02, -L / 2 - 0.12]];
+    let antennaPivot = null;
     // passaruota: lati aperti, si vede l'interno
     const archMat = phong(0x0b0b0c, { shininess: 5, side: THREE.DoubleSide });
     // luci: i materiali servono già per il terzo stop in alto
@@ -582,10 +787,21 @@
       const st3 = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.03, 0.03), lights.stop);
       st3.position.set(0, roofY - 0.04, roofZ - roofLen / 2 - 0.01);
       body.add(st3);
-      const antenna = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.3, 0.008), dark);
-      antenna.position.set(W * 0.22, roofY + 0.13, roofZ - roofLen / 2 + 0.1);
-      antenna.rotation.x = -0.35;
-      body.add(antenna);
+      const antenna = new THREE.Mesh(antennaGeo, dark);
+      if (opts.driverVariety) {
+        antenna.position.set(W * 0.22, roofY + 0.13, roofZ - roofLen / 2 + 0.1);
+        antenna.rotation.x = -0.35;
+        body.add(antenna);
+      } else {
+        // auto di chi gioca: l'antenna gira attorno alla base e oscilla in
+        // frenata e in curva (un gruppo: mergeStatic non la fonde)
+        antennaPivot = new THREE.Group();
+        antennaPivot.position.set(W * 0.22, roofY - 0.011, roofZ - roofLen / 2 + 0.151);
+        antennaPivot.rotation.x = -0.35;
+        antenna.position.y = 0.15;
+        antennaPivot.add(antenna);
+        body.add(antennaPivot);
+      }
       // riflessi: tetto e parabrezza (sulla sua inclinazione)
       sheenPlane(W * 0.62, roofLen * 0.9, 0, roofY + 0.002, roofZ);
       const Lc = L * b.cabinLen;
@@ -610,6 +826,7 @@
         ex2.rotation.x = Math.PI / 2;
         ex2.position.set(W * 0.3, sillY + 0.02, -L / 2 - 0.05);
         body.add(ex2);
+        exhaustPts.push([W * 0.3, sillY + 0.02, -L / 2 - 0.12]);
         for (const sx of [1, -1]) {
           const intake = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.13, 0.34), dark);
           intake.position.set(sx * (W / 2 + 0.004), (sillY + beltY) / 2 + 0.02, -L * 0.17);
@@ -919,6 +1136,7 @@
     const tireGeo = new THREE.CylinderGeometry(wheelR, wheelR, wheelW, 22);
     const axleZ = L / 2 - b.axleFromEnd;
     const wheels = [];
+    const discs = opts.driverVariety ? null : { front: discGlowMat(), rear: discGlowMat(), rings: [] };
     // ordine come la fisica: 0 ant. sin., 1 ant. des., 2 post. sin., 3 post. des.
     for (const z of [axleZ, -axleZ]) {
       for (const sx of [-1, 1]) {
@@ -941,6 +1159,16 @@
           blur.visible = false;
           pivot.add(blur);
         }
+        // disco del freno rovente: alone rosso attorno al cerchio, acceso
+        // dopo le frenate forti (solo l'auto di chi gioca)
+        if (discs) {
+          const ring = new THREE.Mesh(discGlowGeo(wheelR), z > 0 ? discs.front : discs.rear);
+          ring.position.x = sx * (wheelW / 2 + 0.012);
+          ring.rotation.y = sx * (Math.PI / 2);
+          ring.visible = false;
+          pivot.add(ring);
+          discs.rings.push(ring);
+        }
         tilt.add(pivot);
         wheels.push({ pivot, spin, front: z > 0, baseY: wheelR, rim, blur });
         contact.push(addContact(root, sx * (W / 2 - wheelW / 2 + 0.02), z, wheelW * 1.7, wheelR * 1.5));
@@ -954,6 +1182,7 @@
     );
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.02;
+    shadow.userData.size = [W * 1.35, L * 1.15, roofY];
     root.add(shadow);
     // ombra più scura sotto il pianale, tra le ruote
     contact.push(addContact(root, 0, 0, W * 0.9, L * 0.75));
@@ -968,8 +1197,11 @@
       d.rotation = d.mesh.rotation.clone();
     }
     mergeStatic(body, new Set([lower, ...detachable.map((d) => d.mesh), ...beams]));
+    // fiammate e nitro dagli scarichi (dopo la fusione: restano separate)
+    const flames = opts.driverVariety ? null : exhaustFlames(body, exhaustPts);
+    const antennaState = antennaPivot ? { pivot: antennaPivot, ax: 0, vx: 0, az: 0, vz: 0 } : null;
 
-    return { root, tilt, body, wheels, wipers, driver, lights, paint, plateMat, lower, lowerOriginal, model, detachable, shadow, emergency, contact, sheen, brakeGlow, beams };
+    return { root, tilt, body, wheels, wipers, driver, lights, paint, plateMat, lower, lowerOriginal, model, detachable, shadow, emergency, contact, sheen, brakeGlow, beams, exhaustPts, flames, discs, antenna: antennaState };
   }
 
   // Moto: telaio, serbatoio, sella, due ruote, manubrio e chi guida.
@@ -1151,8 +1383,12 @@
     );
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.02;
+    shadow.userData.size = [0.9, b.L * 1.15, 1.3];
     root.add(shadow);
     mergeStatic(body, new Set([tank]));
+    // bocca della marmitta (in fondo al tubo inclinato)
+    const exhaustPts = [[0.18, 0.41, -0.9]];
+    const flames = opts && opts.driverVariety ? null : exhaustFlames(body, exhaustPts);
     const contact = [addContact(root, 0, half, b.wheelW * 1.8, r * 1.4), addContact(root, 0, -half, b.wheelW * 1.8, r * 1.4)];
     const brakeGlow = brakeGlowMesh(1.0, 2.2);
     brakeGlow.position.set(0, 0.03, -b.L / 2 - 0.9);
@@ -1160,7 +1396,7 @@
 
     return {
       root, tilt, body, wheels, wipers: [], driver, lights, paint, plateMat,
-      lower: tank, lowerOriginal: tankGeo.attributes.position.array.slice(), model, detachable: [], shadow, bike: true, contact, brakeGlow, beams: [],
+      lower: tank, lowerOriginal: tankGeo.attributes.position.array.slice(), model, detachable: [], shadow, bike: true, contact, brakeGlow, beams: [], exhaustPts, flames,
     };
   }
 
@@ -1263,6 +1499,240 @@
     const loose = []; // pezzi staccati a terra
     let wiperT = 0;
     let lastDirt = -1;
+    // riflesso del cielo (ricalcolato ogni mezzo secondo)
+    const skyColor = new THREE.Color(0xdce9ff);
+    let skyOp = 0.22;
+    let skyAge = 1;
+    let skyCar = null;
+    // scarico: scoppiettii (stessa regola di audio.js), avviamento, fumo
+    const fx = { prevGas: 0, popsLeft: 0, popTimer: 0, flameT: 0, prevOn: null, startT: 0, acc: 0, coldAge: 9, cold: 0 };
+    let trailer = null; // mesh del rimorchio (se la fisica lo espone)
+
+    // Effetti 1.1 dell'auto di chi gioca: ombra che segue il sole, antenna
+    // che oscilla, dischi roventi, fumo e fiammate dallo scarico, nitro,
+    // rimorchio. Legge la fisica da state.phys (l'oggetto auto del gioco) e
+    // l'acceleratore da state.gas; senza, fa solo quello che può.
+    function updateExtras(c, dt, now) {
+      const ph = state.phys || null;
+      const upright = Math.abs(state.tilt) < (c.bike ? 0.9 : 0.3);
+      const shown = pose.visible && c.root.visible;
+      const head = carPose.headingRad;
+      const ch = Math.cos(head);
+      const sh = Math.sin(head);
+      const w = window.World && window.World.current;
+
+      // --- Ombra: si allunga dalla parte opposta al sole, più lunga col
+      // sole basso; all'ombra dei palazzi, sotto le nuvole, di notte e in
+      // galleria resta sotto l'auto, morbida ---
+      const shd = c.shadow;
+      if (shd && shd.userData.size) {
+        const [bw, bl, H] = shd.userData.size;
+        const sd = state.sunDir;
+        const hh = Math.hypot(sd[0], sd[2]) || 1;
+        let el = w && typeof w.sunElevation === "number" && isFinite(w.sunElevation) ? w.sunElevation : Math.atan2(sd[1], hh);
+        let k = el > 0.05 ? Math.min(1, (el - 0.05) / 0.1) : 0;
+        if (state.night) k = 0;
+        k *= Math.max(0, Math.min(1, state.shade));
+        if (w && typeof w.cloudShade === "number") k *= 1 - 0.7 * Math.max(0, Math.min(1, w.cloudShade));
+        const target = k * Math.min(4, (H * 0.9) / Math.tan(Math.max(0.12, el)));
+        shd.userData.len = (shd.userData.len || 0) + (target - (shd.userData.len || 0)) * Math.min(1, 3 * dt);
+        const len = shd.userData.len;
+        const dE = -sd[0] / hh;
+        const dN = -sd[2] / hh;
+        const lx = dE * ch - dN * sh;
+        const lz = dE * sh + dN * ch;
+        shd.position.set(lx * len * 0.5, 0.02, lz * len * 0.5);
+        shd.scale.set(1 + (Math.abs(lx) * len) / bw, 1 + (Math.abs(lz) * len) / bl, 1);
+        shd.material.opacity = 0.85 + 0.15 * k;
+      }
+
+      // --- Antenna: molla smorzata spinta da frenate, accelerazioni e
+      // curve; in velocità si piega un poco all'indietro ---
+      const an = c.antenna;
+      if (an) {
+        let ax;
+        let ay;
+        let spd;
+        if (ph) {
+          ax = ph.ax || 0;
+          ay = ph.ay || 0;
+          spd = Math.abs(ph.u || 0);
+        } else {
+          ax = -state.pitch / 0.0098;
+          ay = state.roll / 0.0084;
+          spd = 0;
+        }
+        const tx = Math.max(-0.35, Math.min(0.35, -ax * 0.025)) - Math.min(0.35, spd * spd * 0.00025);
+        const tz = Math.max(-0.35, Math.min(0.35, ay * 0.022));
+        const K = 140;
+        const D = 3.2;
+        an.vx += (K * (tx - an.ax) - D * an.vx) * dt;
+        an.ax += an.vx * dt;
+        an.vz += (K * (tz - an.az) - D * an.vz) * dt;
+        an.az += an.vz * dt;
+        // scossoni della cassa sui dossi
+        if (ph && ph.heaveVel) an.vx += ph.heaveVel * 1.5 * dt;
+        if (!isFinite(an.ax) || !isFinite(an.vx) || !isFinite(an.az) || !isFinite(an.vz)) an.ax = an.vx = an.az = an.vz = 0;
+        an.pivot.rotation.x = -0.35 + an.ax;
+        an.pivot.rotation.z = an.az;
+      }
+
+      // --- Dischi dei freni: si scaldano con brakeTemp della fisica e si
+      // raffreddano piano (il colore va dal rosso scuro all'arancio) ---
+      const ds = c.discs;
+      if (ds) {
+        const bt = ph && typeof ph.brakeTemp === "number" && isFinite(ph.brakeTemp) ? ph.brakeTemp : 0;
+        ds.heat = (ds.heat || 0) + (bt - (ds.heat || 0)) * Math.min(1, (bt > (ds.heat || 0) ? 2 : 0.6) * dt);
+        const g = Math.max(0, Math.min(1, (ds.heat - 0.08) / 0.32));
+        const on = g > 0.01 && shown && upright;
+        for (const r of ds.rings) r.visible = on;
+        if (on) {
+          ds.front.opacity = g * 0.85;
+          ds.rear.opacity = g * 0.5;
+          ds.front.color.setRGB(1, 0.12 + 0.3 * g, 0.03 * g);
+          ds.rear.color.setRGB(1, 0.1 + 0.2 * g, 0.02 * g);
+        }
+      }
+
+      // --- Scarico ---
+      const pts = c.exhaustPts;
+      const engineOn = !!ph && ph.engineOn !== false && ph.rpm !== 0;
+      if (ph && fx.prevOn !== true && engineOn) fx.startT = 1.6; // avviamento
+      if (ph) fx.prevOn = engineOn;
+      const gas = typeof state.gas === "number" ? Math.abs(state.gas) : ph ? Math.abs(ph.throttleEff || 0) : 0;
+      // fiammata: stessa condizione degli scoppiettii in audio.js (via il
+      // gas di colpo da alti giri), un lampo corto per ogni scoppio
+      if (engineOn && fx.prevGas > 0.6 && gas < 0.1 && ph.rpm > 5200 && Math.random() < 0.35) {
+        fx.popsLeft = 1 + Math.floor(Math.random() * 2);
+        fx.popTimer = 0.05;
+      }
+      fx.prevGas = gas;
+      if (fx.popsLeft > 0) {
+        fx.popTimer -= dt;
+        if (fx.popTimer <= 0) {
+          fx.flameT = 0.07 + Math.random() * 0.04;
+          fx.popsLeft -= 1;
+          fx.popTimer = 0.06 + Math.random() * 0.12;
+        }
+      }
+      fx.flameT = Math.max(0, fx.flameT - dt);
+      const nitro = engineOn && !!(ph.nitro && ph.nitro.active);
+      if (c.flames) {
+        for (const f of c.flames) {
+          const lit = shown && upright && (nitro || fx.flameT > 0);
+          f.g.visible = lit;
+          if (!lit) continue;
+          if (f.nitro !== nitro) {
+            f.nitro = nitro;
+            f.outer.material = flameMaterial(nitro ? NITRO_OUT : FLAME_OUT);
+            f.inner.material = flameMaterial(nitro ? NITRO_IN : FLAME_IN);
+          }
+          const len = nitro ? 0.55 + 0.3 * Math.random() : 0.2 + 0.18 * Math.random();
+          const rad = nitro ? 0.05 + 0.015 * Math.random() : 0.04 + 0.02 * Math.random();
+          f.outer.scale.set(rad, rad, len);
+          f.inner.scale.set(rad * 0.55, rad * 0.55, len * 0.6);
+        }
+      }
+      // fumo: all'avvio, in accelerazione forte (più scuro col diesel),
+      // vapore bianco col freddo o a motore freddo, quasi fermi
+      const eff = layer.effects;
+      if (eff && eff.exhaust && pts && pts.length && engineOn && shown && upright) {
+        fx.coldAge += dt;
+        if (fx.coldAge > 1) {
+          fx.coldAge = 0;
+          fx.cold = coldNow();
+        }
+        const spd = Math.abs(ph.u || 0);
+        const engCold = typeof ph.engineTemp === "number" ? Math.max(0, 1 - ph.engineTemp / 0.35) : 0;
+        const coldK = Math.max(fx.cold, engCold * 0.6);
+        const diesel = (ph.throttleLag || 0) > 0.15;
+        let rate = 0;
+        let amount = 0;
+        let color = 0xeeeeee;
+        if (fx.startT > 0) {
+          fx.startT -= dt;
+          rate = 3 + 12 * Math.max(0, fx.startT / 1.6);
+          amount = 0.45;
+          color = diesel ? 0x8a8a8a : 0xd4d4d4;
+        }
+        if (gas > 0.8 && spd < 22 && (ph.ax || 0) > 1.5) {
+          const r2 = diesel ? 14 : 7;
+          if (r2 > rate) {
+            rate = r2;
+            amount = diesel ? 0.5 : 0.3;
+            color = diesel ? 0x5c5c5c : 0xa6a6a6;
+          }
+        }
+        if (coldK > 0.05 && spd < 16) {
+          const r3 = 2 + 6 * coldK;
+          if (r3 > rate) {
+            rate = r3;
+            amount = 0.15 + 0.3 * coldK;
+            color = 0xf0f0f0;
+          }
+        }
+        fx.acc = Math.min(4, fx.acc + rate * dt);
+        while (fx.acc >= 1) {
+          fx.acc -= 1;
+          const p = pts[Math.floor(Math.random() * pts.length)];
+          const ex = carPose.x + p[0] * ch + p[2] * sh;
+          const ey = carPose.y - p[0] * sh + p[2] * ch;
+          eff.exhaust(ex, ey, amount, -sh * 1.5, -ch * 1.5, Math.max(0.15, p[1]), color);
+        }
+      } else {
+        fx.acc = 0;
+        if (fx.startT > 0) fx.startT -= dt;
+      }
+
+      // --- Rimorchio (car.trailer della fisica: centro, direzione come
+      // l'auto, misure in metri) ---
+      const tr = ph && ph.trailer;
+      if (tr && tr.attached && isFinite(tr.x) && isFinite(tr.y) && isFinite(tr.theta) && layer.scene) {
+        const len = Math.max(1.2, Math.min(8, tr.length || 3));
+        const wid = Math.max(0.8, Math.min(2.5, tr.width || 1.6));
+        if (!trailer || trailer.len !== len || trailer.wid !== wid) {
+          if (trailer) layer.scene.remove(trailer.root);
+          trailer = buildTrailerMesh(len, wid);
+          trailer.px = tr.x;
+          trailer.py = tr.y;
+          trailer.bar.rotation.order = "YXZ";
+          layer.scene.add(trailer.root);
+        }
+        const T = trailer;
+        const ct = Math.cos(tr.theta);
+        const st = Math.sin(tr.theta);
+        T.root.visible = true;
+        T.root.position.set(tr.x - pose.x, 0, tr.y - pose.y);
+        T.root.rotation.set(0, tr.theta, 0);
+        // ruote: girano con la strada fatta lungo il rimorchio
+        const mv = (tr.x - T.px) * st + (tr.y - T.py) * ct;
+        T.px = tr.x;
+        T.py = tr.y;
+        if (Math.abs(mv) < 5) for (const wh of T.wheels) wh.rotation.x += mv / 0.29;
+        // timone dal muso del rimorchio al gancio dietro l'auto
+        const back = (c.model.body.L || 4) / 2 + 0.1;
+        const hx = carPose.x - sh * back - tr.x;
+        const hy = carPose.y - ch * back - tr.y;
+        const lx = hx * ct - hy * st;
+        const lz = hx * st + hy * ct;
+        const y0 = T.bedY - 0.08;
+        const vx = lx;
+        const vy = 0.42 - y0;
+        const vz = lz - len / 2;
+        const d = Math.hypot(vx, vy, vz);
+        if (d > 0.05 && d < 4) {
+          T.bar.visible = true;
+          T.bar.position.set(vx / 2, y0 + vy / 2, len / 2 + vz / 2);
+          T.bar.scale.z = d;
+          T.bar.rotation.set(-Math.atan2(vy, Math.hypot(vx, vz)), Math.atan2(vx, vz), 0);
+        } else {
+          T.bar.visible = false;
+        }
+        T.tail.emissiveIntensity = state.brake ? 2.2 : state.night ? 0.9 : 0.4;
+      } else if (trailer) {
+        trailer.root.visible = false;
+      }
+    }
 
     const layer = {
       id: "car-3d",
@@ -1390,8 +1860,20 @@
         const upright = Math.abs(state.tilt) < (c.bike ? 0.9 : 0.3);
         if (c.beams) for (const bm of c.beams) bm.visible = state.night && upright;
         if (c.brakeGlow) c.brakeGlow.visible = state.night && state.brake && upright;
-        // riflesso del cielo: col buio quasi sparisce, lo sporco lo spegne
-        if (c.sheen) c.sheen.opacity = (state.night ? 0.05 : 0.22) * (1 - 0.8 * state.dirt);
+        // riflesso del cielo: colore e forza secondo l'ora (alba, giorno,
+        // tramonto, notte), le nuvole e la galleria; lo sporco lo spegne.
+        // La vernice prende un filo del colore del cielo nel lucido.
+        skyAge += dt;
+        if (skyAge > 0.5 || c !== skyCar) {
+          skyAge = 0;
+          skyCar = c;
+          skyOp = skyLook(skyColor, state.night);
+          if (c.sheen) c.sheen.color.copy(skyColor);
+          const fin = c.paint.userData.finish;
+          if (fin && c.paint.specular) c.paint.specular.setHex(fin.specular).lerp(skyColor, 0.45).multiplyScalar(0.4 + 2.6 * skyOp);
+        }
+        if (c.sheen) c.sheen.opacity = skyOp * (1 - 0.8 * state.dirt);
+        updateExtras(c, dt, now);
         // ombre a contatto: solo con le ruote a terra
         if (c.contact) {
           const grounded = Math.abs(state.tilt) < (c.bike ? 0.9 : 0.12);

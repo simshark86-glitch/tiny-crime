@@ -1,11 +1,19 @@
 // Suoni del gioco generati al volo con Web Audio: nessun file audio da
 // scaricare. Gruppi con volume proprio (Opzioni):
-//   - motore: 4 cilindri; marcia e giri arrivano dalla fisica (CarPhysics),
-//     scoppiettii in rilascio, motorino d'avviamento;
+//   - motore: quattro cilindri, sei in linea, V8 o elettrico (Opzioni);
+//     marcia e giri arrivano dalla fisica (CarPhysics), scoppiettii in
+//     rilascio, motorino d'avviamento, fischio morbido del turbo e sbuffo
+//     della valvola, scatto della leva del freno a mano;
 //   - gomme: sgommata, pattinamento, ABS, rotolamento su asfalto o pavé;
 //   - effetti: urti, strisciate contro i muri, clacson, vento, sirene e
 //     clacson delle altre auto (voci posizionate nello spazio);
-//   - città: brusio del traffico lontano e clacson in lontananza.
+//   - città: brusio del traffico lontano, campane lontane e voci di
+//     passanti (rari e bassi);
+//   - radio: musica generata qui (nessun brano registrato), poche stazioni;
+//     esce senza filtro abitacolo, a volume basso.
+// Gli urti e le strisciate si sentono dal lato in cui avvengono.
+// window.UiSound: clic leggeri dell'interfaccia (contesto audio a parte,
+// così suonano anche col gioco in pausa).
 // In prima persona tutto passa da un filtro "abitacolo"; tra i palazzi
 // stretti cresce l'eco.
 // Il browser accende l'audio solo dopo un gesto: si parte al primo tasto.
@@ -14,6 +22,100 @@
   "use strict";
 
   const SPEED_OF_SOUND = 343; // m/s, per l'effetto Doppler delle sirene
+
+  // Tipi di motore: scoppi per giro (mult), sotto-tono (subDiv, sub), parte
+  // alta (high), leggera stonatura (detune), timbro (bright).
+  const ENGINES = {
+    "4cil": { mult: 2, subDiv: 2, sub: 0.45, high: 1, detune: 1.006, bright: 0 },
+    "6cil": { mult: 3, subDiv: 3, sub: 0.3, high: 1.25, detune: 1.004, bright: 150 },
+    v8: { mult: 4, subDiv: 4, sub: 0.7, high: 0.8, detune: 1.015, bright: -60 },
+    elettrico: { electric: true },
+  };
+  // "auto": motore di serie di ogni mezzo (tutti quattro cilindri, come prima)
+  const ENGINE_FOR_MODEL = {};
+
+  // --- Radio: musica generata, nessun brano protetto --------------------------
+  // Accordi in semitoni dalla tonica (root, numero MIDI); bass = tonica di ogni
+  // accordo; scale = note della melodia.
+  const RADIO_STATIONS = [
+    {
+      id: "lounge", name: "Radio Lounge", bpm: 84, root: 50,
+      chords: [[0, 3, 7, 10], [5, 9, 12, 15], [-2, 2, 5, 9], [7, 10, 14, 17]], bass: [0, 5, -2, 7], scale: [0, 3, 5, 7, 10],
+    },
+    {
+      id: "notte", name: "Radio Notte", bpm: 96, root: 45,
+      chords: [[0, 3, 7], [-4, 0, 3], [3, 7, 10], [-2, 2, 5]], bass: [0, -4, 3, -2], scale: [0, 3, 5, 7, 10],
+    },
+    {
+      id: "calma", name: "Radio Calma", bpm: 66, root: 48,
+      chords: [[0, 4, 7, 11], [-3, 0, 4, 7], [5, 9, 12, 16], [7, 11, 14, 16]], bass: [0, -3, 5, 7], scale: [0, 2, 4, 7, 9],
+    },
+  ];
+
+  // generatore pseudo-casuale ripetibile (stesso seme, stessa musica)
+  function rng(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function midiHz(n) {
+    return 440 * Math.pow(2, (n - 69) / 12);
+  }
+
+  // Note di una battuta (4 tempi): [{ t, d (tempi), n (MIDI), v 0..1, i (strumento) }].
+  // Funzione pura: stessa stazione, battuta e seme danno le stesse note.
+  function radioBar(stIdx, bar, seed) {
+    const st = RADIO_STATIONS[stIdx];
+    if (!st) return [];
+    const r = rng((seed * 7919 + bar * 104729 + stIdx * 15485863) >>> 0);
+    const phrase = Math.floor(bar / 8);
+    const pr = rng((seed * 31 + phrase * 977 + stIdx) >>> 0);
+    // ogni 8 battute a volte si scambiano gli accordi 2 e 3
+    const order = pr() < 0.4 ? [0, 2, 1, 3] : [0, 1, 2, 3];
+    const ci = order[bar % 4];
+    const chord = st.chords[ci];
+    const root = st.root;
+    const bass = root + st.bass[ci] - 12;
+    const ev = [];
+    const melody = (prob, oct, inst, v) => {
+      let deg = Math.floor(r() * st.scale.length);
+      for (let k = 0; k < 8; k++) {
+        if (r() > prob) continue;
+        deg = Math.max(0, Math.min(st.scale.length * 2 - 1, deg + Math.floor(r() * 5) - 2));
+        const n = root + oct + st.scale[deg % st.scale.length] + 12 * Math.floor(deg / st.scale.length);
+        ev.push({ t: k * 0.5, d: r() < 0.5 ? 0.5 : 1, n, v, i: inst });
+      }
+    };
+    if (st.id === "lounge") {
+      for (const c of chord) ev.push({ t: 0, d: 1.5, n: root + 12 + c, v: 0.45, i: "keys" });
+      if (r() < 0.7) for (const c of chord) ev.push({ t: 2.5, d: 1, n: root + 12 + c, v: 0.3, i: "keys" });
+      ev.push({ t: 0, d: 1.8, n: bass, v: 0.8, i: "bass" });
+      ev.push({ t: 2, d: 1.4, n: r() < 0.5 ? bass + 7 : bass, v: 0.65, i: "bass" });
+      if (r() < 0.4) ev.push({ t: 3.5, d: 0.5, n: bass + (r() < 0.5 ? -1 : 2), v: 0.5, i: "bass" });
+      ev.push({ t: 1, d: 0.25, n: 0, v: 0.5, i: "brush" }, { t: 3, d: 0.25, n: 0, v: 0.5, i: "brush" });
+      melody(0.3, 12, "keys", 0.3);
+    } else if (st.id === "notte") {
+      ev.push(...chord.map((c) => ({ t: 0, d: 4, n: root + 12 + c, v: 0.35, i: "pad" })));
+      const up = bar % 2 === 0;
+      for (let k = 0; k < 8; k++) {
+        const j = up ? k % chord.length : (chord.length - 1 - (k % chord.length));
+        ev.push({ t: k * 0.5, d: 0.45, n: root + 24 + chord[j], v: 0.28, i: "pluck" });
+      }
+      for (let k = 0; k < 4; k++) ev.push({ t: k, d: 0.8, n: bass, v: 0.55, i: "bass" });
+      ev.push({ t: 0, d: 0.3, n: 0, v: 0.6, i: "kick" }, { t: 2, d: 0.3, n: 0, v: 0.5, i: "kick" });
+    } else {
+      ev.push({ t: 0, d: 4, n: bass + 12, v: 0.45, i: "piano" });
+      for (let k = 0; k < 4; k++) ev.push({ t: k, d: 2, n: root + 12 + chord[k % chord.length], v: 0.32, i: "piano" });
+      melody(0.25, 12, "piano", 0.28);
+    }
+    return ev;
+  }
 
   function clamp(x, a, b) {
     return Math.max(a, Math.min(b, x));
@@ -94,6 +196,24 @@
       this.profile = { pitch: 1, bright: 0, horn: [415, 494] };
       this.wetLevel = 0;
       this.windLevel = 0;
+      this.modelId = "utilitaria";
+      this.engineType = "auto"; // scelta nelle Opzioni
+      this.turboOn = true;
+      this.boost = 0; // pressione del turbo stimata 0..1
+      this.prevHand = false;
+      this.hbCooldown = 0;
+      this.bellTimer = 90 + Math.random() * 120; // campane lontane, rare
+      this.voiceTimer = 10; // voci di passanti
+      this.pedLevel = 0.5;
+      this.radioStation = 0; // 0 = spenta
+      this.radioMuted = false;
+      this.radio = null; // stazione che suona: { idx, bar, next, seed, out }
+    }
+
+    // tipo di motore effettivo: scelta delle Opzioni o quello del mezzo
+    engineKind() {
+      const k = this.engineType && this.engineType !== "auto" ? this.engineType : ENGINE_FOR_MODEL[this.modelId] || "4cil";
+      return ENGINES[k] ? k : "4cil";
     }
 
     // Suono del mezzo: moto più acuta, furgone e 4x4 più cupi, sportiva piena.
@@ -106,6 +226,7 @@
         moto: { pitch: 1.3, bright: 380, horn: [587, 698] },
       };
       this.profile = P[modelId] || P.utilitaria;
+      this.modelId = modelId;
       if (this.hornOscs) this.hornOscs.forEach((o, i) => o.frequency.setValueAtTime(this.profile.horn[i], this.ctx.currentTime));
     }
 
@@ -170,6 +291,14 @@
       this.noise = makeNoiseBuffer(ctx, 3, false);
       this.brown = makeNoiseBuffer(ctx, 3, true);
 
+      // radio: fuori dal filtro abitacolo e dall'eco; da fuori si sente ovattata
+      this.radioTone = ctx.createBiquadFilter();
+      this.radioTone.type = "lowpass";
+      this.radioTone.frequency.value = 1800;
+      this.radioOut = ctx.createGain();
+      this.radioOut.gain.value = 0;
+      this.radioOut.connect(this.radioTone).connect(this.master);
+
       this.buildEngine();
       this.buildTires();
       this.buildEffects();
@@ -196,6 +325,7 @@
       g1.gain.value = 0.55;
       const g2 = ctx.createGain();
       g2.gain.value = 0.45;
+      this.engSubGain = g2;
       this.engHighGain = ctx.createGain();
       this.engHighGain.gain.value = 0.3;
       this.engShaper = ctx.createWaveShaper();
@@ -222,6 +352,33 @@
       this.engOsc1.start();
       this.engOsc2.start();
       this.engOsc3.start();
+
+      // Elettrico: due sinusoidi morbide che salgono con la velocità
+      this.elecOsc = ctx.createOscillator();
+      this.elecOsc.type = "sine";
+      this.elecOsc2 = ctx.createOscillator();
+      this.elecOsc2.type = "sine";
+      const e2 = ctx.createGain();
+      e2.gain.value = 0.3;
+      this.elecGain = ctx.createGain();
+      this.elecGain.gain.value = 0;
+      this.elecOsc.connect(this.elecGain);
+      this.elecOsc2.connect(e2).connect(this.elecGain);
+      this.elecGain.connect(this.bus.engine);
+      this.elecOsc.start();
+      this.elecOsc2.start();
+
+      // Turbo: fischio morbido (sinusoide filtrata), sale con la pressione
+      this.turboOsc = ctx.createOscillator();
+      this.turboOsc.type = "sine";
+      this.turboOsc.frequency.value = 700;
+      const tf = ctx.createBiquadFilter();
+      tf.type = "lowpass";
+      tf.frequency.value = 2200;
+      this.turboGain = ctx.createGain();
+      this.turboGain.gain.value = 0;
+      this.turboOsc.connect(tf).connect(this.turboGain).connect(this.bus.engine);
+      this.turboOsc.start();
     }
 
     buildTires() {
@@ -298,7 +455,8 @@
       this.scrapeFilter.Q.value = 1.5;
       this.scrapeGain = ctx.createGain();
       this.scrapeGain.gain.value = 0;
-      scr.connect(this.scrapeFilter).connect(this.scrapeGain).connect(this.bus.effects);
+      this.scrapePan = ctx.createStereoPanner(); // dal lato del muro
+      scr.connect(this.scrapeFilter).connect(this.scrapeGain).connect(this.scrapePan).connect(this.bus.effects);
 
       // Clacson: due note quadre filtrate
       this.hornGain = ctx.createGain();
@@ -403,12 +561,169 @@
     }
 
     applyVolumes() {
+      const v = this.volumes;
+      if (v.engineType !== undefined) this.engineType = v.engineType;
+      if (v.turbo !== undefined) this.turboOn = !!v.turbo;
       if (!this.started) return;
       const t = this.ctx.currentTime;
-      this.master.gain.setTargetAtTime(0.5 * this.volumes.master, t, 0.05);
+      this.master.gain.setTargetAtTime(0.5 * v.master, t, 0.05);
       for (const name of Object.keys(this.bus)) {
-        this.bus[name].gain.setTargetAtTime(this.volumes[name], t, 0.05);
+        this.bus[name].gain.setTargetAtTime(v[name], t, 0.05);
       }
+      this.radioOut.gain.setTargetAtTime(this.radioMuted ? 0 : 0.7 * (v.radio === undefined ? 0.35 : v.radio), t, 0.1);
+      if (v.radioStation !== undefined) this.setRadioStation(Number(v.radioStation) || 0);
+    }
+
+    // --- Radio ---
+    // Stazione 0 = spenta, 1..N. Cambiare stazione sfuma quella di prima.
+    setRadioStation(n) {
+      n = Math.max(0, Math.min(RADIO_STATIONS.length, Math.round(n) || 0));
+      this.radioStation = n;
+      this.volumes.radioStation = n;
+      if (!this.started) return;
+      const cur = this.radio;
+      if (cur && cur.idx === n - 1) return;
+      const t = this.ctx.currentTime;
+      if (cur) {
+        cur.out.gain.setTargetAtTime(0, t, 0.08);
+        const old = cur.out;
+        setTimeout(() => old.disconnect(), 800);
+        this.radio = null;
+      }
+      if (n === 0) return;
+      const out = this.ctx.createGain();
+      out.gain.value = 0;
+      out.gain.setTargetAtTime(1, t + 0.05, 0.15);
+      out.connect(this.radioOut);
+      this.radio = { idx: n - 1, bar: 0, next: t + 0.15, seed: Math.floor(Math.random() * 1e6), out };
+    }
+
+    // Stazione dopo (l'ultima porta a "spenta"). Restituisce il nome da mostrare.
+    radioNext() {
+      const n = (this.radioStation + 1) % (RADIO_STATIONS.length + 1);
+      this.setRadioStation(n);
+      const GS = window.GameSettings;
+      if (GS) {
+        GS.settings.audio.radioStation = n;
+        GS.save();
+      }
+      return n === 0 ? "Radio spenta" : RADIO_STATIONS[n - 1].name;
+    }
+
+    // A piedi lontano dall'auto, la radio tace.
+    setRadioMuted(m) {
+      if (this.radioMuted === !!m) return;
+      this.radioMuted = !!m;
+      this.applyVolumes();
+    }
+
+    // Programma le battute della radio fino a poco più avanti dell'ora attuale.
+    updateRadio() {
+      const R = this.radio;
+      if (!R) return;
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const st = RADIO_STATIONS[R.idx];
+      const beat = 60 / st.bpm;
+      if (R.next < now - 0.5) R.next = now + 0.05; // rimasti indietro (pausa lunga)
+      this.radioTone.frequency.setTargetAtTime(this.interior ? 6000 : 1800, now, 0.2);
+      while (R.next < now + 0.3) {
+        for (const e of radioBar(R.idx, R.bar, R.seed)) this.radioNote(e, R.next + e.t * beat, e.d * beat, R.out);
+        R.next += 4 * beat;
+        R.bar += 1;
+      }
+    }
+
+    radioNote(e, t, dur, out) {
+      const ctx = this.ctx;
+      const g = ctx.createGain();
+      const peak = 0.11 * e.v;
+      g.gain.setValueAtTime(0, t);
+      g.connect(out);
+      const end = (x) => x.stop(t + dur + 1.6);
+      if (e.i === "brush") {
+        // spazzola: soffio corto e basso
+        const n = ctx.createBufferSource();
+        n.buffer = this.noise;
+        const f = ctx.createBiquadFilter();
+        f.type = "lowpass";
+        f.frequency.value = 1500;
+        g.gain.linearRampToValueAtTime(peak * 0.35, t + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
+        n.connect(f).connect(g);
+        n.start(t, Math.random() * 2);
+        n.stop(t + 0.2);
+        return;
+      }
+      if (e.i === "kick") {
+        const o = ctx.createOscillator();
+        o.type = "sine";
+        o.frequency.setValueAtTime(110, t);
+        o.frequency.exponentialRampToValueAtTime(45, t + 0.12);
+        g.gain.linearRampToValueAtTime(peak * 1.4, t + 0.005);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.28);
+        o.connect(g);
+        o.start(t);
+        o.stop(t + 0.32);
+        return;
+      }
+      const hz = midiHz(e.n);
+      if (e.i === "pad") {
+        const f = ctx.createBiquadFilter();
+        f.type = "lowpass";
+        f.frequency.value = 900;
+        for (const det of [-6, 6]) {
+          const o = ctx.createOscillator();
+          o.type = "sawtooth";
+          o.frequency.value = hz;
+          o.detune.value = det;
+          o.connect(f);
+          o.start(t);
+          end(o);
+        }
+        f.connect(g);
+        g.gain.linearRampToValueAtTime(peak * 0.5, t + 0.5);
+        g.gain.setValueAtTime(peak * 0.5, t + Math.max(0.5, dur - 0.2));
+        g.gain.linearRampToValueAtTime(0, t + dur + 0.6);
+        return;
+      }
+      if (e.i === "bass") {
+        const o = ctx.createOscillator();
+        o.type = "triangle";
+        o.frequency.value = hz;
+        const f = ctx.createBiquadFilter();
+        f.type = "lowpass";
+        f.frequency.value = 420;
+        o.connect(f).connect(g);
+        g.gain.linearRampToValueAtTime(peak * 1.3, t + 0.012);
+        g.gain.setTargetAtTime(peak * 0.7, t + 0.05, 0.2);
+        g.gain.setTargetAtTime(0, t + dur, 0.06);
+        o.start(t);
+        end(o);
+        return;
+      }
+      // keys, pluck, piano: corpo sinusoidale/triangolare con una armonica morbida
+      const o = ctx.createOscillator();
+      o.type = e.i === "keys" ? "sine" : "triangle";
+      o.frequency.value = hz;
+      const o2 = ctx.createOscillator();
+      o2.type = "sine";
+      o2.frequency.value = hz * 2;
+      const g2 = ctx.createGain();
+      g2.gain.value = e.i === "keys" ? 0.25 : 0.12;
+      const f = ctx.createBiquadFilter();
+      f.type = "lowpass";
+      f.frequency.value = e.i === "pluck" ? 1800 : 2600;
+      o.connect(f);
+      o2.connect(g2).connect(f);
+      f.connect(g);
+      const decay = e.i === "pluck" ? 0.35 : e.i === "piano" ? 1.6 : 1.1;
+      g.gain.linearRampToValueAtTime(peak, t + 0.008);
+      g.gain.setTargetAtTime(0, t + 0.01, decay / 3);
+      o.start(t);
+      o2.start(t);
+      end(o);
+      end(o2);
     }
 
     setInterior(interior) {
@@ -431,10 +746,27 @@
     }
 
     // Motorino d'avviamento, poi il motore prende giri (all'inizio e dopo R).
+    // Elettrico: solo due note dolci di "pronto".
     playStarter() {
       if (!this.started) return;
       const ctx = this.ctx;
       const t = ctx.currentTime;
+      if (this.engineKind() === "elettrico") {
+        this.startTimer = 0;
+        [[392, 0], [587, 0.12]].forEach(([fr, st]) => {
+          const o = ctx.createOscillator();
+          o.type = "sine";
+          o.frequency.value = fr;
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0, t + st);
+          g.gain.linearRampToValueAtTime(0.04, t + st + 0.02);
+          g.gain.exponentialRampToValueAtTime(0.0005, t + st + 0.5);
+          o.connect(g).connect(this.bus.engine);
+          o.start(t + st);
+          o.stop(t + st + 0.55);
+        });
+        return;
+      }
       this.startTimer = 1.1;
       const o = ctx.createOscillator();
       o.type = "triangle";
@@ -463,10 +795,14 @@
     }
 
     // Urto: colpo sordo più lamiera, forte quanto la velocità d'impatto.
-    playImpact(speed) {
+    // pan -1..1: lato dell'urto (sinistra / destra).
+    playImpact(speed, pan) {
       const ctx = this.ctx;
       const t = ctx.currentTime;
       const k = clamp(speed / 12, 0.08, 1);
+      const side = ctx.createStereoPanner();
+      side.pan.value = clamp(pan || 0, -0.85, 0.85);
+      side.connect(this.bus.effects);
       const thud = ctx.createOscillator();
       thud.type = "sine";
       thud.frequency.setValueAtTime(90, t);
@@ -474,7 +810,7 @@
       const tg = ctx.createGain();
       tg.gain.setValueAtTime(0.6 * k, t);
       tg.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
-      thud.connect(tg).connect(this.bus.effects);
+      thud.connect(tg).connect(side);
       thud.start(t);
       thud.stop(t + 0.4);
 
@@ -487,7 +823,7 @@
       const ng = ctx.createGain();
       ng.gain.setValueAtTime(0.3 * k, t);
       ng.gain.exponentialRampToValueAtTime(0.001, t + 0.15 + 0.4 * k);
-      n.connect(nf).connect(ng).connect(this.bus.effects);
+      n.connect(nf).connect(ng).connect(side);
       n.start(t, Math.random() * 2);
       n.stop(t + 0.7);
 
@@ -502,7 +838,7 @@
           g.gain.setValueAtTime(0.0001, t);
           g.gain.setValueAtTime(0.025, st);
           g.gain.exponentialRampToValueAtTime(0.0001, st + 0.12);
-          o.connect(g).connect(this.bus.effects);
+          o.connect(g).connect(side);
           o.start(t);
           o.stop(st + 0.15);
         }
@@ -705,6 +1041,162 @@
       n.stop(t + 0.09);
     }
 
+    // Sbuffo della valvola del turbo quando si toglie il gas: soffio breve e basso.
+    playBlowOff(k) {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      const n = ctx.createBufferSource();
+      n.buffer = this.noise;
+      const f = ctx.createBiquadFilter();
+      f.type = "bandpass";
+      f.frequency.setValueAtTime(1500, t);
+      f.frequency.exponentialRampToValueAtTime(700, t + 0.3);
+      f.Q.value = 0.8;
+      const g = ctx.createGain();
+      const lv = clamp(0.035 * k, 0, 0.035) * (this.interior ? 0.7 : 1);
+      g.gain.setValueAtTime(0, t);
+      g.gain.linearRampToValueAtTime(lv, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0005, t + 0.35);
+      n.connect(f).connect(g).connect(this.bus.engine);
+      n.start(t, Math.random() * 2);
+      n.stop(t + 0.4);
+    }
+
+    // Leva del freno a mano: tre scatti del cricchetto tirandola, uno solo e
+    // un colpetto basso lasciandola. Sottovoce, più chiaro dall'abitacolo.
+    playHandbrake(pull) {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      const lv = this.interior ? 0.05 : 0.02;
+      const clicks = pull ? 3 : 1;
+      for (let i = 0; i < clicks; i++) {
+        const st = t + i * 0.045;
+        const n = ctx.createBufferSource();
+        n.buffer = this.noise;
+        const f = ctx.createBiquadFilter();
+        f.type = "bandpass";
+        f.frequency.value = 1100 + i * 60;
+        f.Q.value = 3;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(lv, st);
+        g.gain.exponentialRampToValueAtTime(0.0005, st + 0.025);
+        n.connect(f).connect(g).connect(this.bus.effects);
+        n.start(st, Math.random() * 2);
+        n.stop(st + 0.04);
+      }
+      if (!pull) {
+        const o = ctx.createOscillator();
+        o.type = "sine";
+        o.frequency.setValueAtTime(150, t + 0.03);
+        o.frequency.exponentialRampToValueAtTime(90, t + 0.1);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0, t + 0.03);
+        g.gain.linearRampToValueAtTime(lv * 0.8, t + 0.035);
+        g.gain.exponentialRampToValueAtTime(0.0005, t + 0.12);
+        o.connect(g).connect(this.bus.effects);
+        o.start(t + 0.03);
+        o.stop(t + 0.14);
+      }
+    }
+
+    // Campane lontane: pochi rintocchi bassi e ovattati, da un lato.
+    playChurchBells() {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      const base = [196, 220, 247][Math.floor(Math.random() * 3)];
+      const strokes = 3 + Math.floor(Math.random() * 4);
+      const f = ctx.createBiquadFilter();
+      f.type = "lowpass";
+      f.frequency.value = 1300;
+      const pan = ctx.createStereoPanner();
+      pan.pan.value = (Math.random() * 2 - 1) * 0.7;
+      f.connect(pan).connect(this.bus.city);
+      // parziali di una campana (non armoniche), la più bassa dura di più
+      const parts = [[0.5, 0.5, 4], [1, 1, 3], [1.19, 0.45, 2.2], [1.5, 0.3, 1.8], [2, 0.25, 1.4], [2.7, 0.1, 0.9]];
+      for (let i = 0; i < strokes; i++) {
+        const st = t + i * 1.7;
+        const fr = i % 2 ? base * 0.84 : base; // due campane che si alternano
+        for (const [m, a, dec] of parts) {
+          const o = ctx.createOscillator();
+          o.type = "sine";
+          o.frequency.value = fr * m;
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0, st);
+          g.gain.linearRampToValueAtTime(0.011 * a, st + 0.01);
+          g.gain.exponentialRampToValueAtTime(0.00005, st + dec);
+          o.connect(g).connect(f);
+          o.start(st);
+          o.stop(st + dec + 0.05);
+        }
+      }
+    }
+
+    // Voci di passanti: un borbottio lontano (sillabe di vocali filtrate),
+    // senza parole e molto basso.
+    playMurmur() {
+      if (!this.started || !this.enabled || this.paused) return;
+      const ctx = this.ctx;
+      const t = ctx.currentTime;
+      const len = 1.5 + Math.random() * 1.5;
+      const pitch = 110 + Math.random() * 110;
+      const voice = ctx.createOscillator();
+      voice.type = "sawtooth";
+      voice.frequency.setValueAtTime(pitch, t);
+      const vg = ctx.createGain();
+      vg.gain.value = 0.5;
+      const n = ctx.createBufferSource();
+      n.buffer = this.noise;
+      const ng = ctx.createGain();
+      ng.gain.value = 0.3;
+      const f1 = ctx.createBiquadFilter();
+      f1.type = "bandpass";
+      f1.Q.value = 6;
+      const f2 = ctx.createBiquadFilter();
+      f2.type = "bandpass";
+      f2.Q.value = 8;
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0, t);
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 1800;
+      const pan = ctx.createStereoPanner();
+      pan.pan.value = (Math.random() * 2 - 1) * 0.8;
+      voice.connect(vg);
+      n.connect(ng);
+      for (const src of [vg, ng]) {
+        src.connect(f1);
+        src.connect(f2);
+      }
+      f1.connect(env);
+      f2.connect(env);
+      env.connect(lp).connect(pan).connect(this.bus.city);
+      const L = 0.012;
+      let st = t;
+      while (st < t + len) {
+        const syl = 0.09 + Math.random() * 0.12;
+        f1.frequency.setValueAtTime(300 + Math.random() * 500, st);
+        f2.frequency.setValueAtTime(900 + Math.random() * 1300, st);
+        voice.frequency.setTargetAtTime(pitch * (0.9 + Math.random() * 0.25), st, 0.05);
+        const pk = L * (0.5 + Math.random() * 0.5);
+        env.gain.linearRampToValueAtTime(pk, st + syl * 0.3);
+        env.gain.linearRampToValueAtTime(pk * 0.15, st + syl);
+        st += syl + (Math.random() < 0.2 ? 0.15 : 0);
+      }
+      env.gain.linearRampToValueAtTime(0, st + 0.05);
+      voice.start(t);
+      n.start(t, Math.random() * 1.5);
+      voice.stop(st + 0.1);
+      n.stop(st + 0.1);
+    }
+
+    // 0..1: quanti pedoni ci sono (dalle Opzioni): voci più o meno frequenti
+    setPedestrians(level) {
+      this.pedLevel = clamp(level || 0, 0, 1);
+    }
+
     // Stato delle frecce (true = almeno una accesa) e della retromarcia col cicalino.
     setIndicator(on) {
       this.indicatorOn = !!on;
@@ -865,24 +1357,66 @@
         else rpm += 1400 * (this.startTimer / 0.35);
       }
       const rpmN = clamp((rpm - car.idleRpm) / (car.maxRpm - car.idleRpm), 0, 1);
-      const fire = Math.max(10, (rpm / 60) * 2) * this.profile.pitch;
+      const kind = this.engineKind();
+      const E = ENGINES[kind];
+      const electric = !!E.electric;
+      const EC = electric ? ENGINES["4cil"] : E;
+      const fire = Math.max(10, (rpm / 60) * EC.mult) * this.profile.pitch;
       this.engOsc1.frequency.setTargetAtTime(fire, t, tc);
-      this.engOsc2.frequency.setTargetAtTime(fire / 2, t, tc);
-      this.engOsc3.frequency.setTargetAtTime(fire * 1.006, t, tc);
+      this.engOsc2.frequency.setTargetAtTime(fire / EC.subDiv, t, tc);
+      this.engOsc3.frequency.setTargetAtTime(fire * EC.detune, t, tc);
+      this.engSubGain.gain.setTargetAtTime(EC.sub, t, 0.1);
       const loadTarget = car.shiftTimer > 0 || car.limiter ? 0 : throttle;
       this.load += (loadTarget - this.load) * Math.min(1, 12 * dt);
       const load = this.load;
-      this.engFilter.frequency.setTargetAtTime(Math.max(120, 180 + this.profile.bright + rpmN * 800 + load * 600), t, 0.08);
-      this.engHighGain.gain.setTargetAtTime(0.25 + load * 0.15, t, tc);
+      this.engFilter.frequency.setTargetAtTime(Math.max(120, 180 + this.profile.bright + EC.bright + rpmN * 800 + load * 600), t, 0.08);
+      this.engHighGain.gain.setTargetAtTime((0.25 + load * 0.15) * EC.high, t, tc);
       this.intakeFilter.frequency.setTargetAtTime(400 + rpmN * 1200, t, tc);
       this.intakeGain.gain.setTargetAtTime(load * (0.015 + rpmN * 0.035), t, tc);
       let engVol = 0.1 + rpmN * 0.1 + load * 0.1;
-      if (rpm === 0) engVol = 0;
+      if (rpm === 0 || electric) engVol = 0;
       if (this.interior) engVol *= 1.3; // da dentro il motore si sente "pieno"
       this.engGain.gain.setTargetAtTime(engVol, t, car.shiftTimer > 0 ? 0.015 : tc);
 
+      // Elettrico: ronzio morbido che segue la velocità, più pieno col pedale
+      const running = car.engineOn !== false && rpm > 0;
+      const eHz = 90 + Math.min(220, speed) * 3.2;
+      this.elecOsc.frequency.setTargetAtTime(eHz, t, 0.05);
+      this.elecOsc2.frequency.setTargetAtTime(eHz * 1.5, t, 0.05);
+      const eVol = electric && running ? (0.006 + clamp(speed / 120, 0, 1) * 0.01 + load * 0.014) * (this.interior ? 1.2 : 1) : 0;
+      this.elecGain.gain.setTargetAtTime(eVol, t, 0.08);
+
+      // Turbo: pressione dalla fisica (car.boost) o stimata; fischio morbido
+      // mentre carica, sbuffo della valvola quando si lascia il gas. Solo sui
+      // mezzi col turbo: car.turbo === true o acceleratore lento (diesel turbo).
+      const hasTurbo = this.turboOn && !electric && (car.turbo === true || (car.throttleLag || 0) >= 0.15);
+      if (hasTurbo) {
+        let target;
+        if (Number.isFinite(car.boost)) target = clamp(car.boost, 0, 1);
+        else target = load * clamp((rpmN - 0.2) / 0.6, 0, 1);
+        const prevBoost = this.boost;
+        this.boost += (target - this.boost) * Math.min(1, dt * (target > this.boost ? 1.6 : 5));
+        if (prevBoost > 0.45 && this.prevThrottle > 0.5 && throttle < 0.15) {
+          this.playBlowOff(prevBoost);
+          this.boost *= 0.3;
+        }
+      } else this.boost = 0;
+      this.turboOsc.frequency.setTargetAtTime(700 + this.boost * 1300, t, 0.08);
+      this.turboGain.gain.setTargetAtTime(this.boost * this.boost * 0.012 * (this.interior ? 0.7 : 1), t, 0.08);
+
+      // Freno a mano: scatto della leva (non più di un paio al secondo)
+      this.hbCooldown -= dt;
+      const hand = !!car.handbrake;
+      if (hand !== this.prevHand) {
+        if (this.hbCooldown <= 0) {
+          this.playHandbrake(hand);
+          this.hbCooldown = 0.25;
+        }
+        this.prevHand = hand;
+      }
+
       // Scoppiettii: si toglie il gas da alti giri
-      if (this.prevThrottle > 0.6 && throttle < 0.1 && car.rpm > 5200 && Math.random() < 0.35) {
+      if (!electric && this.prevThrottle > 0.6 && throttle < 0.1 && car.rpm > 5200 && Math.random() < 0.35) {
         this.popsLeft = 1 + Math.floor(Math.random() * 2);
         this.popTimer = 0.05;
       }
@@ -937,9 +1471,10 @@
       }
       if (car.impactCount !== this.lastImpactCount) {
         this.lastImpactCount = car.impactCount;
-        if (car.lastImpact > 0.6) this.playImpact(car.lastImpact);
+        if (car.lastImpact > 0.6) this.playImpact(car.lastImpact, this.sidePan(car));
       }
       const scrape = clamp(car.scrape / 15, 0, 1);
+      if (scrape > 0) this.scrapePan.pan.setTargetAtTime(this.sidePan(car), t, 0.05);
       this.scrapeFilter.frequency.setTargetAtTime(700 + car.scrape * 60, t, 0.05);
       this.scrapeGain.gain.setTargetAtTime(scrape * 0.25, t, scrape > 0 ? 0.03 : 0.1);
 
@@ -952,6 +1487,22 @@
       // --- Città ---
       // dentro l'abitacolo la pioggia sul tetto si sente di più (ma morbida)
       this.rainGain.gain.setTargetAtTime((this.rainLevel || 0) * (this.interior ? 0.28 : 0.14), t, 0.5);
+
+      // --- Città: campane lontane e voci di passanti, rari e bassi ---
+      this.bellTimer -= dt;
+      if (this.bellTimer <= 0) {
+        this.bellTimer = 150 + Math.random() * 210;
+        const hr = new Date().getHours(); // ora del computer
+        if (hr >= 8 && hr < 21 && this.volumes.city > 0) this.playChurchBells();
+      }
+      this.voiceTimer -= dt;
+      if (this.voiceTimer <= 0) {
+        this.voiceTimer = 7 + Math.random() * 12;
+        if (!this.interior && !this.cityNight && speed < 25 && this.volumes.city > 0 && Math.random() < 0.2 + this.pedLevel * 0.5) this.playMurmur();
+      }
+
+      // --- Radio ---
+      this.updateRadio();
 
       // --- Frecce: relè a 1,5 lampeggi al secondo ---
       if (this.indicatorOn) {
@@ -983,7 +1534,69 @@
       }
       this.lastGear = car.gear;
     }
+
+    // -1..1: da che lato dell'auto è l'ultimo urto (punto rispetto al centro)
+    sidePan(car) {
+      const p = car.lastImpactPoint;
+      if (!p || typeof car.getShape !== "function") return 0;
+      const s = car.getShape();
+      if (!s || !s.right) return 0;
+      const lx = (p[0] - car.x) * s.right[0] + (p[1] - car.y) * s.right[1];
+      return clamp(lx / 1.2, -0.8, 0.8);
+    }
   }
 
+  CarAudio.RADIO_STATIONS = RADIO_STATIONS;
+  CarAudio.ENGINES = ENGINES;
+  CarAudio.ENGINE_FOR_MODEL = ENGINE_FOR_MODEL;
+  CarAudio.radioBar = radioBar;
   window.CarAudio = CarAudio;
+
+  // --- Suoni dell'interfaccia ---------------------------------------------------
+  // Contesto audio a parte, acceso al primo clic: suona anche col gioco in
+  // pausa. Suoni corti, morbidi e bassi; si spengono nelle Opzioni.
+  const UiSound = {
+    ctx: null,
+    last: 0,
+    play(kind) {
+      const GS = window.GameSettings;
+      const A = GS && GS.settings.audio;
+      if (!A || !A.enabled || A.uiSounds === false) return;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      try {
+        if (!this.ctx) this.ctx = new AC();
+        const ctx = this.ctx;
+        if (ctx.state === "suspended") ctx.resume();
+        const t = ctx.currentTime + 0.005;
+        if (t - this.last < 0.04) return; // niente raffiche
+        this.last = t;
+        const vol = 0.5 * clamp(A.master, 0, 1);
+        const notes = {
+          click: [[620, 520, 0, 0.035]],
+          toggle: [[520, 520, 0, 0.05], [700, 700, 0.045, 0.05]],
+          back: [[560, 400, 0, 0.06]],
+          open: [[392, 392, 0, 0.06], [523, 523, 0.05, 0.07]],
+        }[kind] || [[620, 520, 0, 0.035]];
+        const f = ctx.createBiquadFilter();
+        f.type = "lowpass";
+        f.frequency.value = 1600;
+        f.connect(ctx.destination);
+        for (const [f0, f1, st, len] of notes) {
+          const o = ctx.createOscillator();
+          o.type = "sine";
+          o.frequency.setValueAtTime(f0, t + st);
+          o.frequency.exponentialRampToValueAtTime(f1, t + st + len);
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0, t + st);
+          g.gain.linearRampToValueAtTime(0.06 * vol, t + st + 0.004);
+          g.gain.exponentialRampToValueAtTime(0.0001, t + st + len);
+          o.connect(g).connect(f);
+          o.start(t + st);
+          o.stop(t + st + len + 0.02);
+        }
+      } catch (e) {}
+    },
+  };
+  window.UiSound = UiSound;
 })();

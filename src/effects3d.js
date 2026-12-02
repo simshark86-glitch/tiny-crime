@@ -216,6 +216,20 @@
           e.mesh.visible = true;
         }
       },
+      // Nuvoletta dallo scarico (1.1): piccola, leggera, dura poco; amount
+      // 0..1, drift = velocità del gas nel mondo (m/s), color 0xRRGGBB.
+      // Usa le stesse sfere del fumo (nessun oggetto nuovo).
+      exhaust(x, y, amount, driftX, driftY, height, color) {
+        const p = smokeAt(x, y, amount, driftX, driftY, color || 0xe6e6e6, height || 0.3);
+        p.wx = x + (Math.random() - 0.5) * 0.06;
+        p.wy = y + (Math.random() - 0.5) * 0.06;
+        p.vx = (driftX || 0) * 0.6 + (Math.random() - 0.5) * 0.3;
+        p.vy = (driftY || 0) * 0.6 + (Math.random() - 0.5) * 0.3;
+        p.vh = 0.12 + Math.random() * 0.25;
+        p.size = 0.1 + amount * 0.22;
+        p.alpha = 0.08 + amount * 0.22;
+        p.life = p.max = 0.7 + Math.random() * 0.6 + amount * 0.5;
+      },
       // Polvere sollevata sullo sterrato o sull'erba: bassa, larga, color
       // terra, ricade presto. amount 0..1
       dust(x, y, amount, driftX, driftY) {

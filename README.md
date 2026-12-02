@@ -7,7 +7,7 @@ benzina, soldi e livelli del gioco, cartoline dei monumenti, si può scendere a
 piedi, con 100 cose da fare (panchine, bar, corse, consegne, caccia al tesoro,
 bus e tram, bici, sfide del giorno), e prendere un'altra auto.
 
-Versione 1.0.0.
+Versione 1.1.0.
 
 ## Cosa serve
 
@@ -64,6 +64,15 @@ Il gioco è su <http://localhost:8732>.
 | K | modalità foto (nasconde l'interfaccia e ferma il mondo) |
 | Trascina col mouse | gira la telecamera attorno all'auto (terza persona) |
 | Y (tenuto) | guarda indietro |
+| , / . (tenuti) | guarda a sinistra / a destra |
+| Rotella | avvicina o allontana la telecamera (terza persona) |
+| Maiuscole (in auto) | nitro |
+| U (in auto) | aggancia / sgancia il rimorchio (furgone e fuoristrada, da fermi) |
+| O (in auto) | modalità di gioco: prova 0-100, esame, demolizione, storia, relax, sfide, gare con fantasma |
+| \\ (sotto Esc) | replay degli ultimi 30 secondi |
+| 8 / 9 | salva una foto / registra un video |
+| Ò | radio (cambia stazione o la spegne) |
+| À | schermo intero |
 | J | fari automatici / spenti |
 | I | motore acceso / spento (da fermi) |
 | H | clacson |

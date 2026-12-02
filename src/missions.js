@@ -7,6 +7,10 @@
 //   a distanza senza farti vedere), ambulanza (porta un ferito all'ospedale),
 //   gara (contro tre auto, fino allo stesso arrivo), circuito (giri a tempo
 //   tra i punti di controllo del quartiere). F abbandona.
+// 1.1.0: consegna fragile (vetri: urti, frenate e accelerazioni brusche li
+//   rompono), fantasma del miglior giro nel circuito, gara a tappe (avviata
+//   da modi.js: editor, link di sfida, fantasmi degli altri, sfida a turni),
+//   tempi nella classifica locale, avviso di fine missione (onEnd).
 // Gli obiettivi sono colonne di luce; il GPS porta all'obiettivo. Ogni
 // missione riuscita dà soldi del gioco ed esperienza; di notte o col brutto
 // tempo una volta e mezza.
@@ -23,8 +27,11 @@
     { id: "pedinamento", name: "Pedinamento", description: "Segui un'auto a distanza: troppo vicino ti scopre, troppo lontano la perdi." },
     { id: "ambulanza", name: "Ambulanza", description: "Guida l'ambulanza: carica il ferito e portalo all'ospedale in tempo." },
     { id: "gara", name: "Gara", description: "Tre avversari, un arrivo: chi arriva prima vince." },
-    { id: "circuito", name: "Circuito", description: "Due giri tra i punti di controllo del quartiere, a tempo." },
+    { id: "circuito", name: "Circuito", description: "Due giri tra i punti di controllo del quartiere, a tempo. Dal secondo giro corre con te il fantasma del tuo giro migliore." },
+    { id: "fragile", name: "Consegna fragile", description: "Un carico di vetri: urti, frenate e accelerazioni brusche lo rompono." },
   ];
+  // 1.1.0: la gara a tappe (id "tappe": editor, link di sfida, fantasmi, sfida
+  // a turni) non è nel menu perché ha bisogno delle tappe: la avvia modi.js.
 
   const PASSENGERS = [
     { id: "fretta", name: "di fretta", text: "Ho un treno, vada veloce!" },
@@ -61,6 +68,16 @@
           m.passenger.root.position.set(m.pickup[0] - pose.x, 0, m.pickup[1] - pose.y);
           m.passenger.anim(dt, 0);
         }
+        // fantasma: auto trasparente che ripete il tempo migliore
+        if (ghostMesh) {
+          const g = ghostPose();
+          ghostMesh.root.visible = !!g;
+          if (g) {
+            ghostMesh.root.position.set(g.x - pose.x, 0, g.y - pose.y);
+            ghostMesh.root.rotation.set(0, g.theta, 0);
+            ghostMesh.anim(dt, g.speed || 0, { night: false });
+          }
+        }
       });
       hooked = true;
       return true;
@@ -74,6 +91,74 @@
       if (!xy || !scene) return;
       beacon = window.Meshes.beacon(color || 0xffc400);
       scene.add(beacon.root);
+    }
+
+    // --- 1.1.0: fantasma (auto trasparente) ---
+    const RP = window.Replay;
+    let ghostMesh = null;
+    let ghostPrev = null;
+    // Posa del fantasma adesso: { x, y, theta, speed } o null
+    function ghostPose() {
+      if (!m || !m.ghostTrace || !RP || m.countdown > 0 || m.stage === "avvicinamento") return null;
+      const t = m.id === "circuito" ? m.lapTime : m.time;
+      const g = RP.Ghost.sample(m.ghostTrace, t);
+      if (!g || g.done) return null;
+      // velocità stimata (per far girare le ruote)
+      const g2 = RP.Ghost.sample(m.ghostTrace, t + 0.2);
+      g.speed = g2 ? Math.hypot(g2.x - g.x, g2.y - g.y) / 0.2 : 0;
+      return g;
+    }
+    function makeGhostMesh() {
+      const scene = traffic.scene();
+      if (!scene || ghostMesh) return;
+      let model = ctx.playerModel ? ctx.playerModel() : "utilitaria";
+      if (!window.CarModels || !window.CarModels.CAR_MODELS[model]) model = "utilitaria";
+      ghostMesh = window.Meshes.car(model, "#9fd8ff", "FANTASMA");
+      // materiali copiati (quelli delle auto possono essere condivisi) e trasparenti
+      const ghostMat = (mm) => {
+        const c = mm.clone();
+        c.transparent = true;
+        c.opacity = 0.32 * (mm.opacity === undefined ? 1 : mm.opacity);
+        c.depthWrite = false;
+        return c;
+      };
+      ghostMesh.root.traverse((o) => {
+        o.castShadow = false;
+        if (o.material) o.material = Array.isArray(o.material) ? o.material.map(ghostMat) : ghostMat(o.material);
+      });
+      ghostMesh.root.visible = false;
+      scene.add(ghostMesh.root);
+    }
+    function dropGhostMesh() {
+      if (ghostMesh && ghostMesh.root.parent) ghostMesh.root.parent.remove(ghostMesh.root);
+      ghostMesh = null;
+    }
+    // Fantasma salvato (in lng/lat) → traccia in metri locali
+    function loadGhost(saved) {
+      if (!saved || !RP || !ctx.origin) return null;
+      try {
+        const tr = RP.Ghost.decode(saved.g);
+        const [x0, y0] = ctx.origin.toLocal(saved.p0[0], saved.p0[1]);
+        return RP.Ghost.shift(tr, x0, y0);
+      } catch (e) {
+        return null;
+      }
+    }
+    function packGhost(tr) {
+      if (!tr || !tr.pts.length || !ctx.origin) return null;
+      const x0 = tr.pts[0][0];
+      const y0 = tr.pts[0][1];
+      return { g: RP.Ghost.encode(RP.Ghost.shift(tr, -x0, -y0)), p0: ctx.origin.toLngLat(x0, y0) };
+    }
+
+    // Chi vuole sapere quando finisce una missione (storia, sfida a turni...)
+    const endFns = [];
+    function emitEnd(id, ok, info) {
+      for (const fn of endFns) {
+        try {
+          fn(id, ok, info || {});
+        } catch (e) {}
+      }
     }
 
     function show(title, text) {
@@ -111,8 +196,10 @@
 
     let lastFailed = null;
     let lastFailedAt = 0;
-    function finish(ok, text) {
-      if (!ok && m) {
+    function finish(ok, text, info) {
+      const endedId = m ? m.id : null;
+      dropGhostMesh();
+      if (!ok && m && m.id !== "tappe") {
         lastFailed = m.id;
         lastFailedAt = performance.now();
         text += " Invio per riprovare.";
@@ -130,6 +217,7 @@
       setTimeout(() => {
         if (!m) panel.hidden = true;
       }, 6000);
+      if (endedId) emitEnd(endedId, ok, info);
     }
 
     function spawnFollowTarget(extra) {
@@ -146,12 +234,13 @@
       }
       if (m) abort(true);
       const startImpacts = car.impactCount;
-      if (id === "consegna") {
+      if (id === "consegna" || id === "fragile") {
         const pickup = roadPointAway(120, 170) || far(120, 170);
-        m = { id, stage: "ritiro", pickup, startImpacts };
+        // fragile: il carico si rovina con urti, frenate e accelerazioni brusche
+        m = { id, stage: "ritiro", pickup, startImpacts, fragile: id === "fragile", ruin: 0, warnT: 0 };
         setBeacon(pickup, 0xffc400);
         ctx.navigateTo(pickup);
-        show("Consegna", "Vai al punto giallo a ritirare il pacco.");
+        show(id === "fragile" ? "Consegna fragile" : "Consegna", id === "fragile" ? "Vai al punto giallo a caricare le lastre di vetro. Poi guida dolce." : "Vai al punto giallo a ritirare il pacco.");
       } else if (id === "taxi") {
         const pickup = roadPointAway(80, 170) || far(80, 160);
         const type = PASSENGERS[Math.floor(Math.random() * PASSENGERS.length)];
@@ -337,7 +426,18 @@
         if (best && !pts.some((p) => p[0] === best.x && p[1] === best.y)) pts.push([best.x, best.y]);
       }
       if (pts.length < 4) return false;
-      m = { id: "circuito", pts, next: 0, lap: 1, laps: 2, lapTime: 0, total: 0, best: Infinity };
+      m = { id: "circuito", pts, next: 0, lap: 1, laps: 2, lapTime: 0, total: 0, best: Infinity, rec: RP ? RP.Ghost.recorder() : null };
+      // fantasma del miglior giro: se questo circuito è già stato corso, dal
+      // secondo giro corre il migliore di sempre (il primo giro parte da dove
+      // si è, gli altri dall'ultimo punto). Chiave dai punti in lng/lat.
+      if (ctx.origin && C.trackKey) {
+        m.key = C.trackKey(pts.map((q) => ctx.origin.toLngLat(q[0], q[1])));
+        const saved = C.ghostFor(m.key);
+        if (saved) {
+          m.savedTrace = loadGhost(saved);
+          m.savedBest = saved.t;
+        }
+      }
       setBeacon(pts[0], 0x22c3ff);
       show("Circuito", `Giro 1 di 2 · punto 1 di ${pts.length}. Passa nei punti azzurri, nell'ordine.`);
       return true;
@@ -375,6 +475,8 @@
 
     function abort(silent) {
       if (!m) return;
+      const endedId = m.id;
+      dropGhostMesh();
       if (m.cleanup) m.cleanup();
       if (m.id === "inseguimento" && m.target && traffic.vehicles.includes(m.target)) traffic.removeVehicle(m.target);
       if (m.id === "fuga") traffic.setWanted(0);
@@ -385,6 +487,7 @@
       if (silent) panel.hidden = true;
       else show("Missione abbandonata", "Scegli un'altra missione dal menu (P).");
       if (!silent) setTimeout(() => (panel.hidden = !m ? true : panel.hidden), 4000);
+      emitEnd(endedId, false, { aborted: true });
     }
 
     function near(xy, dist) {
@@ -404,14 +507,16 @@
 
     function update(dt) {
       if (!m) return;
-      if (m.id === "consegna") {
+      if (m.id === "consegna" || m.id === "fragile") {
         if (m.stage === "ritiro") {
           if (near(m.pickup, 7) && car.speedKmh < 10) {
             const drop = far(600, 1300);
             const dist = Math.hypot(drop[0] - car.x, drop[1] - car.y);
             m.stage = "consegna";
             m.drop = drop;
-            m.time = dist / 7 + 45;
+            // col carico fragile si va piano: più tempo
+            m.time = m.fragile ? dist / 6 + 60 : dist / 7 + 45;
+            m.loadImpacts = car.impactCount;
             setBeacon(drop, 0xffc400);
             ctx.navigateTo(drop).then((xy) => {
               if (xy && m && m.drop === drop) {
@@ -419,7 +524,35 @@
                 setBeacon(xy, 0xffc400);
               }
             });
-            message("Pacco caricato");
+            message(m.fragile ? "Vetri caricati: niente frenate né accelerazioni brusche" : "Pacco caricato");
+          }
+        } else if (m.fragile) {
+          // Consegna fragile: ogni urto rompe un po', e così le frenate, le
+          // accelerazioni e le curve brusche (oltre ~0,5 g). Si vede il danno.
+          m.time -= dt;
+          const ax = Math.abs(car.ax || 0);
+          const lat = Math.abs(car.tireLatAcc || 0);
+          let harsh = 0;
+          if (ax > 5) harsh += (ax - 5) * 0.03;
+          if (lat > 5.5) harsh += (lat - 5.5) * 0.025;
+          m.ruin += harsh * dt;
+          if (car.impactCount !== m.loadImpacts) {
+            m.loadImpacts = car.impactCount;
+            if (car.lastImpact > 1.2) m.ruin += Math.min(0.4, 0.1 + car.lastImpact * 0.03);
+          }
+          m.warnT -= dt;
+          if (harsh > 0.02 && m.warnT <= 0) {
+            m.warnT = 4;
+            message("Attenti ai vetri!");
+          }
+          const broken = Math.min(100, Math.round(m.ruin * 100));
+          show("Consegna fragile", `Porta i vetri al punto giallo. Tempo: ${fmt(m.time)} · vetri rotti: ${broken}%`);
+          if (m.ruin >= 1) return finish(false, "Si sono rotti tutti i vetri.");
+          if (m.time <= 0) return finish(false, "Tempo scaduto.");
+          if (near(m.drop, 8) && car.speedKmh < 10) {
+            STATS.deliveries += 1;
+            const keep = 1 - Math.min(1, m.ruin);
+            finish(true, `Vetri consegnati${broken ? `, rotti al ${broken}%` : " tutti interi"}.` + pay(Math.round((45 + m.time / 3) * keep), Math.round(140 * (0.5 + keep / 2))));
           }
         } else {
           m.time -= dt;
@@ -522,6 +655,7 @@
           const best = STATS.bestParkingS;
           if (!best || m.time < best) STATS.bestParkingS = m.time;
           const t = m.time;
+          if (C.boardAdd) C.boardAdd("parcheggio", t);
           finish(true, `Parcheggiata in ${t.toFixed(1).replace(".", ",")} s${!best || t < best ? " · record!" : ""}.` + pay(20 + Math.max(0, Math.round(40 - t)), 80));
         }
       } else if (m.id === "scorta") {
@@ -617,6 +751,7 @@
         if (myD < 14) {
           const pos = m.finished.length + 1;
           const prize = [120, 60, 30, 10][pos - 1];
+          if (pos === 1 && C.boardAdd) C.boardAdd("gara", m.time);
           return finish(pos === 1, `Sei arrivato ${pos}° in ${fmt(m.time)}.` + (prize ? pay(prize, 220 - pos * 40) : ""));
         }
         // posizione: chi è più vicino all'arrivo (in linea d'aria)
@@ -629,31 +764,155 @@
       } else if (m.id === "circuito") {
         m.lapTime += dt;
         m.total += dt;
+        if (m.rec) m.rec.add(dt, car.x, car.y, car.theta);
         const p = m.pts[m.next];
         if (near(p, 11)) {
           m.next += 1;
           if (m.next >= m.pts.length) {
             m.next = 0;
+            // fantasma: il giro migliore diventa l'auto trasparente dei giri dopo
+            if (m.rec && m.lapTime < m.best) {
+              const tr = m.rec.finish();
+              m.ghostTrace = tr;
+              if (m.key && C.saveGhost) {
+                const pk = packGhost(tr);
+                if (pk && C.saveGhost(m.key, m.lapTime, pk.g, pk.p0) && m.savedBest && m.lapTime < m.savedBest) {
+                  C.setFlag("ghostBeaten");
+                  message("Hai battuto il tuo fantasma!");
+                }
+              }
+            }
             if (m.lapTime < m.best) m.best = m.lapTime;
+            if (m.savedTrace && m.savedBest < m.best) m.ghostTrace = m.savedTrace;
             message(`Giro ${m.lap}: ${fmt(m.lapTime)}`);
             m.lap += 1;
             m.lapTime = 0;
+            if (RP) m.rec = RP.Ghost.recorder();
             if (m.lap > m.laps) {
               const prev = STATS.bestLapS || 0;
               const rec = !prev || m.best < prev;
               if (rec) STATS.bestLapS = m.best;
-              return finish(true, `Circuito finito in ${fmt(m.total)}, giro migliore ${fmt(m.best)}${rec ? " · record!" : ""}.` + pay(50, 140));
+              if (C.boardAdd) {
+                C.boardAdd("giro", m.best);
+                C.boardAdd("circuito", m.total);
+              }
+              return finish(true, `Circuito finito in ${fmt(m.total)}, giro migliore ${fmt(m.best)}${rec ? " · record!" : ""}.` + pay(50, 140), { time: m.total, best: m.best });
             }
+            if (m.ghostTrace) makeGhostMesh();
           }
           setBeacon(m.pts[m.next], 0x22c3ff);
         }
-        show("Circuito", `Giro ${m.lap} di ${m.laps} · punto ${m.next + 1} di ${m.pts.length} · giro: ${fmt(m.lapTime)}${m.best < Infinity ? ` · migliore: ${fmt(m.best)}` : ""}`);
+        show("Circuito", `Giro ${m.lap} di ${m.laps} · punto ${m.next + 1} di ${m.pts.length} · giro: ${fmt(m.lapTime)}${m.best < Infinity ? ` · migliore: ${fmt(m.best)}` : ""}${m.ghostTrace ? " · fantasma in pista" : ""}`);
+      } else if (m.id === "tappe") {
+        updateStages(dt);
       }
+    }
+
+    // --- 1.1.0: gara a tappe (editor, sfida con link, fantasmi, sfida a turni) ---
+    // def: { name, p: [[lng, lat]...], target: secondi da battere o null,
+    //        ghost: { g, p0 } fantasma da far correre o null, label }
+    function startStages(def) {
+      if (!hook()) {
+        message("Aspetta che la mappa sia caricata");
+        return false;
+      }
+      if (!def || !Array.isArray(def.p) || def.p.length < 2 || !ctx.origin) return false;
+      if (m) abort(true);
+      const pts = def.p.map((q) => ctx.origin.toLocal(q[0], q[1]));
+      const key = C.trackKey ? C.trackKey(def.p) : null;
+      // fantasma: quello passato (amico, sfida) o il proprio migliore
+      const own = key && C.ghostFor && !def.noOwnGhost ? C.ghostFor(key) : null;
+      const gsrc = def.ghost || own;
+      m = {
+        id: "tappe", name: def.name || "Gara a tappe", pts, key, next: 1, time: 0, countdown: 0,
+        stage: "avvicinamento", target: def.target || (own ? own.t : null), ghostTrace: loadGhost(gsrc),
+        rec: RP ? RP.Ghost.recorder() : null, startImpacts: car.impactCount, label: def.label || null,
+      };
+      setBeacon(pts[0], 0xff3b8d);
+      if (Math.hypot(pts[0][0] - car.x, pts[0][1] - car.y) > 15) ctx.navigateTo(pts[0]);
+      show(m.name, `Vai alla partenza (punto rosa) e fermati: si parte con il conto alla rovescia. ${pts.length - 1} tappe.`);
+      if (ctx.onActive) ctx.onActive("tappe");
+      return true;
+    }
+
+    function updateStages(dt) {
+      if (m.stage === "avvicinamento") {
+        const d = Math.hypot(m.pts[0][0] - car.x, m.pts[0][1] - car.y);
+        show(m.name, `Partenza a ${Math.round(d)} m: fermati sul punto rosa.${m.target ? ` Tempo da battere: ${fmt2(m.target)}.` : ""}`);
+        if (d < 12 && car.speedKmh < 4) {
+          m.stage = "via";
+          m.countdown = 3;
+          ctx.clearRoute();
+          setBeacon(m.pts[1], 0xff3b8d);
+          if (m.ghostTrace) makeGhostMesh();
+        }
+        return;
+      }
+      if (m.countdown > 0) {
+        const before = Math.ceil(m.countdown);
+        m.countdown -= dt;
+        const after = Math.ceil(m.countdown);
+        if (after !== before && ctx.toast) ctx.toast(after > 0 ? String(after) : "Via!");
+        show(m.name, m.countdown > 0 ? `Si parte tra ${after}…` : "Via!");
+        if (m.countdown <= 0) {
+          m.countdown = 0;
+          ctx.navigateTo(m.pts[1]);
+        }
+        return;
+      }
+      m.time += dt;
+      if (m.rec) m.rec.add(dt, car.x, car.y, car.theta);
+      const p = m.pts[m.next];
+      if (near(p, 12)) {
+        m.next += 1;
+        if (m.next >= m.pts.length) return finishStages();
+        setBeacon(m.pts[m.next], 0xff3b8d);
+        ctx.navigateTo(m.pts[m.next]);
+        message(`Tappa ${m.next - 1} di ${m.pts.length - 1}: ${fmt2(m.time)}`);
+      }
+      const g = ghostPose();
+      let vs = "";
+      if (m.target) vs = ` · da battere: ${fmt2(m.target)}`;
+      if (g) {
+        const dg = Math.hypot(g.x - car.x, g.y - car.y);
+        vs += ` · fantasma a ${Math.round(dg)} m`;
+      }
+      show(m.name, `Tappa ${m.next} di ${m.pts.length - 1} · tempo: ${fmt2(m.time)}${vs}`);
+    }
+
+    function finishStages() {
+      const t = m.time;
+      const tr = m.rec ? m.rec.finish() : null;
+      const pk = packGhost(tr);
+      const beat = m.target ? t < m.target : null;
+      let rank = 0;
+      if (m.key && C.boardAdd) rank = C.boardAdd("tappe:" + m.key, t, m.label || m.name);
+      if (m.key && pk && C.saveGhost) C.saveGhost(m.key, t, pk.g, pk.p0);
+      if (beat && m.ghostTrace && C.setFlag) C.setFlag("ghostBeaten");
+      const hits = car.impactCount - m.startImpacts;
+      const txt = `${m.name}: ${fmt2(t)}${beat === true ? " · tempo battuto!" : beat === false ? ` · ti mancano ${fmt2(t - m.target)}` : ""}${rank === 1 ? " · record" : ""}${hits ? ` · urti: ${hits}` : ""}.`;
+      finish(true, txt + pay(20 + (beat ? 30 : 0), 100), { time: t, ghost: pk, beat, key: m.key });
+    }
+
+    // tempo con i decimi: 1:05,3
+    function fmt2(s) {
+      const v = Math.max(0, s);
+      return `${Math.floor(v / 60)}:${(v % 60).toFixed(1).padStart(4, "0").replace(".", ",")}`;
     }
 
     return {
       list: () => LIST,
       start,
+      // 1.1.0
+      startStages,
+      onEnd(fn) {
+        endFns.push(fn);
+      },
+      ghostPose,
+      // dati della missione in corso che servono a modi.js (sola lettura)
+      get current() {
+        return m ? { id: m.id, time: m.time, name: m.name || null } : null;
+      },
       abort,
       update,
       get active() {
@@ -691,6 +950,7 @@
       pointer() {
         if (!m) return null;
         if (m.id === "circuito") return { x: m.pts[m.next][0], y: m.pts[m.next][1] };
+        if (m.id === "tappe") return m.stage === "avvicinamento" ? { x: m.pts[0][0], y: m.pts[0][1] } : { x: m.pts[m.next][0], y: m.pts[m.next][1] };
         if (m.id === "scorta" && traffic.vehicles.includes(m.vip)) return { x: m.vip.x, y: m.vip.y };
         if (m.id === "pedinamento" && traffic.vehicles.includes(m.t)) return { x: m.t.x, y: m.t.y };
         if (m.id === "inseguimento" && traffic.vehicles.includes(m.target)) return { x: m.target.x, y: m.target.y };
@@ -705,6 +965,9 @@
       dots() {
         const out = beaconAt ? [{ x: beaconAt[0], y: beaconAt[1], color: "#ffc400", r: 5, edge: true }] : [];
         if (m && m.id === "circuito") m.pts.forEach((p, i) => i !== m.next && out.push({ x: p[0], y: p[1], color: "#22c3ff", r: 3 }));
+        if (m && m.id === "tappe") m.pts.forEach((p, i) => i > m.next && out.push({ x: p[0], y: p[1], color: "#ff3b8d", r: 3 }));
+        const g = ghostPose();
+        if (g) out.push({ x: g.x, y: g.y, color: "#9fd8ff", r: 3.5 });
         return out;
       },
     };

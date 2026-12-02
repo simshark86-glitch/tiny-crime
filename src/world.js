@@ -339,7 +339,7 @@
             if (!pts.some(([x, y]) => near(x, y))) continue;
             if (/rail/.test(p.class)) rails.push({ pts, type: p.type || p.class });
             // bbox: nearestRoad salta subito le strade lontane
-            else roads.push({ pts, cls: p.class, type: p.type, surface: p.surface, structure: p.structure, oneway: p.oneway === "true" || p.oneway === true, bbox: CU.bboxOf(pts) });
+            else roads.push({ pts, cls: p.class, type: p.type, surface: p.surface, structure: p.structure, oneway: p.oneway === "true" || p.oneway === true, access: p.access, bbox: CU.bboxOf(pts) });
           }
         }
         feats = map.querySourceFeatures(SRC, { sourceLayer: "landuse" });
@@ -534,6 +534,7 @@
         }
       }
       const target = grip * Math.max(0.2, Math.min(1, k));
+      surfaceTarget = target;
       // passaggio graduale (circa 0,4 s), ma il ghiaccio arriva subito
       gripNow = target < gripNow && name === "ghiaccio" ? target : gripNow + (target - gripNow) * 0.5;
       if (!isFinite(gripNow)) gripNow = target;
@@ -1058,9 +1059,32 @@
       return E + (step * dDown) / (dDown + dUp);
     }
 
+    // 1.1.0: macchie d'olio sulla carreggiata ({x, y, r}), messe da traffic.js
+    // dopo un incidente forte o sotto un'auto in panne: ci si scivola sopra.
+    const oilSpots = [];
+    let oilNow = false;
+    let surfaceTarget = 1; // presa della superficie senza olio (da updateSurface)
+    function oilGrip() {
+      oilNow = false;
+      if (!oilSpots.length) return;
+      for (const o of oilSpots) {
+        if (Math.abs(o.x - car.x) > o.r || Math.abs(o.y - car.y) > o.r) continue;
+        if (Math.hypot(o.x - car.x, o.y - car.y) < o.r * 0.9) oilNow = true;
+      }
+      if (!oilNow) return;
+      // presa a meno della metà, subito; torna piano (updateSurface) dopo la macchia
+      const g = Math.max(0.2, surfaceTarget * 0.45);
+      if (car.surfaceGrip > g) car.surfaceGrip = g;
+      gripNow = Math.min(gripNow, car.surfaceGrip);
+    }
+
     const world = {
       data,
       surface: "asfalto",
+      oilSpots,
+      get onOil() {
+        return oilNow;
+      },
       get night() {
         return night;
       },
@@ -1122,6 +1146,7 @@
           surfaceAge = 0;
           updateSurface();
         }
+        oilGrip();
         updateHeadlights(dt);
       },
       hour: hourNow,

@@ -40,7 +40,8 @@
       // buildings: [{ring}], roads: [{pts, cls}], route: [[x,y]] o null,
       // others: [{x, y, color, square}] (traffico, polizia, obiettivi, posti)
       // fresh: tratti di strada mai percorsi [[a, b]] (in giallo) o null
-      // opts: { speedKmh, onFoot, wanted } — zoom con la velocità, segno di chi va
+      // opts: { speedKmh, onFoot, wanted, track } — track: punti [[x,y]] della
+      // traccia del viaggio (facoltativa); zoom con la velocità, segno di chi va
       // a piedi, bordo lampeggiante se ricercati. Un puntino con edge: true fuori
       // dal cerchio resta sul bordo come freccia (obiettivi, destinazione).
       update(dt, car, buildings, roads, route, others, night, fresh, opts) {
@@ -105,6 +106,15 @@
           g.strokeStyle = night ? "rgba(255,210,60,0.75)" : "rgba(245,180,0,0.85)";
           g.lineWidth = 3;
           for (const seg of fresh) stroke(seg);
+        }
+        // traccia del viaggio (dove si è passati): sottile e tratteggiata
+        if (o2.track && o2.track.length > 1) {
+          g.save();
+          g.strokeStyle = night ? "rgba(120,170,255,0.55)" : "rgba(26,115,232,0.45)";
+          g.lineWidth = 2;
+          g.setLineDash([3, 3]);
+          stroke(o2.track);
+          g.restore();
         }
         if (route) {
           g.strokeStyle = "#1a73e8";

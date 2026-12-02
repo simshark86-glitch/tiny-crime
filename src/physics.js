@@ -98,10 +98,14 @@ class CarPhysics {
       abs: true,
       traction: true,
       counterSteer: 0.3, // 0 = nessun aiuto, 1 = molto aiuto
+      esc: false, // 1.1.0: controllo di stabilità (corregge il sovrasterzo)
     };
 
     // Assetto (Garage): tutto 0..1, 0,5 = di serie
-    this.setup = { springs: 0.5, arb: 0.5, height: 0.5, lsd: 0.5 };
+    // 1.1.0: drive "serie"/"fwd"/"rwd"/"awd", brakeBias 0..1 (0 davanti,
+    // 1 dietro), gears 0..1 (0 corti, 1 lunghi), cargo 0..1 del carico massimo.
+    // Se mancano (impostazioni vecchie) valgono quelli di serie: vedi setupValue.
+    this.setup = { springs: 0.5, arb: 0.5, height: 0.5, lsd: 0.5, drive: "serie", brakeBias: 0.5, gears: 0.5 };
 
     // Stato letto da suoni, effetti e cruscotto
     this.ax = 0; // accelerazione longitudinale (m/s², + avanti)
@@ -200,6 +204,351 @@ class CarPhysics {
     this.keySteer = 0; // 1 = lo sterzo arriva da tasti (0 o ±1 a scatti), 0 = analogico
     this.steerIn = 0; // comando di sterzo dopo la rampa della tastiera (-1..1)
     this.steerRawPrev = 0;
+
+    // 1.1.0 — novità della fisica (tutte facoltative per chi legge)
+    // Potenza massima alle ruote (kW, 0 = nessun limite): sopra una certa
+    // velocità la spinta cala come P/v e la velocità massima la decide l'aria,
+    // non una spinta costante.
+    this.powerKw = 0;
+    // Nitro: carica 0..1, acceso mentre si tiene il tasto (input.nitro)
+    this.nitro = { charge: 1, active: false };
+    this.boost = 0; // 0..1 pressione del turbo stimata (per il fischio)
+    this.escActive = false; // controllo di stabilità che sta correggendo
+    // Carico (furgone): kg nel vano; massa e baricentro "a vuoto" del mezzo
+    this.cargo = 0;
+    this.cargoMax = 0;
+    this.massBase = this.mass;
+    this.cgBase = this.cgHeightBase;
+    this.aBase = this.a;
+    this.yawInertiaBase = this.yawInertia;
+    this.cargoSetup = null;
+    this.canTow = false; // può agganciare il rimorchio (furgone, fuoristrada)
+    this.trailer = null; // { attached, x, y, theta, length, width, ... }
+    // Binari del tram sotto le ruote (0..1), impostato dal gioco
+    this.onRails = 0;
+    // Salti: altezza da terra (m) e velocità verticale relativa al suolo
+    this.airborne = false;
+    this.airHeight = 0;
+    this.airVz = 0; // m/s verticale dell'auto (mondo)
+    this.groundVz = 0; // m/s verticale del suolo sotto l'auto
+    this.gradeSmooth = 0;
+    this.gradeUpRecent = 0;
+    this.airTime = 0; // s dell'ultimo salto (si legge all'atterraggio)
+    this.landCount = 0; // cresce a ogni atterraggio (suoni, effetti)
+  }
+
+  // 1.1.0 — Assetto con i valori di serie se mancano (le impostazioni salvate
+  // prima della 1.1 non hanno i campi nuovi).
+  setupValue(key, def) {
+    const s = this.setup || {};
+    const v = s[key];
+    return typeof def === "number" ? (Number.isFinite(v) ? clamp(v, 0, 1) : def) : v == null ? def : v;
+  }
+
+  // Trazione che si usa adesso: quella scelta nell'assetto (setup.drive:
+  // "fwd" anteriore, "rwd" posteriore, "awd" integrale) o, con "serie" o
+  // senza scelta, quella del mezzo. La moto spinge sempre dietro.
+  driveType() {
+    if (this.isBike) return "rwd";
+    const d = this.setupValue("drive", "serie");
+    return d === "fwd" || d === "rwd" || d === "awd" ? d : this.drivetrain || "rwd";
+  }
+
+  // Rapporti del cambio (setup.gears 0..1): 0 corti (scatto), 1 lunghi
+  // (velocità), 0,5 di serie. Restituisce il fattore sulle velocità di marcia.
+  gearScale() {
+    return 1 + (this.setupValue("gears", 0.5) - 0.5) * 0.3;
+  }
+
+  // Carico nel vano (kg): più massa, baricentro più alto e più indietro,
+  // gira più pigro. I freni sono fatti per il pieno carico, ma non del tutto.
+  setCargo(kg) {
+    const max = this.cargoMax || 0;
+    const c = clamp(Number.isFinite(kg) ? kg : 0, 0, max);
+    this.cargo = c;
+    const mB = this.massBase || this.mass;
+    this.mass = mB + c;
+    const share = c / mB;
+    this.cgHeightBase = (mB * this.cgBase + c * (this.cgBase + 0.2)) / this.mass;
+    this.a = clamp((mB * this.aBase + c * (this.aBase + 0.6)) / this.mass, 0.3, this.wheelbase - 0.3);
+    this.b = this.wheelbase - this.a;
+    this.yawInertia = this.yawInertiaBase * (1 + 0.45 * share);
+    this.maxBrakeForce = 0.95 * this.tireMu * G * (mB + 0.75 * c);
+    this.rollingResistance = 0.013 * this.mass * G;
+    this.engineBraking = 0.06 * this.mass * G;
+    return c;
+  }
+
+  // Rimorchio (carrello a un asse) agganciato dietro. Solo i mezzi che possono
+  // trainare (furgone, fuoristrada) e quasi fermi. Restituisce true se agganciato.
+  attachTrailer(opts) {
+    if (!this.canTow || this.isBike || this.overturned) return false;
+    if (Math.hypot(this.u, this.v) > 2) return false;
+    const o = opts || {};
+    const length = o.length || 3.0; // cassone (m)
+    const width = o.width || 1.7;
+    const drawbar = 1.1; // timone: dal gancio al cassone (m)
+    this.trailer = {
+      attached: true,
+      length,
+      width,
+      drawbar,
+      axle: drawbar + length * 0.55, // dal gancio all'asse (m)
+      mass: o.mass || 650, // kg, carrello carico
+      theta: this.theta,
+      omega: 0,
+      x: 0,
+      y: 0,
+      hitch: [0, 0],
+      sway: 0, // 0..1 quanto sta ondeggiando
+      jackknife: false, // piegato al massimo angolo
+    };
+    this.placeTrailer();
+    return true;
+  }
+
+  detachTrailer() {
+    if (!this.trailer) return false;
+    this.trailer = null;
+    return true;
+  }
+
+  // Angolo tra rimorchio e auto (rad, + = rimorchio girato verso destra
+  // rispetto all'auto).
+  trailerAngle() {
+    if (!this.trailer) return 0;
+    return Math.atan2(Math.sin(this.trailer.theta - this.theta), Math.cos(this.trailer.theta - this.theta));
+  }
+
+  // Posizione del gancio e del centro del cassone dal suo angolo.
+  placeTrailer() {
+    const t = this.trailer;
+    if (!t) return;
+    const s = Math.sin(this.theta);
+    const c = Math.cos(this.theta);
+    const back = this.halfLength + 0.3;
+    t.hitch = [this.x - s * back, this.y - c * back];
+    const ts = Math.sin(t.theta);
+    const tc = Math.cos(t.theta);
+    const d = t.drawbar + t.length / 2;
+    t.x = t.hitch[0] - ts * d;
+    t.y = t.hitch[1] - tc * d;
+  }
+
+  // Ingombro del cassone del rimorchio, nello stesso formato di getShape
+  // (per le collisioni con i palazzi). null se non c'è.
+  trailerShape() {
+    const t = this.trailer;
+    if (!t || !t.attached) return null;
+    const s = Math.sin(t.theta);
+    const c = Math.cos(t.theta);
+    const fwd = [s, c];
+    const right = [c, -s];
+    const hl = t.length / 2;
+    const hw = t.width / 2;
+    const corners = [];
+    for (const [fl, rl] of [
+      [1, 1],
+      [1, -1],
+      [-1, -1],
+      [-1, 1],
+    ]) {
+      corners.push([t.x + fwd[0] * hl * fl + right[0] * hw * rl, t.y + fwd[1] * hl * fl + right[1] * hw * rl]);
+    }
+    const perimeter = [];
+    for (let i = 0; i < 4; i++) {
+      const [ax, ay] = corners[i];
+      const [bx, by] = corners[(i + 1) % 4];
+      const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / 0.5));
+      for (let k = 0; k < n; k++) perimeter.push([ax + ((bx - ax) * k) / n, ay + ((by - ay) * k) / n]);
+    }
+    return { x: t.x, y: t.y, fwd, right, halfLength: hl, halfWidth: hw, corners, perimeter, vel: this.worldVelocity() };
+  }
+
+  // Il cassone tocca un palazzo: si gira attorno al gancio per uscirne (la
+  // parte di lato) e la parte lungo il rimorchio ferma l'auto (in retro contro
+  // un muro). mtv come in collideCarPolygon. Restituisce l'urto (m/s).
+  trailerPush(mtv) {
+    const t = this.trailer;
+    if (!t || !t.attached || !mtv) return 0;
+    const mx = mtv[0];
+    const my = mtv[1];
+    if (!Number.isFinite(mx) || !Number.isFinite(my)) return 0;
+    const ts = Math.sin(t.theta);
+    const tc = Math.cos(t.theta);
+    const along = mx * ts + my * tc; // + = spinto verso il gancio
+    const side = mx * tc - my * ts; // + = spinto verso la destra del rimorchio
+    // di lato: ruota attorno al gancio (il cassone è a circa metà timone+cassone)
+    const arm = t.drawbar + t.length * 0.6;
+    t.theta -= clamp(side / arm, -0.3, 0.3);
+    t.omega *= 0.3;
+    // lungo il rimorchio: spinge tutta l'auto (solo se va contro il muro)
+    let hit = 0;
+    if (Math.abs(along) > 0.01) {
+      const [vx, vy] = this.worldVelocity();
+      const vn = vx * ts + vy * tc; // velocità lungo il rimorchio (+ verso il gancio)
+      if (along > 0 && vn < 0) {
+        hit = -vn;
+        this.setWorldVelocity(vx - vn * ts * 1.1, vy - vn * tc * 1.1);
+      }
+      this.x += ts * along;
+      this.y += tc * along;
+    }
+    this.placeTrailer();
+    if (hit > 1.5) this.recordImpact(hit * 0.6, "muro");
+    return hit;
+  }
+
+  // Dinamica del rimorchio (dopo che l'auto si è mossa). L'asse del
+  // carrello non scivola di lato finché le gomme tengono: il cassone segue il
+  // gancio (vincolo cinematico); la sua inerzia lo fa arrivare in ritardo e,
+  // veloci, lo smorzamento cala: oltre i 90-100 km/h una sterzata brusca lo
+  // fa ondeggiare e tira la coda dell'auto da un lato e dall'altro.
+  updateTrailer(dt) {
+    const t = this.trailer;
+    if (!t || !t.attached) return;
+    if (!Number.isFinite(t.theta)) t.theta = this.theta;
+    if (!Number.isFinite(t.omega)) t.omega = 0;
+    const s = Math.sin(this.theta);
+    const c = Math.cos(this.theta);
+    const back = this.halfLength + 0.3;
+    // velocità del gancio nel mondo: auto + rotazione attorno al baricentro
+    // gancio = centro − fwd·back; con theta orario da nord d(fwd)/dθ =
+    // (cos, −sin) = destra, quindi la velocità del gancio è v − r·back·destra
+    const [vx, vy] = this.worldVelocity();
+    const hx = vx - this.r * back * c;
+    const hy = vy + this.r * back * s;
+    const ts = Math.sin(t.theta);
+    const tc = Math.cos(t.theta);
+    // componente del moto del gancio di traverso al rimorchio
+    const lat = hx * tc - hy * ts; // + = verso la destra del rimorchio
+    const Lt = t.axle;
+    const speed = Math.hypot(hx, hy);
+    const omegaKin = lat / Lt; // il rimorchio ruota per seguire il gancio
+    // gomme del carrello: più lente a raddrizzarlo quando l'aderenza è bassa
+    const grip = clamp(this.surfaceGripEff * (1 - 0.75 * clamp(this.aquaplane, 0, 1)), 0.2, 1.2);
+    // veloci le gomme del carrello smorzano meno (oltre gli 80 km/h circa):
+    // l'ondeggiamento dura di più, come un carrello vero preso troppo forte
+    const K = 7 * grip * clamp(1 - (speed - 22) / 40, 0.45, 1);
+    const prevOmega = t.omega;
+    t.omega += (omegaKin - t.omega) * Math.min(1, K * dt);
+    if (this.airborne) t.omega = prevOmega;
+    t.theta += t.omega * dt;
+    // angolo massimo (timone contro il paraurti): oltre si piega con l'auto
+    let ang = Math.atan2(Math.sin(t.theta - this.theta), Math.cos(t.theta - this.theta));
+    const maxAng = 1.35;
+    t.jackknife = Math.abs(ang) >= maxAng;
+    if (t.jackknife) {
+      ang = Math.sign(ang) * maxAng;
+      t.theta = this.theta + ang;
+      t.omega = this.r;
+      // in retro piegato: le gomme strisciano, si rallenta
+      if (this.u < 0) this.u *= Math.max(0, 1 - 3 * dt);
+    }
+    // ondeggiamento letto da chi disegna o suona (0..1)
+    const swayNow = clamp(Math.abs(t.omega - omegaKin) * (speed / 25), 0, 1);
+    t.sway += (swayNow - t.sway) * Math.min(1, 4 * dt);
+    // Reazione sul gancio: il rimorchio che gira spinge la coda dell'auto di
+    // lato (forza ≈ massa · braccio · accelerazione angolare), smorzata.
+    if (!this.airborne && speed > 3) {
+      const alpha = (t.omega - prevOmega) / dt;
+      const arm = Lt * 0.5;
+      // il gancio spinge il timone verso la destra del rimorchio con m·braccio·α:
+      // sull'auto arriva la reazione, opposta (+ = auto spinta a destra del rimorchio)
+      const F = -clamp(t.mass * arm * alpha, -t.mass * 6, t.mass * 6) * 0.5;
+      if (Number.isFinite(F)) {
+        // in direzione "destra del rimorchio", nel riferimento auto
+        const fxw = F * tc;
+        const fyw = -F * ts;
+        const fLat = fxw * c - fyw * s; // + = verso la destra dell'auto
+        this.v += (fLat / this.mass) * dt;
+        // momento sul baricentro: il gancio è dietro, spingerlo a destra gira il muso a sinistra
+        const I = (this.mass * (this.halfLength * this.halfLength + this.halfWidth * this.halfWidth)) / 3 * Math.max(0.5, this.yawInertia);
+        this.r = clamp(this.r - ((fLat * back) / I) * dt, -3, 3);
+      }
+      // Frenando, il carrello senza freni spinge sul gancio lungo il suo asse:
+      // se è già piegato, la spinta di traverso piega ancora di più (rischio
+      // di "coltello" frenando forte in curva).
+      if (this.ax < -1 && this.u > 3) {
+        const push = t.mass * -this.ax * 0.5;
+        // rimorchio girato a destra (ang > 0): la spinta lungo il suo asse ha
+        // una parte verso la destra dell'auto, sul gancio dietro: la coda va a
+        // destra e il muso a sinistra (r cala), e l'angolo cresce ancora
+        const latPush = push * Math.sin(ang);
+        const I2 = (this.mass * (this.halfLength * this.halfLength + this.halfWidth * this.halfWidth)) / 3 * Math.max(0.5, this.yawInertia);
+        if (Number.isFinite(latPush)) this.r = clamp(this.r - ((latPush * back) / I2) * dt, -3, 3);
+      }
+    }
+    this.placeTrailer();
+  }
+
+  // Salto: spinta verso l'alto (m/s) da una rampa naturale o un cordolo preso forte.
+  launch(vz) {
+    if (!(vz > 0.2) || this.overturned || this.fallen) return;
+    if (!this.airborne) {
+      this.airborne = true;
+      this.airHeight = 0.001;
+      this.airVz = this.groundVz + vz;
+      this.airTime = 0;
+    } else {
+      this.airVz += vz * 0.5;
+    }
+  }
+
+  // Suolo sotto l'auto: la pendenza (car.grade, dal gioco) dice quanto il
+  // terreno sale o scende alla velocità attuale. Su una cresta il terreno
+  // scende più svelto di quanto la gravità tiri giù l'auto: le ruote si
+  // staccano (solo pendenze vere, niente dossi artificiali). In volo niente
+  // sterzo, gas o freni: si atterra con un sobbalzo.
+  updateAir(dt) {
+    // la pendenza arriva a scatti (ogni 0,2 s): qui si smussa
+    const g = Number.isFinite(this.grade) ? clamp(this.grade, -0.4, 0.4) : 0;
+    if (!Number.isFinite(this.gradeSmooth)) this.gradeSmooth = g;
+    this.gradeSmooth += (g - this.gradeSmooth) * Math.min(1, dt / 0.3);
+    const gs = this.gradeSmooth;
+    // salita più ripida dell'ultimo secondo (nel verso di marcia)
+    const upNow = this.u >= 0 ? gs : -gs;
+    if (!Number.isFinite(this.gradeUpRecent)) this.gradeUpRecent = 0;
+    this.gradeUpRecent = Math.max(upNow, this.gradeUpRecent - dt * 0.1);
+    const vg = (this.u * gs) / Math.sqrt(1 + gs * gs);
+    const prevVg = Number.isFinite(this.groundVz) ? this.groundVz : vg;
+    this.groundVz = Number.isFinite(vg) ? vg : 0;
+    if (!this.airborne) {
+      // le sospensioni si allungano un poco prima di staccarsi (×1,5 g); le
+      // quote vengono dalle curve di livello (ogni 10 m): per non inventare
+      // salti dove la strada è solo un po' irregolare servono velocità
+      // (oltre 54 km/h) e una cresta vera, da una salita di almeno il 6%.
+      const groundAcc = (this.groundVz - prevVg) / dt;
+      if (groundAcc < -G * 1.5 && Math.abs(this.u) > 15 && this.gradeUpRecent > 0.06 && !this.overturned && !this.fallen) {
+        this.airborne = true;
+        this.airHeight = 0.001;
+        this.airVz = prevVg;
+        this.airTime = 0;
+      } else {
+        this.airVz = this.groundVz;
+        this.airHeight = 0;
+        return;
+      }
+    }
+    this.airTime += dt;
+    this.airVz -= G * dt;
+    this.airHeight += (this.airVz - this.groundVz) * dt;
+    if (!Number.isFinite(this.airHeight) || !Number.isFinite(this.airVz)) {
+      this.airHeight = 0;
+      this.airVz = this.groundVz;
+    }
+    if (this.airHeight <= 0 || this.airTime > 4) {
+      // atterraggio: colpo proporzionale alla velocità verso il suolo
+      const hit = Math.max(0, this.groundVz - this.airVz);
+      this.airborne = false;
+      this.airHeight = 0;
+      this.airVz = this.groundVz;
+      this.landCount += 1;
+      if (hit > 0.5) {
+        this.bump(Math.min(1.6, hit * 0.35));
+        this.bumpTimer = Math.max(this.bumpTimer, 0.1 + Math.min(0.3, hit * 0.05));
+      }
+    }
   }
 
   // 1.0.0 — Sterzo da tastiera. I tasti danno solo 0 o ±1: senza filtro
@@ -278,7 +627,8 @@ class CarPhysics {
 
   // Giri che il motore avrebbe in una marcia, alla velocità attuale.
   rpmInGear(gear, kmh) {
-    const top = gear === 0 ? this.reverseTopKmh : this.gearTopKmh[gear - 1];
+    // 1.1.0: rapporti corti o lunghi dall'assetto (la retro resta com'è)
+    const top = gear === 0 ? this.reverseTopKmh : this.gearTopKmh[gear - 1] * this.gearScale();
     return (kmh / top) * this.maxRpm;
   }
 
@@ -406,8 +756,36 @@ class CarPhysics {
       this.clutch = 1;
     }
 
+    // 1.1.0 — Turbo stimato (per il fischio): sale con gas e giri, con il
+    // ritardo dell'acceleratore; al rilascio cala svelto.
+    const boostT = this.engineOn ? clamp(absThrottle * clamp((this.rpm - 1800) / 2600, 0, 1), 0, 1) : 0;
+    if (!Number.isFinite(this.boost)) this.boost = 0;
+    this.boost += (boostT - this.boost) * Math.min(1, (boostT > this.boost ? 3 : 8) * dt);
+
+    // 1.1.0 — Nitro: mentre si tiene il tasto, con il gas e una marcia avanti,
+    // la carica (4 s piena) dà il 35% di spinta e di potenza in più; spento si
+    // ricarica in circa 25 s.
+    const n = this.nitro || (this.nitro = { charge: 1, active: false });
+    if (!Number.isFinite(n.charge)) n.charge = 0;
+    n.active = !!input.nitro && n.charge > 0.01 && cmd > 0.5 && this.gear >= 1 && this.engineOn && !prep && !this.airborne;
+    if (n.active) n.charge = Math.max(0, n.charge - dt / 4);
+    else if (!input.nitro) n.charge = Math.min(1, n.charge + dt / 25);
+    const nitroK = n.active ? 1.35 : 1;
+
     if (prep || this.shiftTimer > 0 || this.limiter) return 0;
-    return throttle * this.maxEngineForce * this.torqueAt(this.rpm) * this.gearForceFactor(this.gear) * this.powerFactor * (0.4 + 0.6 * this.clutch);
+    // rapporti corti: più spinta alle ruote (e il contrario)
+    let force = (throttle * this.maxEngineForce * this.torqueAt(this.rpm) * this.gearForceFactor(this.gear) * this.powerFactor * (0.4 + 0.6 * this.clutch) * nitroK) / this.gearScale();
+    // 1.1.0 — Potenza massima: oltre P/v la spinta non cresce (niente spinta
+    // costante fino a velocità esagerate)
+    if (this.powerKw > 0 && force > 0) {
+      // con i rapporti corti il motore resta più a lungo vicino al regime di
+      // potenza massima: in media alle ruote ne arriva un po' di più
+      const gk = this.gearScale();
+      const shortK = gk < 1 ? 1 + (1 - gk) * 0.6 : 1;
+      const cap = (this.powerKw * 1000 * nitroK * this.powerFactor * shortK) / Math.max(4, Math.abs(this.u));
+      if (force > cap) force = cap;
+    }
+    return force;
   }
 
   get speedKmh() {
@@ -457,7 +835,8 @@ class CarPhysics {
     // dietro accelerando, affonda davanti frenando e si inclina in curva;
     // molle e barre rigide la tengono più piatta, il baricentro alto la fa
     // inclinare di più. La moto non rolla: si piega.
-    const soft = 1.4 - 0.8 * this.setup.springs;
+    // 1.1.0: col carico le stesse molle reggono più peso e la cassa si muove di più
+    const soft = (1.4 - 0.8 * this.setup.springs) * (1 + 0.6 * ((this.cargo || 0) / Math.max(1, this.massBase || this.mass)));
     const hK = h / 0.55;
     this.pitch = clamp(longAcc * 0.0045 * soft * hK, -0.07, 0.07);
     this.bodyRoll = this.isBike ? 0 : clamp(-this.loadAy * 0.006 * (soft - 0.3 * (this.setup.arb - 0.5)) * hK, -0.09, 0.09);
@@ -510,7 +889,7 @@ class CarPhysics {
     // Anche gli stati "secondari" (imbardata, sterzo, cassa, moto) non
     // devono mai portarsi dietro un NaN: tornano a riposo.
     if (!Number.isFinite(this.theta)) this.theta = this.safe && Number.isFinite(this.safe.theta) ? this.safe.theta : 0;
-    for (const k of ["r", "steer", "lean", "roll", "rollRate", "heave", "heaveVel", "ax", "ay", "tireLatAcc", "wheelie", "wheelieRate", "drift", "wheelSpin", "throttleEff", "pitch", "bodyRoll", "loadSlope", "hillHold", "launchTimer", "surfaceWet", "roughness", "steerIn", "steerRawPrev"]) {
+    for (const k of ["r", "steer", "lean", "roll", "rollRate", "heave", "heaveVel", "ax", "ay", "tireLatAcc", "wheelie", "wheelieRate", "drift", "wheelSpin", "throttleEff", "pitch", "bodyRoll", "loadSlope", "hillHold", "launchTimer", "surfaceWet", "roughness", "steerIn", "steerRawPrev", "airHeight", "airVz", "groundVz", "gradeSmooth", "boost", "onRails"]) {
       if (!Number.isFinite(this[k])) this[k] = 0;
     }
     for (const k of ["tireWear", "brakeWear"]) {
@@ -535,8 +914,16 @@ class CarPhysics {
     // derapate e controsterzo.
     const steerRaw = Number.isFinite(input.steer) ? clamp(input.steer, -1, 1) : 0;
     const steerShaped = this.shapeSteer(dt, steerRaw, input);
-    if (steerShaped !== input.steer) input = { throttle: input.throttle, brake: input.brake, steer: steerShaped, handbrake: input.handbrake };
-    if (this.roll > 0) input = { throttle: input.throttle * 0.3, brake: input.brake, steer: input.steer * 0.3, handbrake: input.handbrake };
+    if (steerShaped !== input.steer) input = { throttle: input.throttle, brake: input.brake, steer: steerShaped, handbrake: input.handbrake, nitro: input.nitro };
+    if (this.roll > 0) input = { throttle: input.throttle * 0.3, brake: input.brake, steer: input.steer * 0.3, handbrake: input.handbrake, nitro: false };
+    // 1.1.0 — carico dal menu (setup.cargo 0..1 del massimo), solo quando cambia
+    const cargoSet = this.setup ? this.setup.cargo : undefined;
+    if (Number.isFinite(cargoSet) && cargoSet !== this.cargoSetup) {
+      this.cargoSetup = cargoSet;
+      this.setCargo(clamp(cargoSet, 0, 1) * (this.cargoMax || 0));
+    }
+    // in volo le ruote non toccano: niente sterzo, gas e freni che contino
+    this.updateAir(dt);
     const steerIntent = this.roll > 0 ? steerRaw * 0.3 : steerRaw;
     this.steerIntent = steerIntent;
 
@@ -633,6 +1020,18 @@ class CarPhysics {
     let grip = this.surfaceGripEff * (1 - 0.75 * this.aquaplane) * (this.bumpTimer > 0 ? 0.6 : 1) * tempGrip * aero * wearGrip * (1 - 0.15 * mud);
     const punctures = this.punctured.filter(Boolean).length;
     grip *= 1 - 0.12 * punctures;
+    // 1.1.0 — Binari del tram: l'acciaio liscio tiene meno della gomma
+    // sull'asfalto, molto meno da bagnato (onRails 0..1 dal gioco).
+    const rails = Number.isFinite(this.onRails) ? clamp(this.onRails, 0, 1) : 0;
+    if (rails > 0) grip *= 1 - rails * (0.12 + 0.25 * clamp(this.surfaceWet, 0, 1));
+    // 1.1.0 — Trazione scelta nell'assetto e ripartizione della frenata
+    // (setup.brakeBias 0..1: 0 tutta davanti, 0,5 di serie, 1 tutta dietro)
+    const drv = this.driveType();
+    const bias = this.isBike ? 0 : this.setupValue("brakeBias", 0.5) - 0.5;
+    const brakeIn = clamp(input.brake || 0, 0, 1);
+    const rearLock = bias > 0.05 && absU > 6 ? brakeIn * clamp((bias - 0.05) / 0.45, 0, 1) * (this.assists.abs ? 0.5 : 1) : 0;
+    const frontLock = bias < -0.05 ? brakeIn * clamp((-bias - 0.05) / 0.45, 0, 1) : 0;
+    const esc = !!this.assists.esc && !this.isBike;
 
     // --- Frenata: ABS o ruote bloccate ---
     // Con l'ABS la frenata piena lascia sterzare; senza, oltre metà pedale le
@@ -658,15 +1057,23 @@ class CarPhysics {
     kinematicR *= 1 - 0.12 * (this.setup.arb - 0.5) * 2;
     // Integrale: col gas a fondo vicino al limite l'avantreno che tira allarga
     // la traiettoria (sottosterzo di potenza), meno con l'autobloccante aperto.
-    if (this.drivetrain === "awd" && input.throttle > 0.5 && this.gripUse > 0.6) {
+    if (drv === "awd" && input.throttle > 0.5 && this.gripUse > 0.6) {
       kinematicR *= 1 - 0.1 * input.throttle * clamp((this.gripUse - 0.6) / 0.4, 0, 1) * (0.6 + 0.4 * this.setup.lsd);
     }
+    // 1.1.0 — Trazione anteriore: le ruote davanti tirano e sterzano insieme;
+    // col gas vicino al limite (o se pattinano) il muso allarga di più.
+    if (drv === "fwd" && input.throttle > 0.3 && absU > 3) {
+      const near = clamp((this.gripUse - 0.45) / 0.4, 0, 1) + this.wheelSpin * 2;
+      kinematicR *= 1 - 0.3 * input.throttle * clamp(near, 0, 1);
+    }
+    // 1.1.0 — Frenata spostata davanti: l'avantreno si blocca prima e allarga
+    if (frontLock > 0) kinematicR *= 1 - 0.35 * frontLock;
     // Angolo di traverso: + se l'auto scivola verso la sua destra
     const slip = absU > 1 ? Math.atan2(this.v, absU) : 0;
 
     // Trazione posteriore: chiudere il gas di colpo in piena curva scarica il
     // posteriore e la coda allarga un poco (sovrasterzo da rilascio).
-    if (!this.isBike && this.drivetrain !== "awd" && this.prevThrottle > 0.6 && input.throttle < 0.1 && this.gripUse > 0.7 && absU > 12) {
+    if (!this.isBike && drv !== "awd" && this.prevThrottle > 0.6 && input.throttle < 0.1 && this.gripUse > 0.7 && absU > 12) {
       this.liftOffTimer = 0.4;
     }
     this.prevThrottle = input.throttle;
@@ -695,8 +1102,18 @@ class CarPhysics {
     }
     // Trazione posteriore: ruote che pattinano sterzando fanno uscire la coda.
     // Con l'autobloccante chiuso spingono entrambe e la coda esce di più.
-    if (this.wheelSpin > 0.2 && Math.abs(steerIntent) > 0.2 && absU > 5 && this.drivetrain !== "awd") {
+    if (this.wheelSpin > 0.2 && Math.abs(steerIntent) > 0.2 && absU > 5 && drv === "rwd") {
       this.drift = Math.min(1, this.drift + this.wheelSpin * (1.5 + 3 * this.setup.lsd) * dt);
+    }
+    // 1.1.0 — Frenata spostata dietro: le ruote posteriori si bloccano per
+    // prime e, sterzando, la coda esce (come un colpo di freno a mano leggero)
+    if (rearLock > 0 && Math.abs(steerIntent) > 0.05) {
+      this.drift = Math.min(1, this.drift + rearLock * 2.5 * dt);
+    }
+    // 1.1.0 — Controllo di stabilità: frenando una ruota alla volta chiude la
+    // derapata che non si è voluta (col freno a mano tirato lascia fare)
+    if (esc && !this.handbrake && this.drift > 0) {
+      this.drift = Math.max(0, this.drift - 3 * dt);
     }
     const d = this.drift;
 
@@ -718,9 +1135,12 @@ class CarPhysics {
     }
     let rTarget = clamp(kinematicR * (1 + 0.4 * d), -maxR, maxR);
     // Sovrasterzo da rilascio: la coda allarga verso l'esterno della curva
+    // (col controllo di stabilità acceso molto meno)
     if (this.liftOffTimer > 0 && Math.abs(kinematicR) > 0.02) {
-      rTarget += Math.sign(kinematicR) * 0.18 * (this.liftOffTimer / 0.4) * clamp((this.gripUse - 0.5) * 2, 0, 1);
+      rTarget += Math.sign(kinematicR) * 0.18 * (esc ? 0.3 : 1) * (this.liftOffTimer / 0.4) * clamp((this.gripUse - 0.5) * 2, 0, 1);
     }
+    // 1.1.0 — Frenata tutta dietro: la coda gira verso l'esterno della curva
+    if (rearLock > 0) rTarget += Math.sign(this.steer) * Math.sign(u || 1) * rearLock * 0.5 * Math.min(1, absU / 15);
     // Colpo di freno a mano: la coda esce verso l'esterno della curva
     // (1.0.0: in retromarcia la coda va dal lato giusto, coerente con lo sterzo)
     if (this.handbrake && d > 0) rTarget += Math.sign(this.steer) * Math.sign(u || 1) * d * 0.6 * Math.min(1, absU / 15);
@@ -733,6 +1153,24 @@ class CarPhysics {
     if (cs > 0 && Math.abs(slip) > 0.1 && absU > 4) {
       rTarget += Math.sign(slip) * Math.sign(u || 1) * cs * (Math.abs(slip) - 0.1) * 3;
     }
+    // 1.1.0 — Controllo di stabilità (assists.esc): se la coda scivola oltre
+    // ~3° o l'auto gira più di quanto chiede lo sterzo (sovrasterzo), riporta
+    // la rotazione verso quella voluta e toglie un po' di gas (vedi sotto).
+    // Col freno a mano tirato non interviene: le inversioni restano.
+    this.escActive = false;
+    if (esc && !this.handbrake && absU > 5 && !this.airborne) {
+      const ex = Math.abs(slip) - 0.05;
+      if (ex > 0) {
+        rTarget += Math.sign(slip) * Math.sign(u || 1) * ex * 5;
+        this.escActive = ex > 0.02;
+      }
+      const want = Math.abs(kinematicR) * 1.1 + 0.05;
+      const extra = Math.abs(rTarget) - want;
+      if (extra > 0 && (Math.sign(rTarget) === Math.sign(kinematicR) || Math.abs(kinematicR) < 0.02)) {
+        rTarget -= Math.sign(rTarget) * extra * 0.6;
+        this.escActive = true;
+      }
+    }
     // Danni dietro: la coda tira un poco da un lato
     rTarget += (this.wheelDamage[3] - this.wheelDamage[2]) * 0.04 * Math.min(1, absU / 10);
     // Vento laterale: gira un poco il muso
@@ -741,7 +1179,9 @@ class CarPhysics {
     // accelerazione laterale che il pilota chiede (serve alla piega della moto)
     this.desiredLat = clamp(kinematicR * absU, -maxLat, maxLat);
     const yawResponse = (9 - 4 * d) / this.yawInertia; // in derapata la rotazione ha più inerzia
-    this.r += (rTarget - this.r) * Math.min(1, yawResponse * dt);
+    // in volo l'auto tiene la rotazione che aveva (lo sterzo non conta)
+    if (this.airborne) this.r *= Math.max(0, 1 - 0.3 * dt);
+    else this.r += (rTarget - this.r) * Math.min(1, yawResponse * dt);
 
     // --- Rotazione della carrozzeria a quantità di moto invariata ---
     // La velocità resta quella che era nel mondo: è la carrozzeria a
@@ -774,7 +1214,7 @@ class CarPhysics {
     // così sopra i 90 km/h l'auto non "galleggia" sui cambi di corsia.
     let latDamp = 14;
     if (absU > 25 && Math.abs(input.steer) < 0.1 && d < 0.05 && !this.wheelsLocked) latDamp += 10 * clamp((absU - 25) / 25, 0, 1);
-    const dvLat = Math.min(Math.abs(this.v) * latDamp, maxLatDecel) * dt;
+    const dvLat = this.airborne ? 0 : Math.min(Math.abs(this.v) * latDamp, maxLatDecel) * dt;
     const speedBefore = Math.hypot(this.u, this.v);
     const vSign = Math.sign(this.v);
     this.v -= vSign * Math.min(Math.abs(this.v), dvLat);
@@ -823,7 +1263,8 @@ class CarPhysics {
     const L = this.loads;
     let driven;
     if (this.isBike) driven = L[2] + L[3];
-    else if (this.drivetrain === "awd") driven = (1 - lsd) * 2 * (Math.min(L[0], L[1]) + Math.min(L[2], L[3])) * 0.85 + lsd * (L[0] + L[1] + L[2] + L[3]);
+    else if (drv === "fwd") driven = (1 - lsd) * 2 * Math.min(L[0], L[1]) + lsd * (L[0] + L[1]);
+    else if (drv === "awd") driven = (1 - lsd) * 2 * (Math.min(L[0], L[1]) + Math.min(L[2], L[3])) * 0.85 + lsd * (L[0] + L[1] + L[2] + L[3]);
     else driven = (1 - lsd) * 2 * Math.min(L[2], L[3]) + lsd * (L[2] + L[3]);
     // (la deportanza è già nel carico delle ruote: qui non si conta due volte)
     let tractionLimit = this.tireMu * (grip / aero) * driven * 1.1;
@@ -852,10 +1293,17 @@ class CarPhysics {
     } else {
       this.wheelSpin = Math.max(0, this.wheelSpin - 6 * dt);
     }
+    // 1.1.0 — controllo di stabilità al lavoro: toglie gas finché l'auto è di traverso
+    if (this.escActive && drive > 0) drive *= 1 - 0.6 * clamp((Math.abs(slip) - 0.05) / 0.15, 0, 1);
+    // in volo le ruote girano a vuoto: nessuna spinta
+    if (this.airborne) drive = 0;
     // Scia: dietro un autobus o un camion l'aria spinge meno contro
     const drag = this.dragCoeff * (1 - 0.45 * this.draft);
     const fx = drive - drag * this.u * Math.abs(this.u);
-    this.u += (fx / this.mass) * dt;
+    // 1.1.0 — il rimorchio agganciato va spinto e frenato insieme all'auto
+    const towMass = this.trailer && this.trailer.attached ? this.trailer.mass : 0;
+    const massK = this.mass / (this.mass + towMass);
+    this.u += ((fx / this.mass) * massK - (towMass > 0 ? (0.013 * towMass * G * Math.sign(this.u)) / (this.mass + towMass) : 0)) * dt;
     // Pendenza: in salita si rallenta, in discesa si prende velocità. Da fermi
     // col freno (o il freno a mano) l'auto resta dove è.
     // 0.8.0 — Partenza in salita assistita: lasciato il freno da fermi in
@@ -865,7 +1313,7 @@ class CarPhysics {
     if (heldNow && Math.abs(this.grade) > 0.03) this.hillHold = 0.8;
     else if (this.hillHold > 0) this.hillHold = Math.abs(this.u) > 1.5 ? 0 : Math.max(0, this.hillHold - dt);
     const hillHeld = this.hillHold > 0 && Math.abs(this.u) < 0.3;
-    if (this.slopeAcc && !heldNow && !hillHeld) {
+    if (this.slopeAcc && !heldNow && !hillHeld && !this.airborne) {
       this.u += this.slopeAcc * dt;
     }
 
@@ -911,14 +1359,20 @@ class CarPhysics {
     // Moto: frenare forte in piega ruba aderenza alla curva. La frenata in
     // piega è più dolce (come un ABS da curva) e la moto si raddrizza.
     const bikeLeanK = this.isBike ? 1 - 0.45 * Math.sin(Math.min(1.2, Math.abs(this.lean))) : 1;
-    brakeForce += input.brake * this.maxBrakeForce * Math.min(1, grip + 0.1) * (this.wheelsLocked ? 0.85 : 1) * fade * absEff * padK * bikeLeanK;
+    // 1.1.0 — Ripartizione lontana da quella di serie: un asse arriva al
+    // limite prima dell'altro e la frenata totale cala (dietro di più)
+    const biasK = bias > 0 ? 1 - 0.55 * bias : 1 - 0.3 * -bias;
+    brakeForce += input.brake * this.maxBrakeForce * Math.min(1, grip + 0.1) * (this.wheelsLocked ? 0.85 : 1) * fade * absEff * padK * bikeLeanK * biasK;
     // Freno a mano: posteriore bloccato. In derapata frena meno (la coda
     // scivola di lato), da dritto frena sulle ruote posteriori (~0,35 g).
     if (this.handbrake) {
       const sideways = Math.min(1, Math.abs(slip) / 0.4);
       brakeForce += (this.a / this.wheelbase) * this.mass * G * this.tireMu * (0.8 - 0.45 * sideways);
     }
-    const dv = (brakeForce / this.mass) * dt;
+    // in volo le ruote non toccano: nessun freno, nessun attrito delle gomme
+    if (this.airborne) brakeForce = 0;
+    // il rimorchio senza freni propri: la stessa forza frena più massa
+    const dv = (brakeForce / this.mass) * massK * dt;
     if (Math.abs(this.u) <= dv) this.u = 0;
     else this.u -= Math.sign(this.u) * dv;
 
@@ -942,6 +1396,8 @@ class CarPhysics {
     const c = Math.cos(this.theta);
     this.x += (this.u * s + this.v * c) * dt;
     this.y += (this.u * c - this.v * s) * dt;
+    // 1.1.0 — il rimorchio segue
+    if (this.trailer) this.updateTrailer(dt);
   }
 
   // Molla e ammortizzatore della cassa dopo un sobbalzo (solo l'aspetto e
@@ -979,6 +1435,9 @@ class CarPhysics {
     const angle = speed > 0.5 ? clamp(lat / speed, 0, 1) : 0;
     this.bump((0.4 + Math.min(1.2, speed / 25)) * (0.6 + 0.4 * Math.min(1, angle * 4)));
     this.u *= 1 - (0.02 + 0.1 * angle);
+    // 1.1.0 — Cordolo preso forte e di petto: un piccolo salto (un decimo di
+    // secondo o poco più), mai di striscio o piano
+    if (speed > 14 && angle > 0.15 && !this.isBike) this.launch(Math.min(0.9, (speed - 14) * 0.05 + angle * 0.6));
     this.bumpTimer = Math.max(this.bumpTimer, 0.25);
     // la ruota davanti che sale tira verso il cordolo
     const kick = Math.min(0.25, lat * 0.04) * Math.min(1, speed / 8);
@@ -1093,6 +1552,10 @@ class CarPhysics {
     this.ay = 0;
     this.tireLatAcc = 0;
     this.drift = 0;
+    this.airborne = false;
+    this.airHeight = 0;
+    if (this.nitro) this.nitro.active = false;
+    if (this.trailer) this.updateTrailer(dt);
   }
 
   // Moto: si piega in curva quanto serve; se le gomme scivolano troppo o
@@ -1182,6 +1645,16 @@ class CarPhysics {
     this.pitch = 0;
     this.bodyRoll = 0;
     this.steerIn = 0;
+    this.airborne = false;
+    this.airHeight = 0;
+    this.airVz = 0;
+    this.groundVz = 0;
+    // il rimorchio torna dritto dietro l'auto
+    if (this.trailer) {
+      this.trailer.theta = this.theta;
+      this.trailer.omega = 0;
+      this.placeTrailer();
+    }
   }
 
   // Ripara tutto (respawn, officina): anche gomme e pastiglie nuove.

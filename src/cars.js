@@ -8,7 +8,7 @@
   const CAR_MODELS = {
     utilitaria: {
       name: "Utilitaria",
-      measured: { vmaxKmh: 212, zeroTo100S: 6.8 }, // misurati nel gioco
+      measured: { vmaxKmh: 188, zeroTo100S: 6.9 }, // misurati nel gioco (1.1.0, tests/fisica.mjs)
       body: {
         style: "berlina",
         L: 4.0,
@@ -25,7 +25,7 @@
       physics: {
         mass: 1200,
         maxEngineForce: 8200,
-        gearTopKmh: [50, 85, 120, 155, 190, 225],
+        gearTopKmh: [50, 85, 120, 150, 180, 205], // 1.1.0: quarta-sesta più corte
         corneringGrip: 1.5,
         dragCoeff: 0.65,
         halfLength: 2.0,
@@ -44,12 +44,14 @@
         engineInertia: 1, // volano di serie
         // 1.0.0: s per arrivare da tastiera, in velocità, alla sterzata utile
         keySteerTime: 0.3,
+        // 1.1.0: potenza alle ruote (kW): la velocità massima la decide l'aria
+        powerKw: 110,
       },
       color: "#c8161b",
     },
     sportiva: {
       name: "Sportiva",
-      measured: { vmaxKmh: 268, zeroTo100S: 5.4 },
+      measured: { vmaxKmh: 261, zeroTo100S: 5.4 },
       body: {
         style: "coupe",
         L: 4.4,
@@ -83,12 +85,13 @@
         throttleLag: 0.05, // farfalla pronta
         engineInertia: 0.75, // volano leggero: sale di giri svelta
         keySteerTime: 0.25, // sterzo diretto anche da tastiera
+        powerKw: 230,
       },
       color: "#f2b705",
     },
     furgone: {
       name: "Furgone",
-      measured: { vmaxKmh: 174, zeroTo100S: 11.1 },
+      measured: { vmaxKmh: 165, zeroTo100S: 11.4 },
       body: {
         style: "furgone",
         L: 4.9,
@@ -122,12 +125,15 @@
         throttleLag: 0.22, // diesel turbo: il turbo ci mette un attimo
         engineInertia: 1.4, // volano pesante, pigro
         keySteerTime: 0.38, // grande e alto: da tastiera sterza più dolce
+        powerKw: 115,
+        cargoMax: 1000, // kg nel vano (1.1.0)
+        canTow: true, // gancio per il rimorchio (1.1.0)
       },
       color: "#f4f4f2",
     },
     fuoristrada: {
       name: "Fuoristrada 4x4",
-      measured: { vmaxKmh: 185, zeroTo100S: 9.5 }, // misurati nel gioco
+      measured: { vmaxKmh: 174, zeroTo100S: 9.7 }, // misurati nel gioco
       body: {
         style: "suv",
         L: 4.5,
@@ -163,12 +169,14 @@
         throttleLag: 0.15,
         engineInertia: 1.25,
         keySteerTime: 0.34,
+        powerKw: 125,
+        canTow: true, // gancio per il rimorchio (1.1.0)
       },
       color: "#1f7a3a",
     },
     moto: {
       name: "Moto",
-      measured: { vmaxKmh: 235, zeroTo100S: 3.5 },
+      measured: { vmaxKmh: 235, zeroTo100S: 3.6 },
       body: {
         style: "moto",
         L: 2.1,
@@ -265,6 +273,19 @@
       car.wheelie = 0;
       car.wheelieRate = 0;
     }
+    // 1.1.0: potenza, carico, gancio. Massa e baricentro "a vuoto" restano a
+    // parte: il carico si somma (setCargo) e si tiene cambiando mezzo, nei
+    // limiti del nuovo (0 se non ha un vano).
+    car.powerKw = p.powerKw || 0;
+    car.massBase = p.mass;
+    car.cgBase = car.cgHeightBase;
+    car.aBase = car.a;
+    car.yawInertiaBase = car.yawInertia;
+    car.cargoMax = p.cargoMax || 0;
+    car.cargoSetup = null; // si rilegge setup.cargo al prossimo passo
+    if (typeof car.setCargo === "function") car.setCargo(car.cargo || 0);
+    car.canTow = !!p.canTow;
+    if (car.trailer && !car.canTow) car.trailer = null;
     if (car.gear > car.gearTopKmh.length) car.gear = car.gearTopKmh.length;
   }
 

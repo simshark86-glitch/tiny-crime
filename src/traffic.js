@@ -869,7 +869,7 @@
           id: nextId++, kind, mesh, len, width, vmax, mass, look, free: null,
           edge: at.e, dir: at.dir, s: at.s, speed: vmax * 0.6,
           driver: rnd(0.85, 1.12) * (world.night ? 1.08 : 1), distracted: Math.random() < (world.night ? 0.06 : 0.03),
-          lane: kind === "tram" ? 0 : kind === "bici" || kind === "fattorino" ? 2.9 : at.e.oneway ? 0 : 1.75,
+          lane: kind === "tram" ? 0 : kind === "bici" || kind === "fattorino" ? (wideTwoWay(at.e) ? rightLane(at.e) + 0.9 : 2.9) : restLane(at.e),
           x: 0, y: 0, hx: 0, hy: 1, stopTimer: 0, hazard: false, crashed: false, crashTimer: 0,
           blockedTimer: 0, honk: 0, siren: kind === "ambulanza", path: null, pathAge: 99, busStop: rnd(150, 400),
           sub,
@@ -934,7 +934,7 @@
           v.uturn = 3;
         }
         // chi ha la corsia governata da updateVehicle ci scivola piano (niente salti)
-        if (v.kind !== "tram" && v.kind !== "bici" && v.kind !== "fattorino" && !v.laneCtl) v.lane = v.edge.oneway ? 0 : 1.75;
+        if (v.kind !== "tram" && v.kind !== "bici" && v.kind !== "fattorino" && !v.laneCtl) v.lane = restLane(v.edge);
       }
       placeOnEdge(v);
       return true;
@@ -968,7 +968,7 @@
         v.s -= v.edge.len;
         v.edge = best.e;
         v.dir = best.dir;
-        v.lane = v.edge.oneway ? 0 : 1.75;
+        v.lane = restLane(v.edge);
       }
       placeOnEdge(v);
       return true;
@@ -1060,16 +1060,41 @@
     function baseLane(v) {
       if (v.kind === "tram") return 0;
       // bici e fattorini sul bordo destro (sulle strade a due corsie, oltre la corsia di destra)
-      if (v.kind === "bici" || v.kind === "fattorino") return v.edge.oneway && MULTI.has(v.edge.cls) ? 3.4 : 2.9;
+      if (v.kind === "bici" || v.kind === "fattorino") return v.edge.oneway && MULTI.has(v.edge.cls) ? 3.4 : wideTwoWay(v.edge) ? rightLane(v.edge) + 0.9 : 2.9;
       // 0.8.0: l'ambulanza con la sirena passa nel corridoio, tra le due corsie
       if (v.edge.oneway && MULTI.has(v.edge.cls) && v.kind === "ambulanza" && v.siren) return 0;
       if (v.edge.oneway) return MULTI.has(v.edge.cls) ? (v.slot || 1) * 1.75 : 0;
+      // 1.1.0: strade larghe a doppio senso: si tiene la corsia di destra,
+      // quella di sinistra (nella propria metà) serve per superare
+      if (wideTwoWay(v.edge)) return v.slot === -1 || (v.kind === "ambulanza" && v.siren) ? 1.75 : rightLane(v.edge);
       return 1.75;
+    }
+
+    // 1.1.0: corsie per senso di marcia. Le strade larghe a doppio senso
+    // (autostrade, superstrade e strade principali: 7-9 m per senso nelle
+    // mezze larghezze del gioco) hanno due corsie per senso. Mapbox dà il
+    // numero di corsie (lane_count) solo in Giappone: altrove si usa la classe.
+    function wideTwoWay(e) {
+      return !!e && !e.oneway && MULTI.has(e.cls);
+    }
+    // centro della corsia di destra (m a destra della mezzeria)
+    function rightLane(e) {
+      return Math.max(1.75, halfOf(e.cls) - 1.9);
+    }
+    // corsia di riposo appena si entra in un tratto (senza scivolare)
+    function restLane(e) {
+      return e.oneway ? 0 : wideTwoWay(e) ? rightLane(e) : 1.75;
+    }
+    // centro della corsia `slot` (1 destra, -1 sinistra) sulle strade a due corsie
+    function slotLane(e, slot) {
+      if (e.oneway) return slot * 1.75;
+      return slot === -1 ? 1.75 : rightLane(e);
     }
 
     // Corsia accostata al marciapiede (fermate, taxi, carico e scarico).
     function curbLane(v) {
       if (v.edge.oneway && !MULTI.has(v.edge.cls)) return 2.0;
+      if (wideTwoWay(v.edge)) return Math.min(baseLane(v) + 1.0, halfOf(v.edge.cls) - v.width / 2 - 0.3);
       return baseLane(v) + 1.0;
     }
 
@@ -1600,6 +1625,8 @@
           // 0.8.0: corridoio d'emergenza sulle strade a due corsie: chi è a
           // sinistra si sposta a sinistra, chi è a destra a destra
           if (v.edge.oneway && MULTI.has(v.edge.cls) && v.slot === -1 && !twoWheels) laneAdd = -1.4;
+          // 1.1.0: a doppio senso chi è nella corsia di sinistra si stringe verso la mezzeria
+          else if (wideTwoWay(v.edge) && v.slot === -1 && !twoWheels) laneAdd = -0.8;
           v.corridor = true;
         }
       }
@@ -1690,21 +1717,24 @@
         }
       }
       // strade larghe a senso unico: si cambia corsia per superare chi è lento
-      const multi = v.edge.oneway && MULTI.has(v.edge.cls) && !twoWheels && v.kind !== "tram";
+      // 1.1.0: anche sulle strade larghe a doppio senso (due corsie per senso)
+      const multi = ((v.edge.oneway && MULTI.has(v.edge.cls)) || wideTwoWay(v.edge)) && !twoWheels && v.kind !== "tram";
       if (multi) {
         if (!v.slot) v.slot = 1;
         v.slotCool = (v.slotCool || 0) - dt;
         if (v.slotCool <= 0) {
-          if (v.slot === 1 && ob && ahead.gap < 30 && ob.speed < targetFree - 2.5 && laneFree(v, -1.75 - v.lane, 10, 30)) {
+          if (v.slot === 1 && ob && ahead.gap < 30 && ob.speed < targetFree - 2.5 && laneFree(v, slotLane(v.edge, -1) - v.lane, 10, 30)) {
             v.slot = -1;
             v.slotCool = 5;
-          } else if (v.slot === -1 && laneFree(v, 1.75 - v.lane, 8, 35)) {
+          } else if (v.slot === -1 && laneFree(v, slotLane(v.edge, 1) - v.lane, 8, 35)) {
             v.slot = 1;
             v.slotCool = 5;
           }
         }
       }
       let laneT = laneOverride !== null ? laneOverride : baseLane(v) + laneAdd;
+      // 1.1.0: sulle strade larghe a doppio senso mai oltre il bordo della carreggiata
+      if (wideTwoWay(v.edge)) laneT = Math.min(laneT, halfOf(v.edge.cls) - v.width / 2 - 0.3);
       if (v.passing && passLane !== null) laneT = Math.min(laneT, passLane);
       if (twoLane !== null && laneOverride === null) laneT = Math.min(laneT, twoLane);
       if (ind === 0 && (v.returning || multi) && !twoWheels && Math.abs(laneT - v.lane) > 0.5) ind = laneT > v.lane ? 1 : -1;
@@ -1824,6 +1854,28 @@
     }
 
     // --- Polizia ---
+    // 1.1.0: difficoltà della polizia (opzione world.policeLevel: "facile",
+    // "normale", "difficile"; se manca vale "normale", cioè come prima).
+    // Con 1-2 stelle la pattuglia resta gentile a ogni livello; in tempi
+    // tranquilli resta una sola pattuglia (metà del tempo nessuna).
+    const POLICE_LEVELS = {
+      // calm: secondi senza essere visti per perdere una stella; patrols: pattuglie
+      // al massimo da ricercati; blockStars: stelle per i posti di blocco (e le
+      // strisce chiodate); blockEvery: secondi tra un posto di blocco e l'altro;
+      // heliStars: stelle per l'elicottero; push: m/s in più per stella; bust:
+      // secondi accanto all'auto ferma per l'arresto
+      facile: { calm: 8, patrols: 2, blockStars: 4, blockEvery: 50, heliStars: 5, push: 1, bust: 4.5 },
+      normale: { calm: 12, patrols: 4, blockStars: 3, blockEvery: 35, heliStars: 5, push: 2, bust: 3 },
+      difficile: { calm: 16, patrols: 5, blockStars: 3, blockEvery: 25, heliStars: 4, push: 3, bust: 2.5 },
+    };
+    function policeLevelName() {
+      const l = S.world && S.world.policeLevel;
+      return POLICE_LEVELS[l] ? l : "normale";
+    }
+    function PL() {
+      return POLICE_LEVELS[policeLevelName()];
+    }
+
     // La polizia vede chi scappa solo se è vicino o se nessun palazzo è in mezzo.
     function policeSees(v, fo) {
       if (ctx.hidden && ctx.hidden()) return false;
@@ -1948,7 +2000,7 @@
         v.hy /= hl;
         // ci si ferma a 5 m dall'auto (con 1-2 stelle a 6,5 m, con calma)
         const stopAt = gentle ? 6.5 : 5;
-        let target = Math.max(0, Math.min(v.vmax + wanted * 2, (real.speedKmh || 0) / 3.6 + (gentle ? 2 : 4), (realD - stopAt) * (gentle ? 0.9 : 1.5)));
+        let target = Math.max(0, Math.min(v.vmax + wanted * PL().push, (real.speedKmh || 0) / 3.6 + (gentle ? 2 : 4), (realD - stopAt) * (gentle ? 0.9 : 1.5)));
         if (!Number.isFinite(target)) target = 0;
         v.speed += Math.max(-8 * dt, Math.min(4 * dt, target - v.speed));
         v.x += v.hx * v.speed * dt;
@@ -1969,7 +2021,7 @@
       if (v.offRoad && !backOnRoad(v)) return;
       v.siren = true;
       // a vista o appena segnalato si corre; mentre si cerca si va più piano
-      let target = clock - seenT < 2.5 || chasing ? v.vmax + wanted * 2 : 12;
+      let target = clock - seenT < 2.5 || chasing ? v.vmax + wanted * PL().push : 12;
       // 0.8.0: con 1-2 stelle o mentre si cerca, col rosso si attraversa con prudenza
       if (!chasing && (wanted <= 2 || clock - seenT > 2.5)) {
         const red = redAhead(v, 30);
@@ -2124,8 +2176,10 @@
         const spots = barrierSpots(p, 5.05, half - 0.9).concat(barrierSpots(p, -half + 0.9, -5.05));
         addBarriers(spots, meshes, solids);
       }
-      roadblock = { cars, x: p.x, y: p.y, meshes, solids };
-      message("Posto di blocco più avanti!");
+      // 1.1.0: strisce chiodate sul lato da cui si arriva
+      const spikes = addSpikes(best, fo);
+      roadblock = { cars, x: p.x, y: p.y, meshes, solids, spikes };
+      message("Posto di blocco con le strisce chiodate più avanti!");
     }
 
     // Posto per un posto di blocco al centro del tratto `e` (punto p): lontano
@@ -2165,17 +2219,18 @@
             v.siren = false;
             v.lightsOnly = true;
           }
-          if (far || (live.every((v) => outOfSight(v.x, v.y)) && roadblock.meshes.every((m) => outOfSight(m.root.userData.x, m.root.userData.y)))) {
+          if (far || (live.every((v) => outOfSight(v.x, v.y)) && roadblock.meshes.every((m) => outOfSight(m.root.userData.x, m.root.userData.y)) && (!roadblock.spikes || outOfSight(roadblock.spikes.x, roadblock.spikes.y)))) {
             for (const v of live) removeVehicle(v);
             for (const m of roadblock.meshes) scene.remove(m.root);
+            if (roadblock.spikes && roadblock.spikes.mesh) scene.remove(roadblock.spikes.mesh);
             roadblock = null;
             roadblockTimer = 30;
           }
         } else for (const v of roadblock.cars) if (vehicles.includes(v)) v.lightsOnly = false;
         return;
       }
-      if (wanted >= 3 && roadblockTimer <= 0 && graph) {
-        roadblockTimer = 35;
+      if (wanted >= PL().blockStars && roadblockTimer <= 0 && graph) {
+        roadblockTimer = PL().blockEvery;
         tryRoadblock();
       }
     }
@@ -2183,7 +2238,7 @@
     // Elicottero: col massimo delle stelle segue dall'alto, di notte col faro.
     function updateHeli(dt) {
       const fo = focus();
-      if (!heli && wanted >= 5 && scene) {
+      if (!heli && wanted >= PL().heliStars && scene) {
         const m = window.Meshes.helicopter();
         scene.add(m.root);
         const spot = window.Meshes.wallGlow(0xfff4d0);
@@ -2194,7 +2249,7 @@
         message("Elicottero della polizia in arrivo");
       }
       if (!heli) return;
-      if (wanted < 4) {
+      if (wanted < PL().heliStars - 1) {
         heli.leaving = true;
       }
       // sotto un tunnel o nascosto non ti vede: gira in tondo sull'ultima posizione nota
@@ -2312,6 +2367,8 @@
         const v = addVehicle("auto", at, { keep: true, update: () => {}, speed: 0, hazard: true });
         v.lane = at.e.oneway ? 2.2 : 3.3;
         placeOnEdge(v);
+        // 1.1.0: a volte perde olio (sotto il motore)
+        addOil(v.x + v.hx * v.len * 0.3, v.y + v.hy * v.len * 0.3, 0.3);
         happening = { kind: "panne", cars: [v], t: 0, help: 0 };
         message("Un'auto in panne più avanti: fermati accanto per aiutare");
       }
@@ -2337,14 +2394,14 @@
       const policeNear = !hidden && (clock - seenT < 1 || !!heliSees);
       if (wanted > 0) {
         calmTimer = policeNear ? 0 : calmTimer + dt;
-        if (calmTimer > 12) {
+        if (calmTimer > PL().calm) {
           calmTimer = 0;
           setWanted(wanted - 1);
         }
         // arresto: auto ferma (o chi va a piedi) con una pattuglia accanto
         const close = vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - fo0.x, v.y - fo0.y) < (wanted <= 2 ? 10 : 8));
         bustTimer = close && fo0.speedKmh < 4 ? bustTimer + dt : 0;
-        if (bustTimer > 3) {
+        if (bustTimer > PL().bust) {
           bustTimer = 0;
           everChased = false;
           setWanted(0);
@@ -2356,7 +2413,7 @@
       // pattuglie: in tempi tranquilli una sola, e solo ogni tanto (metà del
       // tempo nessuna); ricercati: una per stella, al massimo quattro
       const idlePatrol = Math.floor(clock / 240) % 2 === 0 ? 1 : 0;
-      const want = wanted > 0 ? Math.min(4, wanted) : idlePatrol;
+      const want = wanted > 0 ? Math.min(PL().patrols, wanted) : idlePatrol;
       const patrols = vehicles.filter((v) => v.kind === "polizia" && !v.block && !v.chaseTarget);
       const have = patrols.length;
       // 1.0.0: pattuglie oltre quelle che servono: le più lontane rientrano
@@ -2476,6 +2533,253 @@
       lastSignalPassed = null;
     }
 
+    // ------------------------------------------------------------------
+    // 1.1.0: MACCHIE D'OLIO, STRISCE CHIODATE, REGOLE DELLA STRADA, CLACSON
+    // ------------------------------------------------------------------
+    // Disegno piatto a terra (solo nel browser: in node THREE non c'è).
+    const canDrawFlat = () => !!scene && typeof THREE !== "undefined" && !!THREE.Mesh && !!THREE.CircleGeometry && !!THREE.BoxGeometry;
+
+    // Macchie d'olio: rare, solo sulla carreggiata, dopo un incidente forte
+    // o sotto un'auto in panne. Piatte (ci si passa sopra) e scivolose: la
+    // presa la toglie world.js (world.oilSpots), qui si mettono e si disegnano.
+    const oils = [];
+    const MAX_OILS = 6;
+    let lastOilT = -999;
+    function oilMesh(r, seed) {
+      if (!canDrawFlat()) return null;
+      const geo = new THREE.CircleGeometry(1, 18);
+      // bordo irregolare (stessa forma per la stessa macchia)
+      const pos = geo.attributes && geo.attributes.position;
+      if (pos) {
+        for (let i = 1; i < pos.count; i++) {
+          const k = 0.72 + 0.4 * Math.abs(Math.sin(seed * 12.9 + i * 2.3));
+          pos.setX(i, pos.getX(i) * k);
+          pos.setY(i, pos.getY(i) * k * 0.85);
+        }
+        pos.needsUpdate = true;
+      }
+      const mat = new THREE.MeshBasicMaterial({ color: 0x0c0c10, transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+      const m = new THREE.Mesh(geo, mat);
+      m.rotation.x = -Math.PI / 2;
+      m.rotation.z = seed * 6.28;
+      m.scale.set(r, r, 1);
+      m.renderOrder = 1;
+      scene.add(m);
+      return m;
+    }
+    function addOil(x, y, chance) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+      // rare: al massimo una macchia nuova ogni due minuti
+      if (clock - lastOilT < 120 || Math.random() > chance) return false;
+      // solo sulla carreggiata (dentro il bordo di una strada percorribile)
+      if (clearance(x, y) > -0.3) return false;
+      if (oils.some((o) => Math.hypot(o.x - x, o.y - y) < 4)) return false;
+      if (oils.length >= MAX_OILS) {
+        // si toglie la più vecchia che nessuno vede; se le vede tutte, niente macchia nuova
+        const i = oils.findIndex((o) => outOfSight(o.x, o.y));
+        if (i < 0) return false;
+        dropOil(i);
+      }
+      const r = rnd(0.9, 1.5);
+      lastOilT = clock;
+      const o = { x, y, r, mesh: oilMesh(r, Math.random()) };
+      oils.push(o);
+      syncOils();
+      return true;
+    }
+    function dropOil(i) {
+      const o = oils[i];
+      if (o.mesh && scene) scene.remove(o.mesh);
+      oils.splice(i, 1);
+      syncOils();
+    }
+    function syncOils() {
+      if (!Array.isArray(world.oilSpots)) return;
+      world.oilSpots.length = 0;
+      for (const o of oils) world.oilSpots.push({ x: o.x, y: o.y, r: o.r });
+    }
+    function updateOils() {
+      // restano per tutta la partita; si tolgono solo se molto lontane (e non viste)
+      for (let i = oils.length - 1; i >= 0; i--) {
+        const o = oils[i];
+        if (Math.hypot(o.x - car.x, o.y - car.y) > 700 && outOfSight(o.x, o.y)) dropOil(i);
+      }
+    }
+
+    // Strisce chiodate: solo ai posti di blocco (da 3 stelle, o 4 col livello
+    // facile), stese di traverso sulla carreggiata ~14 m prima delle pattuglie,
+    // dal lato da cui si arriva. Con i danni "realistici" forano le gomme
+    // davanti; altrimenti rallentano soltanto.
+    function spikeMesh(len) {
+      if (!canDrawFlat()) return null;
+      const g = new THREE.Group();
+      const base = new THREE.Mesh(new THREE.BoxGeometry(len, 0.025, 0.32), new THREE.MeshLambertMaterial({ color: 0x26272b }));
+      base.position.y = 0.013;
+      const teeth = new THREE.Mesh(new THREE.BoxGeometry(len - 0.1, 0.035, 0.1), new THREE.MeshLambertMaterial({ color: 0x9a9ea6 }));
+      teeth.position.y = 0.03;
+      g.add(base, teeth);
+      scene.add(g);
+      return g;
+    }
+    function addSpikes(e, fo) {
+      const mid = RG().pointAt(e, e.len / 2, 1);
+      const side = (fo.x - mid.x) * mid.hx + (fo.y - mid.y) * mid.hy >= 0 ? 1 : -1;
+      const s = Math.max(2, Math.min(e.len - 2, e.len / 2 + side * 14));
+      const p = RG().pointAt(e, s, 1);
+      const half = Math.max(1.5, halfOf(e.cls) - 0.4);
+      const mesh = spikeMesh(half * 2);
+      if (mesh) Object.assign(mesh.userData, { x: p.x, y: p.y, heading: Math.atan2(p.hx, p.hy) });
+      return { x: p.x, y: p.y, hx: p.hx, hy: p.hy, half, mesh, hit: false };
+    }
+    function checkSpikes() {
+      const sp = roadblock && roadblock.spikes;
+      if (!sp || sp.hit) return;
+      const fo = focus();
+      if (Math.hypot(fo.x - car.x, fo.y - car.y) > 1.5) return; // a piedi non conta
+      const dx = car.x - sp.x;
+      const dy = car.y - sp.y;
+      if (Math.abs(dx) > 8 || Math.abs(dy) > 8) return;
+      const along = dx * sp.hx + dy * sp.hy;
+      const lat = dx * sp.hy - dy * sp.hx;
+      if (Math.abs(along) > (car.halfLength || 2) || Math.abs(lat) > sp.half + (car.halfWidth || 0.9)) return;
+      if (car.speedKmh < 3) return;
+      sp.hit = true;
+      const realistic = S.world.damage === "realistici";
+      if (realistic && Array.isArray(car.punctured)) {
+        car.punctured[0] = true;
+        car.punctured[1] = true;
+        message("Strisce chiodate: gomme davanti forate!");
+      } else {
+        if (Number.isFinite(car.u)) car.u *= 0.7;
+        message("Strisce chiodate: l'auto rallenta");
+      }
+    }
+
+    // Contromano, marciapiede, strade ad accesso limitato e zone pedonali:
+    // contano solo se una pattuglia vede davvero (niente vigile, niente
+    // passanti che chiamano), una stella, e solo se non si è già ricercati.
+    // Le strade ad accesso limitato sono quelle che la mappa dà come tali
+    // (classe street_limited o access "restricted"); le zone pedonali sono le
+    // strade di classe pedestrian. Nessuna zona inventata.
+    let ruleAge = 0;
+    const ruleT = { contromano: 0, marciapiede: 0, limitato: 0, pedonale: 0 };
+    const ruleCool = { contromano: -99, marciapiede: -99, limitato: -99, pedonale: -99 };
+    const RULE_MSG = { contromano: "Contromano", marciapiede: "Auto sul marciapiede", limitato: "Strada ad accesso limitato", pedonale: "Zona pedonale" };
+    function patrolSees() {
+      const fo = focus();
+      return vehicles.some((v) => v.kind === "polizia" && !v.block && Math.hypot(v.x - fo.x, v.y - fo.y) < 90 && policeSees(v, fo));
+    }
+    function roadHere(x, y) {
+      // tratto di strada percorribile su cui sta il punto (dentro la carreggiata);
+      // `many` se il punto sta su più strade (incrocio: niente giudizi)
+      let best = null;
+      let bestD = Infinity;
+      const roads = new Set();
+      for (const sg of segsNear(x, y)) {
+        if (!sg.road) continue;
+        const d = window.World.distToSegment(x, y, sg.ax, sg.ay, sg.bx, sg.by);
+        if (d > sg.half) continue;
+        roads.add(sg.road);
+        if (d < bestD) {
+          bestD = d;
+          best = sg;
+        }
+      }
+      return { seg: best, many: roads.size > 1 };
+    }
+    function checkRoadRules(dt) {
+      ruleAge += dt;
+      if (ruleAge < 0.25) return;
+      const step = ruleAge;
+      ruleAge = 0;
+      const fo = focus();
+      const driving = Math.hypot(fo.x - car.x, fo.y - car.y) < 1.5 && !(ctx.playerSiren && ctx.playerSiren());
+      const sh = shapeNow;
+      const now = { contromano: false, marciapiede: false, limitato: false, pedonale: false };
+      if (S.world.police && driving && sh && car.speedKmh > 12 && !(ctx.inTunnel && ctx.inTunnel())) {
+        const here = roadHere(car.x, car.y);
+        const sg = here.seg;
+        if (sg && !here.many) {
+          const r = sg.road;
+          const l = Math.hypot(sg.bx - sg.ax, sg.by - sg.ay) || 1;
+          const ux = (sg.bx - sg.ax) / l;
+          const uy = (sg.by - sg.ay) / l;
+          const dot = sh.fwd[0] * ux + sh.fwd[1] * uy;
+          // senso unico preso al contrario (il senso è quello del disegno della strada)
+          if (r.oneway && dot < -0.7) now.contromano = true;
+          // doppio senso: tutta l'auto nella metà di sinistra (a lungo: i sorpassi non contano)
+          if (!r.oneway && Math.abs(dot) > 0.8) {
+            const lat = (car.x - sg.ax) * uy - (car.y - sg.ay) * ux; // a destra della linea, nel verso del disegno
+            const myRight = dot > 0 ? lat : -lat;
+            if (myRight < -((car.halfWidth || 0.9) + 0.6)) now.contromano = "sinistra";
+          }
+          if (r.cls === "street_limited" || r.access === "restricted") now.limitato = true;
+        } else if (!sg) {
+          const c = clearance(car.x, car.y);
+          if (c > 0.6 && c < 4 && world.nearestRoad(car.x, car.y, 2.5, (x) => x.cls === "path" || x.cls === "footway")) now.marciapiede = true;
+          else if (c > 0.6 && world.nearestRoad(car.x, car.y, 3, (x) => x.cls === "pedestrian")) now.pedonale = true;
+        }
+      }
+      for (const k in ruleT) {
+        if (!now[k]) {
+          ruleT[k] = 0;
+          continue;
+        }
+        ruleT[k] += step;
+        // quanto deve durare prima che conti: contromano a sinistra su una
+        // strada a doppio senso 6 s (un sorpasso dura meno), il resto 2 s
+        const need = now[k] === "sinistra" ? 6 : 2;
+        if (ruleT[k] < need || clock - ruleCool[k] < 30 || wanted > 0) continue;
+        if (!patrolSees()) continue;
+        ruleCool[k] = clock;
+        ruleT[k] = 0;
+        infraction(`${RULE_MSG[k]}, ti ha visto una pattuglia`, 1, false);
+      }
+    }
+
+    // Clacson delle altre auto: chi viene tagliato (il giocatore gli entra
+    // davanti da un lato, vicino, mentre lui va più svelto) suona un colpo;
+    // chi si trova il giocatore di fronte nella sua corsia suona più a lungo.
+    let cutCool = 0;
+    const NB_CUT = [];
+    function checkCutOffs(dt) {
+      cutCool -= dt;
+      const sh = shapeNow;
+      if (!sh) return;
+      const fo = focus();
+      const driving = Math.hypot(fo.x - car.x, fo.y - car.y) < 1.5;
+      const ps = (car.speedKmh || 0) / 3.6;
+      for (const v of gridNear(vGrid, vehicles, car.x, car.y, NB_CUT)) {
+        if (v.dead || v.kind === "tram" || v.siren || v.block || v.free || v.crashed || v.parkState || v.update) {
+          v.cutLat = undefined;
+          continue;
+        }
+        const dx = car.x - v.x;
+        const dy = car.y - v.y;
+        if (Math.abs(dx) > 40 || Math.abs(dy) > 40) {
+          v.cutLat = undefined;
+          continue;
+        }
+        const along = dx * v.hx + dy * v.hy;
+        const lat = dx * v.hy - dy * v.hx;
+        const same = sh.fwd[0] * v.hx + sh.fwd[1] * v.hy;
+        const prev = v.cutLat;
+        v.cutLat = along > -3 && along < 16 ? lat : undefined;
+        if (!driving || cutCool > 0 || v.honk > 0 || clock < (v.honkCool || 0)) continue;
+        let honk = 0;
+        // tagliato: prima di lato, ora davanti nella sua corsia, vicino, e lui più svelto
+        if (prev !== undefined && same > 0.7 && Math.abs(prev) > 1.7 && Math.abs(lat) < 1.3 && along > 2 && along < 12 && v.speed > 4 && v.speed - ps > 1.5) honk = 0.4;
+        // di fronte nella sua corsia (contromano)
+        else if (same < -0.7 && Math.abs(lat) < 1.4 && along > 8 && along < 30 && v.speed > 3 && ps > 3) honk = 0.7;
+        if (!honk) continue;
+        v.honk = honk;
+        v.honkCool = clock + 10;
+        cutCool = 3;
+        v.distracted = false;
+        audio.setVoice(`h${v.id}`, "clacson", true);
+      }
+    }
+
     // --- Urti del giocatore contro i veicoli ---
     let lastImpactSeen = 0;
     function checkHits() {
@@ -2499,6 +2803,8 @@
             else {
               v.crashed = true;
               v.crashTimer = 25;
+              // 1.1.0: solo negli urti violenti, e di rado, una macchia d'olio
+              if (car.lastImpact > 10) addOil(v.x + v.hx * v.len * 0.3, v.y + v.hy * v.len * 0.3, 0.3);
             }
             callRescue(v.x, v.y, [v]);
           }
@@ -2579,6 +2885,8 @@
               fx.debris((a.x + b.x) / 2, (a.y + b.y) / 2, 14, 0, 0);
             }
             if (Math.hypot(a.x - car.x, a.y - car.y) < 120) message("Incidente più avanti");
+            // 1.1.0: a volte resta una macchia d'olio
+            addOil((a.x + b.x) / 2, (a.y + b.y) / 2, 0.25);
             callRescue((a.x + b.x) / 2, (a.y + b.y) / 2, [a, b]);
           }
         }
@@ -3504,6 +3812,13 @@
         m.root.position.set(m.root.userData.x - pose.x, 0, m.root.userData.y - pose.y);
         m.root.rotation.y = m.root.userData.heading;
       }
+      // 1.1.0: strisce chiodate e macchie d'olio, piatte a terra
+      const spm = roadblock && roadblock.spikes && roadblock.spikes.mesh;
+      if (spm) {
+        spm.position.set(spm.userData.x - pose.x, 0, spm.userData.y - pose.y);
+        spm.rotation.y = spm.userData.heading;
+      }
+      for (const o of oils) if (o.mesh) o.mesh.position.set(o.x - pose.x, 0.02, o.y - pose.y);
       // semafori vicini (0.9.0: compaiono entro 160 m e restano fino a 185 m,
       // niente lampeggi al confine; un palo che non serve più se ne va solo
       // fuori vista)
@@ -3801,6 +4116,11 @@
       checkTrafficCrashes();
       checkHits();
       checkRedLight();
+      // 1.1.0
+      checkRoadRules(dt);
+      checkCutOffs(dt);
+      checkSpikes();
+      updateOils();
       updateWanted(dt);
       updateHappening(dt);
       updateVoices(dt);
@@ -3951,9 +4271,18 @@
       get wanted() {
         return wanted;
       },
+      // 1.1.0: livello della polizia in uso ("facile", "normale", "difficile")
+      // letto da GameSettings.settings.world.policeLevel (predefinito "normale")
+      policeLevels: ["facile", "normale", "difficile"],
+      get policeLevel() {
+        return policeLevelName();
+      },
+      // 1.1.0: macchie d'olio ({x, y, r}) e strisce chiodate del posto di blocco
+      oilSpots: () => oils.map((o) => ({ x: o.x, y: o.y, r: o.r })),
+      spikeStrip: () => (roadblock && roadblock.spikes ? { x: roadblock.spikes.x, y: roadblock.spikes.y, hx: roadblock.spikes.hx, hy: roadblock.spikes.hy, half: roadblock.spikes.half, hit: roadblock.spikes.hit } : null),
       // 0..1: quanto manca all'arresto (pattuglia accanto e auto ferma)
       get bustProgress() {
-        return Math.min(1, bustTimer / 3);
+        return Math.min(1, bustTimer / PL().bust);
       },
       setWanted,
       hitVehicle,
@@ -4040,6 +4369,7 @@
         for (const p of peds.slice()) removePed(p);
         if (roadblock) {
           for (const m of roadblock.meshes) scene.remove(m.root);
+          if (roadblock.spikes && roadblock.spikes.mesh) scene.remove(roadblock.spikes.mesh);
           roadblock = null;
         }
         setWanted(0);

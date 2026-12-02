@@ -461,7 +461,7 @@
     const SIZE = {
       lampione: [0.12, 0.12], cartello: [0.35, 0.35], paletto: [0.1, 0.1], panchina: [0.95, 0.35], cestino: [0.25, 0.25], fioriera: [0.6, 0.6],
       idrante: [0.2, 0.2], parchimetro: [0.18, 0.15], rastrelliera: [1.2, 0.5], pensilina: [2.0, 0.8], campane: [2.1, 0.7], edicola: [1.5, 1.1],
-      bidone: [0.35, 0.4], cassonetto: [0.9, 0.55], cono: [0.2, 0.2], tavolino: [1.2, 1.2],
+      bidone: [0.35, 0.4], cassonetto: [0.9, 0.55], cono: [0.2, 0.2], tavolino: [1.2, 1.2], transenna: [1.0, 0.3],
       foglie: [1.1, 0.5], cumulo: [1.0, 0.45],
     };
     const PARTS = {
@@ -471,6 +471,7 @@
       campane: [[-1.4, 0, 0.65], [0, 0, 0.65], [1.4, 0, 0.65]],
       rastrelliera: [[-0.9, 0, 0.2], [-0.3, 0, 0.2], [0.3, 0, 0.2], [0.9, 0, 0.2]],
       pensilina: [[-1.5, -0.65, 0.12], [-0.75, -0.65, 0.12], [0, -0.65, 0.12], [0.75, -0.65, 0.12], [1.5, -0.65, 0.12], [-1.5, 0, 0.1], [1.5, 0, 0.1], [-1.5, 0.45, 0.1], [1.5, 0.45, 0.1], [1.85, 0.4, 0.06]],
+      transenna: [[-0.7, 0, 0.3], [0, 0, 0.3], [0.7, 0, 0.3]],
       ringhiera: [[-2, 0, 0.08], [-1.5, 0, 0.08], [-1, 0, 0.08], [-0.5, 0, 0.08], [0, 0, 0.08], [0.5, 0, 0.08], [1, 0, 0.08], [1.5, 0, 0.08], [2, 0, 0.08]],
     };
     // Posto sul marciapiede a `depth` m dal centro della strada, lato `side`,
@@ -512,6 +513,42 @@
       const b = r.bbox;
       if (!b) return true;
       return !(b.maxX < fc.x - NEAR || b.minX > fc.x + NEAR || b.maxY < fc.y - NEAR || b.minY > fc.y + NEAR);
+    }
+
+    // 1.1: cantiere su una strada in costruzione (classe "construction" di
+    // Mapbox: strade a motore in costruzione). La strada non è percorribile:
+    // dove sbocca su una strada aperta si mettono transenne di traverso e due
+    // coni, poco dentro la strada chiusa e sempre fuori dalla carreggiata di
+    // quella aperta (spotFree, come tutto il resto). Mai creati a vista (offer).
+    function constructionSite(r) {
+      const M = window.Meshes;
+      if (!M || !M.barrier) return;
+      for (const fromStart of [true, false]) {
+        const end = fromStart ? r.pts[0] : r.pts[r.pts.length - 1];
+        // solo dove sbocca su una strada percorribile (entro 12 m dal capo)
+        if (!inCarriageway(end[0], end[1], 12, true)) continue;
+        const k0 = `k${Math.round(end[0])},${Math.round(end[1])}`;
+        // primo punto, andando dentro la strada chiusa, con tutta la fila libera
+        let placed = false;
+        for (let d = 1.5; d <= 16 && !placed; d += 1.5) {
+          const b = backFromEnd(r.pts, fromStart, d);
+          if (!b) break;
+          const [x, y, ex, ey] = b; // (ex, ey) va verso il capo
+          const h = Math.atan2(ex, ey); // asse lungo della transenna di traverso
+          const nx = ey;
+          const ny = -ex;
+          const row = [-2.1, 0, 2.1].map((lat) => ({ x: x + nx * lat, y: y + ny * lat, h, hx: 1.0, hz: 0.3 }));
+          if (!row.every((c) => spotFree(c.x, c.y, c.h, c.hx, c.hz))) continue;
+          placed = true;
+          row.forEach((c, i) => offer(`${k0}t${i}`, [c], (p) => dyn("transenna", M.barrier(), 15, p.x, p.y, p.h), { group: k0 }));
+          // due coni dietro le transenne, dentro il cantiere
+          for (let i = 0; i < 2; i++) {
+            const lat = i ? 1.2 : -1.2;
+            const c = { x: x - ex * 1.6 + nx * lat, y: y - ey * 1.6 + ny * lat, h, hx: 0.2, hz: 0.2 };
+            offer(`${k0}c${i}`, [c], (p) => dyn("cono", M.cone(), 4, p.x, p.y, p.h), { group: k0 });
+          }
+        }
+      }
     }
 
     // Arredo di un posto d'arredo (punti dispari lungo la strada).
@@ -669,6 +706,8 @@
       }
       seen = new Set();
       const M = window.Meshes;
+      // 1.1: cantieri veri (strade che la mappa dà in costruzione)
+      for (const r of roads) if (r.cls === "construction" && r.pts && r.pts.length >= 2 && roadNear(r)) constructionSite(r);
       for (const r of roads) {
         if (!CLEAR_HW[r.cls] || r.structure === "tunnel" || !r.pts || r.pts.length < 2) continue;
         if (!roadNear(r)) continue;
@@ -984,7 +1023,7 @@
 
     // Velocità (m/s) oltre la quale un oggetto si rovescia: dipende da
     // quanto pesa e da quanto è alto rispetto alla base.
-    const TIP_SPEED = { cono: 1.5, cestino: 2.5, tavolino: 2.5, bidone: 3, panchina: 5.5, cassonetto: 9 };
+    const TIP_SPEED = { cono: 1.5, cestino: 2.5, tavolino: 2.5, bidone: 3, panchina: 5.5, cassonetto: 9, transenna: 2.5 };
     function dyn(kind, mesh, mass, x, y, heading) {
       const radius = mesh.radius || { tavolino: 0.5 }[kind] || 0.5;
       const o = { type: "mobile", kind, mesh, mass, x, y, heading, vx: 0, vy: 0, spin: 0, tipped: false, radius };

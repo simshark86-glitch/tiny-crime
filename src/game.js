@@ -54,6 +54,14 @@
       resumeMission = resumeAt.mission || null;
     }
   }
+  // Sfida ricevuta con un link (#sfida=...): si parte dalla prima tappa
+  const linkStart = window.Modi && window.Modi.linkStart();
+  if (linkStart) {
+    cfg.START_LNG = linkStart.lng;
+    cfg.START_LAT = linkStart.lat;
+    cfg.START_HEADING_DEG = linkStart.heading;
+    resumeMission = null;
+  }
 
   const statusEl = document.getElementById("status");
   const hudSpeed = document.getElementById("hud-speed");
@@ -82,6 +90,15 @@
     antialias: true,
     attributionControl: true,
     interactive: false, // la mappa si controlla solo guidando
+  });
+  // errori della mappa nel Registro degli errori (menu); se non parte, un avviso
+  let mapErrorShown = false;
+  map.on("error", (e) => {
+    if (window.ErrorLog) window.ErrorLog.add("Mappa", (e && e.error && e.error.message) || "errore della mappa");
+    if (!map.loaded() && !mapErrorShown) {
+      mapErrorShown = true;
+      setTimeout(() => toast(T("La mappa non si carica: controlla la connessione. Dettagli nel Registro degli errori.")), 0);
+    }
   });
 
   const origin = new GeoOrigin(cfg.START_LNG, cfg.START_LAT);
@@ -222,6 +239,8 @@
     if (map.isStyleLoaded() && map.areTilesLoaded()) {
       clearInterval(readyTimer);
       mapReady = true;
+      const shared = nav.takeShareLink();
+      if (shared) goTo(shared.lngLat, shared.name);
       loadingText.textContent = "Pronto: premi Gioca";
     }
   }, 400);
@@ -324,6 +343,8 @@
     "KeyE",
     "KeyP",
     "KeyF",
+    "Semicolon",
+    "Quote",
     "KeyV",
     "KeyB",
     "KeyT",
@@ -334,6 +355,7 @@
   const carAudio = new window.CarAudio();
   // Impostazioni salvate nel browser (settings.js)
   const SET = window.GameSettings.settings;
+  const T = (t, v) => (window.I18n ? window.I18n.t(t, v) : t); // traduzione (i18n.js)
   const STATS = window.GameSettings.stats;
   const btnAudio = document.getElementById("btn-audio");
   const btnAudioLabel = document.getElementById("btn-audio-label");
@@ -366,11 +388,15 @@
   document.addEventListener("visibilitychange", () => {
     carAudio.setPaused(document.hidden || mapMode || paused);
   });
-  window.addEventListener("keydown", (e) => {
+  window.addEventListener("keydown", (ev) => {
+    // tasti riassegnati nelle Opzioni (controls.js, KeyMap)
+    const e = window.KeyMap ? window.KeyMap.wrap(ev) : ev;
+    if (!e) return;
     if (GAME_KEYS.has(e.code)) e.preventDefault();
     carAudio.start();
     if (e.repeat) return;
     keys[e.code] = true;
+    if (!mapMode && modi && modi.onKey(e.code, e)) return;
     if (e.code === "KeyN") toggleAudio();
     if ((e.code === "KeyP" || e.code === "Escape") && !mapMode) {
       openMenu();
@@ -385,6 +411,9 @@
     if (e.code === "KeyC") nextView();
     if (e.code === "KeyV") toggleFoot();
     if (e.code === "KeyB") rewind();
+    // radio (ò) e schermo intero (à)
+    if (e.code === "Semicolon" && carAudio.radioNext) flashMessage(T(carAudio.radioNext()));
+    if (e.code === "Quote" && window.TinyUI) window.TinyUI.toggleFullscreen().catch(() => toast(T("Schermo intero non disponibile in questo browser")));
     if (e.code === "KeyT") flashMessage(fx.toggleTelemetry() ? "Telemetria accesa (T)" : "Telemetria spenta");
     if (e.code === "KeyH") {
       if (playerSirenAvailable) setSiren(!playerSiren);
@@ -396,6 +425,17 @@
       const other = keys[e.code === "KeyQ" ? "KeyE" : "KeyQ"];
       indicator = other ? 2 : indicator === dir ? 0 : dir; // Q+E insieme = quattro frecce
       indicatorArmed = false;
+    }
+    if (e.code === "KeyU" && !onFoot.active && !destroyed) {
+      // rimorchio: si aggancia o si sgancia da fermi (furgone e fuoristrada)
+      if (car.trailer) {
+        if (car.speedKmh < 5) {
+          car.detachTrailer();
+          flashMessage("Rimorchio sganciato (U)");
+        } else flashMessage("Per sganciare il rimorchio fermati");
+      } else if (!car.canTow) flashMessage("Questo mezzo non ha il gancio");
+      else if (car.attachTrailer()) flashMessage("Rimorchio agganciato (U per sganciarlo)");
+      else flashMessage("Per agganciare il rimorchio fermati");
     }
     if (e.code === "KeyJ" && !onFoot.active) {
       // fari: automatici (col buio) o spenti
@@ -445,12 +485,27 @@
     if (car.assists.manual && e.code === "KeyX") car.shiftUp();
     if (car.assists.manual && e.code === "KeyZ") car.shiftDown();
   });
-  window.addEventListener("keyup", (e) => {
+  window.addEventListener("keyup", (ev) => {
+    const e = window.KeyMap ? window.KeyMap.wrap(ev) : ev;
+    if (!e) return;
     if (GAME_KEYS.has(e.code)) e.preventDefault();
     keys[e.code] = false;
     if (e.code === "KeyH") carAudio.setHorn(false);
     if (typeof footAct !== "undefined") footAct.onKey(e.code, false);
   });
+  // rotella: in terza persona avvicina o allontana la telecamera (126)
+  map.getCanvas().addEventListener(
+    "wheel",
+    (e) => {
+      if (mapMode || paused || view !== "terza") return;
+      e.preventDefault();
+      SET.hud.thirdZoom = Math.max(-1.3, Math.min(1.2, (SET.hud.thirdZoom || 0) - e.deltaY * 0.0015));
+      clearTimeout(zoomSaveTimer);
+      zoomSaveTimer = setTimeout(() => window.GameSettings.save(), 600);
+    },
+    { passive: false }
+  );
+  let zoomSaveTimer = null;
   map.getCanvas().addEventListener("pointerdown", (e) => {
     if (mapMode || paused || view !== "terza" || e.button !== 0) return;
     orbitDrag = { x: e.clientX, yaw: orbitYaw };
@@ -526,6 +581,8 @@
         if (err < -4) merged.throttle = 0;
       }
     }
+    // nitro: Maiuscole tenute premute (in auto)
+    merged.nitro = !onFoot.active && !!(keys["ShiftLeft"] || keys["ShiftRight"]);
     return merged;
   }
   let cruiseKmh = null;
@@ -546,11 +603,12 @@
   });
 
   // --- Visuali --------------------------------------------------------------
-  const VIEWS = ["terza", "prima", "muso", "elicottero", "cinema", "alto"];
+  const VIEWS = ["terza", "prima", "muso", "ruota", "elicottero", "cinema", "alto"];
   const VIEW_LABELS = {
     terza: "Terza persona",
     prima: "Prima persona",
     muso: "Sul muso",
+    ruota: "Dalla ruota",
     elicottero: "Elicottero",
     cinema: "Cinematografica",
     alto: "Dall'alto",
@@ -573,7 +631,11 @@
   let orbitYaw = 0; // gradi in più rispetto alla direzione dell'auto
   let orbitDrag = null;
   function orbitTarget() {
+    if (modi && modi.replaying) return modi.replayYaw();
     if (keys["KeyY"]) return 180;
+    // guardare ai lati: virgola a sinistra, punto a destra (tenuti)
+    if (keys["Comma"]) return -90;
+    if (keys["Period"]) return 90;
     const look = extraControls.look ? extraControls.look() : 0;
     if (Math.abs(look) > 0.15) return look * 150;
     return null;
@@ -585,7 +647,7 @@
     // nebbia tarata sulla visuale (vedi world.js): in prima persona e sul
     // muso il punto guardato è vicino, la nebbia va allontanata
     try {
-      world.fogScale = view === "prima" || view === "muso" ? 4.5 : 1;
+      world.fogScale = view === "prima" || view === "muso" || view === "ruota" ? 4.5 : 1;
     } catch (e) {} // all'avvio il mondo può non esserci ancora
     // In prima persona l'auto esterna sparisce e compare il cofano visto da dentro.
     if (car3d) car3d.setVisible(onFoot.active || (view !== "prima" && view !== "muso"));
@@ -620,6 +682,26 @@
 
   // Inquadratura cinematografica: punti fissi a lato della strada davanti
   // all'auto; quando l'auto è passata oltre se ne sceglie uno nuovo.
+  let wheelZoom = 22.5; // zoom della visuale dalla ruota (corretto dalla quota)
+  // Scossa della telecamera negli urti (127): breve, più forte negli urti
+  // forti; niente con "meno movimento".
+  let shakeT = 0;
+  let shakeK = 0;
+  let shakeImpacts = 0;
+  function shakeNow(dt) {
+    if (car.impactCount !== shakeImpacts) {
+      shakeImpacts = car.impactCount;
+      if (car.lastImpact > 3 && !SET.hud.reduceMotion) {
+        shakeT = 0.45;
+        shakeK = Math.min(1, car.lastImpact / 15);
+      }
+    }
+    if (shakeT <= 0) return [0, 0];
+    shakeT -= dt;
+    const a = shakeK * Math.max(0, shakeT / 0.45);
+    const t = performance.now() / 1000;
+    return [Math.sin(t * 61) * 2.2 * a, Math.sin(t * 47 + 1.3) * 1.6 * a];
+  }
   let thirdOcclZoom = 0; // zoom in più in terza persona per non finire dietro un palazzo
 
   // Di quanto avvicinare la telecamera (in livelli di zoom) perché nessun
@@ -679,7 +761,9 @@
     // derapata si vede l'auto di traverso invece di restarle incollati dietro.
     const target = view === "terza" ? car.headingDeg + 0.5 * car.slipAngleDeg : car.headingDeg;
     const diff = ((target - camHeading + 540) % 360) - 180;
-    const rate = view === "prima" || view === "muso" ? 14 : view === "elicottero" ? 1.5 : 5;
+    // terza persona: ritardo regolabile nelle Opzioni (0 = incollata, 1 = morbida)
+    const lag = SET.hud.camLag === undefined ? 0.5 : SET.hud.camLag;
+    const rate = view === "prima" || view === "muso" || view === "ruota" ? 14 : view === "elicottero" ? 1.5 : 9 - lag * 8;
     camHeading = (camHeading + diff * Math.min(1, rate * dt) + 360) % 360;
     const h = (camHeading * Math.PI) / 180;
     const fwdX = Math.sin(h);
@@ -695,15 +779,40 @@
       }
       const oh = ((camHeading + orbitYaw) * Math.PI) / 180;
       const ahead = cfg.THIRD_AHEAD_M * Math.max(0, Math.cos((orbitYaw * Math.PI) / 180));
-      const baseZoom = cfg.THIRD_ZOOM - (SET.hud.reduceMotion ? 0 : Math.max(0, Math.min(1, (car.speedKmh - 90) / 110)) * 0.7);
+      const baseZoom = cfg.THIRD_ZOOM + (SET.hud.thirdZoom || 0) - (SET.hud.reduceMotion ? 0 : Math.max(0, Math.min(1, (car.speedKmh - 90) / 110)) * 0.7);
       const center = origin.toLngLat(car.x + Math.sin(oh) * ahead, car.y + Math.cos(oh) * ahead);
-      map.jumpTo({ center, bearing: (camHeading + orbitYaw + 360) % 360, zoom: baseZoom, pitch: cfg.THIRD_PITCH });
+      const sh = shakeNow(dt);
+      map.jumpTo({ center, bearing: (camHeading + orbitYaw + sh[0] + 360) % 360, zoom: baseZoom, pitch: Math.max(30, Math.min(80, (SET.hud.thirdPitch || cfg.THIRD_PITCH) + sh[1])) });
       // Palazzo fra l'auto e la telecamera: la telecamera si avvicina (zoom)
       // finché l'auto torna visibile; quando il palazzo non c'è più si
       // riallontana piano.
       const want = cameraBlockZoom();
       thirdOcclZoom += (want - thirdOcclZoom) * Math.min(1, dt * (want > thirdOcclZoom ? 8 : 1.2));
       if (thirdOcclZoom > 0.01) map.jumpTo({ zoom: Math.min(22.5, baseZoom + thirdOcclZoom) });
+    } else if (view === "ruota") {
+      // telecamera bassa accanto alla ruota anteriore, guarda avanti lungo la fiancata
+      const eye = 0.75;
+      const pitch = cfg.FIRST_PITCH || 85;
+      const ahead = eye * Math.tan((pitch * Math.PI) / 180);
+      const rx = Math.cos(h); // destra dell'auto (est per heading nord)
+      const ry = -Math.sin(h);
+      // un po' fuori dalla fiancata e poco dietro la ruota anteriore
+      const side = car.halfWidth + 0.75;
+      const ex = car.x - fwdX * (car.halfLength * 0.7) + rx * side;
+      const ey = car.y - fwdY * (car.halfLength * 0.7) + ry * side;
+      const sh = shakeNow(dt);
+      // dietro la ruota posteriore, sguardo girato di 18° verso l'auto: la
+      // fiancata e le ruote attraversano l'inquadratura, con la strada davanti
+      const yaw = ((camHeading - 18) * Math.PI) / 180;
+      map.jumpTo({ center: origin.toLngLat(ex + Math.sin(yaw) * ahead, ey + Math.cos(yaw) * ahead), bearing: (camHeading - 18 + sh[0] + 360) % 360, pitch, zoom: wheelZoom });
+      const got = map.getFreeCameraOptions().position.toAltitude();
+      if (got > 0.05 && Number.isFinite(got)) {
+        const fix = Math.log2(got / eye);
+        if (Math.abs(fix) > 0.002) {
+          wheelZoom = Math.max(18, Math.min(23.8, wheelZoom + fix));
+          map.jumpTo({ zoom: wheelZoom });
+        }
+      }
     } else if (view === "prima" || view === "muso") {
       // Occhi all'altezza vera di chi guida. La telecamera "libera" di Mapbox
       // non scende sotto ~4,45 m; jumpTo con inclinazione a 85° sì: il centro
@@ -758,7 +867,7 @@
         center: origin.toLngLat(car.x, car.y),
         bearing: 0,
         zoom: cfg.ZOOM,
-        pitch: cfg.PITCH,
+        pitch: SET.hud.topPitch === undefined ? cfg.PITCH : SET.hud.topPitch, // inclinazione nelle Opzioni
       });
     }
   }
@@ -901,6 +1010,18 @@
         carBbox = window.CollisionUtils.bboxOf(shape.corners);
       }
     }
+    // 1.1.0: il cassone del rimorchio contro palazzi e muri (non i veicoli)
+    const tShape = car.trailerShape && car.trailerShape();
+    if (tShape) {
+      const tBox = window.CollisionUtils.bboxOf(tShape.corners);
+      const tSolids = inTunnel ? [] : buildingsNear(tBox).slice();
+      for (const o of world.data.obstacles) if (!(onBridge && o.kind === "acqua")) tSolids.push(o);
+      for (const b of tSolids) {
+        if (!window.CollisionUtils.bboxIntersects(tBox, b.bbox, 0.5)) continue;
+        const r2 = window.CollisionUtils.collideCarPolygon(tShape, b.ring);
+        if (r2) car.trailerPush(r2.mtv);
+      }
+    }
   }
 
   let flashTimeout = null;
@@ -930,6 +1051,35 @@
   const { formatDistance, formatDuration, maneuverAngle } = window.RouteFormat;
 
   const guide = new window.RouteGuide(map, origin, cfg.MAPBOX_TOKEN);
+  // Navigazione in più (src/nav.js): voce, tappe, preferiti, traccia, stili, link
+  const nav = window.Nav.create({
+    map,
+    origin,
+    guide,
+    audio: () => carAudio,
+    hooks: {
+      goTo: (lngLat, name) => goTo(lngLat, name),
+      teleport: (lngLat, name) => teleport(lngLat, name),
+      setStart(lngLat, name) {
+        SET.start = { name, lng: lngLat[0], lat: lngLat[1], heading: 0, user: true };
+        window.GameSettings.save();
+        teleport(lngLat, name);
+      },
+      routeChanged() {
+        startTrip();
+        nav.startTrip();
+        setMapStatus(`Percorso scelto: ${routeSummary()}. Premi M per partire.`);
+        renderRouteOptions();
+      },
+      openMap: () => {
+        if (!mapMode) toggleMapMode();
+      },
+      pois: () => (world && world.data && world.data.pois) || [],
+      here: () => focus(),
+      status: (t) => setMapStatus(t),
+      toast: (t) => toast(t),
+    },
+  });
   const navControl = new mapboxgl.NavigationControl({ visualizePitch: true });
   // Niente zoom col doppio clic: genera anche due clic e sposterebbe la destinazione.
   const MAP_HANDLERS = ["scrollZoom", "dragPan", "dragRotate", "touchZoomRotate", "keyboard"];
@@ -976,8 +1126,10 @@
 
   function toggleMapMode() {
     mapMode = !mapMode;
+    if (window.UiSound) window.UiSound.play(mapMode ? "open" : "back");
     setRoadLabels(mapMode);
     document.body.classList.toggle("map-mode", mapMode);
+    nav.setMapMode(mapMode);
     carAudio.setPaused(mapMode || document.hidden || paused);
     for (const k of Object.keys(keys)) keys[k] = false;
     const canvas = map.getCanvas();
@@ -1022,15 +1174,17 @@
   const resultsEl = document.getElementById("map-results");
   const profileButtons = document.querySelectorAll(".map-profiles button");
 
-  async function goTo(lngLat) {
+  async function goTo(lngLat, name) {
     pickedPoint = lngLat;
     btnTeleport.hidden = false;
+    nav.onDestination(lngLat, name);
     guide.setDestination(lngLat);
     btnClearRoute.hidden = false;
     setMapStatus("Calcolo del percorso…");
     try {
       await guide.plan(carLngLat(), gameTimeS);
       startTrip();
+      nav.startTrip();
       setMapStatus(`Percorso pronto: ${routeSummary()}. Premi M per partire.`);
       renderRouteOptions();
       const b = guide.bounds();
@@ -1066,6 +1220,8 @@
 
   map.on("click", (e) => {
     if (!mapMode) return;
+    if (nav.handleMapClick([e.lngLat.lng, e.lngLat.lat])) return;
+    if (modi && modi.editorClick([e.lngLat.lng, e.lngLat.lat])) return;
     goTo([e.lngLat.lng, e.lngLat.lat]);
   });
 
@@ -1105,7 +1261,7 @@
         go.textContent = "Percorso fin qui";
         go.addEventListener("click", () => {
           resultsEl.innerHTML = "";
-          goTo(r.lngLat);
+          goTo(r.lngLat, r.name);
         });
         const tp = document.createElement("button");
         tp.type = "button";
@@ -1183,6 +1339,7 @@
 
   btnClearRoute.addEventListener("click", () => {
     guide.clear();
+    nav.onClear();
     btnClearRoute.hidden = true;
     navPanel.hidden = true;
     routeOptionsEl.innerHTML = "";
@@ -1305,6 +1462,7 @@
     if (navAge < 0.15) return;
     navAge = 0;
     const p = guide.progress(car.x, car.y);
+    nav.update(dt, { x: car.x, y: car.y, speedKmh: car.speedKmh, progress: p });
     if (!p || p.arrived || !p.joined || p.offRoute) navNext = null;
     // via della prossima svolta e via in cui si è (solo sul percorso)
     const onRoute = p && !p.arrived && p.joined && !p.offRoute;
@@ -1326,7 +1484,10 @@
       navInstruction.textContent = "Premi M per scegliere una nuova destinazione.";
       navRemaining.textContent = "";
       showLanes(null);
-      if (trip && !trip.done) finishTrip();
+      if (trip && !trip.done) {
+        finishTrip();
+        nav.onArrive();
+      }
       return;
     }
     // Arrivo stimato: dopo 20 s di guida conta anche la velocità reale.
@@ -1361,7 +1522,7 @@
     // "ding" discreto a 90 m dalla svolta, una volta per manovra
     if (p.nextDistance < 90 && p.next !== navDinged && p.next.type !== "arrive") {
       navDinged = p.next;
-      carAudio.playNavDing();
+      if (!nav.voiceOn()) carAudio.playNavDing();
     }
     navNext = { point: p.nextPoint, distance: p.nextDistance };
     const angle = maneuverAngle(p.next.type, p.next.modifier);
@@ -1385,6 +1546,8 @@
   function updateCarVisuals(dt, input) {
     if (!car3d) return;
     const st = car3d.state;
+    st.phys = car; // 1.1: fisica per scarico, fiammate, nitro, dischi, antenna, rimorchio
+    st.gas = Math.abs(input.throttle || 0); // acceleratore come in audio.js (fiammate)
     const wheelR = window.CarModels.CAR_MODELS[look.modelId].body.wheelR;
     st.steer = car.steer;
     st.wheelSpinRate = car.u / wheelR + (car.wheelSpin > 0 ? Math.sign(car.u || 1) * car.wheelSpin * 40 : 0);
@@ -1430,7 +1593,7 @@
       st.tilt = car.roll > 0 ? -car.rollSide * car.roll : 0;
       st.tiltPivot = true;
     }
-    st.heave = Math.max(-0.08, Math.min(0.12, car.heave));
+    st.heave = Math.max(-0.08, Math.min(0.12, car.heave)) + (car.airHeight || 0); // in volo l'auto si alza
     st.flat = car.punctured;
     st.wipers = world.weather === "pioggia" || world.weather === "neve";
     hoodView.setWipers(st.wipers);
@@ -1543,6 +1706,7 @@
   }
 
   // --- Traffico, pedoni, polizia e missioni --------------------------------
+  let modi = null; // modalità di gioco (src/modi.js), creato dopo le missioni
   const traffic = window.Traffic.create({
     car,
     world,
@@ -1575,6 +1739,7 @@
     },
     onVehicleHit(v) {
       if (missions) missions.onVehicleHit(v);
+      if (modi) modi.onVehicleHit(v);
     },
   });
   extraSolids = () => traffic.solids();
@@ -1623,6 +1788,7 @@
 
   function clearRoute() {
     guide.clear();
+    nav.onClear();
     navPanel.hidden = true;
     trip = null;
   }
@@ -1642,6 +1808,18 @@
     document.body.classList.toggle("reduce-motion", !!SET.hud.reduceMotion);
   }
 
+  // Qualità grafica (Opzioni): bassa = niente effetti sullo schermo, meno
+  // traffico e pedoni; media = un po' meno traffico; alta = come prima.
+  function applyGraphics() {
+    const q = (SET.graphics && SET.graphics.quality) || "alta";
+    document.body.classList.toggle("q-bassa", q === "bassa");
+    const k = q === "bassa" ? 0.6 : q === "media" ? 0.85 : 1;
+    if (traffic && traffic.setQuality) traffic.setQuality(k);
+    graphicsScale = k;
+    if (typeof map.setPixelRatio === "function") map.setPixelRatio(q === "bassa" ? 1 : q === "media" ? Math.min(1.5, window.devicePixelRatio || 1) : window.devicePixelRatio || 1);
+  }
+  let graphicsScale = 1;
+
   function applyAllSettings() {
     Object.assign(car.assists, SET.assists);
     applyLook(SET.look);
@@ -1649,6 +1827,7 @@
     applyAudioSettings();
     applyHudSettings();
     applyWorldSettings();
+    applyGraphics();
   }
 
   let deferredInstall = null; // richiesta di installazione come app (PWA)
@@ -1672,6 +1851,7 @@
     },
     onOpen() {
       paused = true;
+      nav.stopVoice();
       // la telecamera parte da dove è e scivola nell'orbita attorno all'auto
       orbit = { t: 0, zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
       previewBearing = orbit.bearing;
@@ -1730,6 +1910,9 @@
         () => toast("Posizione non disponibile: scegli un posto dalla mappa (M)"),
         { timeout: 15000 }
       );
+    },
+    onGraphics() {
+      applyGraphics();
     },
     onHud() {
       applyHudSettings();
@@ -1919,6 +2102,7 @@
     toast: (t) => toast(t),
     setTempLook,
     setSiren,
+    playerModel: () => look.modelId,
     hospital() {
       const h = props.nearestPlace("ospedale", car.x, car.y);
       return h && Math.hypot(h.x - car.x, h.y - car.y) < 1500 ? h : null;
@@ -1950,7 +2134,30 @@
       skidActive = null;
     },
   });
-  minimapOthers = () => traffic.minimapDots().concat(missions.dots(), props.minimapDots(), postcardDots, footAct.minimapDots());
+  modi = window.Modi.create({
+    car, traffic, world, origin, map, missions,
+    getCar3d: () => car3d,
+    message: (t) => flashMessage(t),
+    toast: (t) => toast(t),
+    navigateTo,
+    clearRoute,
+    speedLimit: () => currentLimit,
+    indicator: () => indicator,
+    onFoot: () => onFoot.active,
+    audio: carAudio,
+    placeCar(x, y, heading) {
+      car.x = x;
+      car.y = y;
+      car.theta = heading;
+      car.u = car.v = car.r = 0;
+      car.steer = 0;
+      car.drift = 0;
+      rewindBuf.length = 0;
+      skidActive = null;
+      camHeading = car.headingDeg;
+    },
+  });
+  minimapOthers = () => traffic.minimapDots().concat(missions.dots(), props.minimapDots(), postcardDots, footAct.minimapDots(), modi.minimapDots());
 
   // --- Caricamento: zona vista dall'alto e nome ---------------------------
   const loadingEl = document.getElementById("loading");
@@ -2104,6 +2311,7 @@
   // --- Urti: danni al motore, ruote, pezzi, parabrezza, detriti ------------
   let crackLevel = 0;
   function onCrash(p, lx, lz, fxs) {
+    if (modi && modi.noDamage()) return; // relax e demolizione: niente danni
     const s = car.lastImpact;
     const mat = car.lastImpactMaterial;
     const light = SET.world.damage !== "realistici"; // danni leggeri (opzione)
@@ -2262,6 +2470,8 @@
       if (!isFinite(grade)) grade = 0;
       car.grade += (grade - car.grade) * 0.5;
       car.slopeAcc = (-9.81 * car.grade) / Math.sqrt(1 + car.grade * car.grade);
+      // binari del tram: meno aderenza (di più guidandoci sopra per lungo)
+      car.onRails = window.CollisionUtils.railsAt ? window.CollisionUtils.railsAt(car.x, car.y, car.theta, world.data.rails || []) : 0;
       updateShade();
     }
     // cordoli: si esce dalla carreggiata (o si rientra) a velocità
@@ -2865,6 +3075,14 @@
       if (car3d) car3d.update(car.x, car.y, car.headingDeg);
       return;
     }
+    if (modi && modi.replaying) {
+      // replay degli ultimi 30 s: il mondo è fermo, l'auto rifà le sue pose
+      accumulator = 0;
+      modi.replayStep(dt);
+      updateCamera(dt);
+      if (car3d) car3d.update(car.x, car.y, car.headingDeg);
+      return;
+    }
     if (mapMode) {
       // Pausa: nessuna fisica, la telecamera la muove chi guarda la mappa.
       accumulator = 0;
@@ -2885,6 +3103,7 @@
     world.update(dt);
     traffic.update(dt);
     missions.update(dt);
+    if (modi) modi.update(dt);
     footAct.update(dt);
 
     accumulator += dt;
@@ -2931,12 +3150,15 @@
       dots.push({ x: end[0], y: end[1], color: "#1a73e8", r: 5, square: true, edge: true });
     }
     if (navNext && navNext.point) dots.push({ x: navNext.point[0], y: navNext.point[1], color: "#ffffff", r: 4, edge: true });
-    minimap.update(dt, mmCenter, buildingCache, world.data.roads, guide.route ? guide.route.pts : null, dots, world.night, SET.hud.newRoads ? freshRoads : null, { speedKmh: fo.speedKmh, onFoot: onFoot.active, wanted: traffic.wanted, turnNear: !!(navNext && navNext.distance < 150) });
+    for (const d of nav.minimapDots()) dots.push(d);
+    minimap.update(dt, mmCenter, buildingCache, world.data.roads, guide.route ? guide.route.pts : null, dots, world.night, SET.hud.newRoads ? freshRoads : null, { speedKmh: fo.speedKmh, onFoot: onFoot.active, wanted: traffic.wanted, turnNear: !!(navNext && navNext.distance < 150), track: nav.minimapTrack() });
     updatePolish(dt);
     const model = window.CarModels.CAR_MODELS[look.modelId];
-    hud.update(dt, car, SET, view === "alto" ? 0 : camHeading, { vmaxKmh: model && model.measured ? model.measured.vmaxKmh : 240, limit: currentLimit, cruiseKmh });
+    hud.update(dt, car, SET, view === "alto" ? 0 : camHeading, { vmaxKmh: model && model.measured ? model.measured.vmaxKmh : 240, limit: currentLimit, cruiseKmh, onFoot: onFoot.active });
     // gomme sul bagnato e raffiche di vento
     carAudio.setWet(onFoot.active ? 0 : props.wetness || 0);
+    if (carAudio.setRadioMuted) carAudio.setRadioMuted(onFoot.active);
+    if (carAudio.setPedestrians) carAudio.setPedestrians(SET.world.pedestrians);
     if (carAudio.setCityNight) carAudio.setCityNight(world.night);
     const wnd = world.wind;
     carAudio.setWind(wnd ? Math.min(1, (Math.hypot(wnd.x || 0, wnd.y || 0) + (wnd.gust || 0)) / 12) : 0);
@@ -2976,7 +3198,8 @@
     speedBlur.style.opacity = SET.hud.reduceMotion ? "0" : String(Math.max(0, Math.min(1, (car.speedKmh - 70) / 110)));
     if (car3d) car3d.update(car.x, car.y, car.headingDeg);
 
-    hudSpeed.textContent = Math.round(onFoot.active ? onFoot.speedKmh : car.speedKmh).toString();
+    const shownKmh = onFoot.active ? onFoot.speedKmh : car.speedKmh;
+    hudSpeed.textContent = Math.round(window.Units ? window.Units.speed(shownKmh) : shownKmh).toString(); // km/h o mph
     hudGear.textContent = onFoot.active ? "–" : car.gear === 0 ? "R" : String(car.gear);
     if (tcFoot) tcFoot.textContent = onFoot.active ? "Sali" : "Scendi";
     if (car.impactCount !== lastFlashImpact) {
@@ -2988,6 +3211,9 @@
 
   applyView();
   applyAllSettings();
+  // pannello della navigazione nella mappa: si monta quando tutto è pronto
+  // (chiede la posizione a piedi o in auto, che prima non esiste ancora)
+  nav.mountPanel(document.getElementById("nav-extra"));
   menu.open("home");
   requestAnimationFrame(frame);
 

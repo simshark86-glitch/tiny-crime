@@ -1276,3 +1276,143 @@ body.photo .mapboxgl-control-container { visibility: hidden; }
 body.minimap-piccola #minimap { width: 120px; height: 120px; }
 body.minimap-grande #minimap { width: 230px; height: 230px; }
 body.no-screenfx #fx-canvas, body.no-screenfx #fx-tint { display: none !important; }
+
+/* 1.1: angolo della derapata, velocità degli urti, FPS (hud.js) */
+.hud-overlay {
+  position: absolute;
+  z-index: 6;
+  color: #fff;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.25s;
+}
+.hud-overlay.on { opacity: 1; }
+#hud-drift {
+  top: 54px;
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 140px;
+  padding: 5px 12px 7px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.45);
+  font: 700 14px/1.2 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+#hud-drift .hud-drift-bar {
+  display: block;
+  height: 3px;
+  margin-top: 4px;
+  border-radius: 2px;
+  background: #ffb020;
+  transition: width 0.1s;
+}
+#hud-impact {
+  top: 20%;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 10px;
+  background: rgba(150, 20, 20, 0.75);
+  font: 700 16px/1.2 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+}
+#hud-fps {
+  top: 8px;
+  left: 8px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.5);
+  font: 600 12px/1.3 ui-monospace, Menlo, Consolas, monospace;
+}
+body.map-mode #hud-drift,
+body.map-mode #hud-impact,
+body.menu-open #hud-drift,
+body.menu-open #hud-impact { display: none; }
+
+/* 1.1: menu — collegamento al registro, tasti, registro degli errori */
+.menu-version { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.menu-card button.menu-link {
+  width: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #5f6368;
+  font-size: 12px;
+  text-decoration: underline;
+}
+.keys-list { display: grid; gap: 6px; margin: 10px 0; }
+.keys-row {
+  display: grid;
+  grid-template-columns: 1fr 96px 96px;
+  gap: 8px;
+  align-items: center;
+  font-size: 14px;
+}
+.keys-row.custom > span { font-weight: 700; }
+.menu-card button.keys-slot {
+  padding: 6px 8px;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+.menu-card button.keys-slot.wait { background: #fff4d6; border-color: #e0a400; }
+.keys-msg:empty { display: none; }
+.errors-text {
+  width: 100%;
+  margin: 8px 0;
+  padding: 8px;
+  border: 1px solid #d5d7db;
+  border-radius: 8px;
+  font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+  resize: vertical;
+}
+
+/* 1.1: testo più grande */
+body.big-text .menu-card {
+  zoom: 1.2;
+  width: min(520px, calc(100% / 1.2));
+  max-height: calc((100vh - 32px) / 1.2);
+}
+body.big-text #hud,
+body.big-text #hud-view,
+body.big-text #hud-career,
+body.big-text #toast,
+body.big-text #mission,
+body.big-text #wanted,
+body.big-text #nav-panel,
+body.big-text #controls-hint,
+body.big-text #speed-limit,
+body.big-text #trip-summary,
+body.big-text #map-panel,
+body.big-text #hud-drift,
+body.big-text #hud-impact,
+body.big-text #hud-fps,
+body.big-text #btn-audio { zoom: 1.2; }
+
+/* 1.1: contrasto alto */
+body.high-contrast .menu-card { color: #000; box-shadow: 0 0 0 3px #000; }
+body.high-contrast .menu-row { border-bottom-color: #000; }
+body.high-contrast .menu-row-label small,
+body.high-contrast .menu-stats dt,
+body.high-contrast .menu-keys dd,
+body.high-contrast .menu-note,
+body.high-contrast .menu-card button.menu-link { color: #000; }
+body.high-contrast .menu-card button,
+body.high-contrast .menu-row select,
+body.high-contrast .errors-text { border: 2px solid #000; }
+body.high-contrast .menu-card button:focus-visible,
+body.high-contrast .menu-card input:focus-visible,
+body.high-contrast .menu-card select:focus-visible { outline: 3px solid #0050d0; outline-offset: 2px; }
+body.high-contrast #hud,
+body.high-contrast #hud-career,
+body.high-contrast #hud-view,
+body.high-contrast #toast { text-shadow: 0 0 3px #000, 0 0 6px #000; }
+body.high-contrast #hud-view,
+body.high-contrast #toast,
+body.high-contrast #hud-drift,
+body.high-contrast #hud-fps { background: rgba(0, 0, 0, 0.92); outline: 2px solid #fff; }
+body.high-contrast #hud-impact { background: #a00000; outline: 2px solid #fff; }
+body.high-contrast #hud-drift .hud-drift-bar { background: #ffd000; }
+
+/* 1.1: qualità grafica bassa = niente effetti sullo schermo */
+body.q-bassa #fx-canvas, body.q-bassa #fx-tint, body.q-bassa #speed-blur { display: none !important; }
