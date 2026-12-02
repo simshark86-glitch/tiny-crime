@@ -38,8 +38,14 @@
     ["X / Z", "marcia su / giù (cambio manuale)"],
     ["Q / E", "freccia sinistra / destra (insieme: quattro frecce)"],
     ["L", "regolatore di velocità: tiene la velocità attuale (freno o L per toglierlo)"],
+    ["Maiuscole + L", "regolatore: riprende l'ultima velocità impostata"],
     ["+ / −", "regolatore acceso: velocità più alta o più bassa di 5 km/h"],
-    ["K", "modalità foto: nasconde tutta l'interfaccia"],
+    ["K", "modalità foto: nasconde l'interfaccia e ferma il mondo (trascina col mouse per girare attorno)"],
+    ["Trascina col mouse", "in terza persona gira la telecamera attorno all'auto (levetta destra col joystick)"],
+    ["Y (tenuto)", "guarda indietro"],
+    ["J", "fari: automatici o spenti"],
+    ["I", "motore acceso / spento (da fermi)"],
+    ["Clic sulla minimappa", "apre la mappa"],
     ["H", "clacson"],
     ["C", "cambia visuale"],
     ["M", "mappa, ricerca e percorso GPS"],
@@ -48,7 +54,10 @@
     ["R", "ripara l'auto e la rimette sulla strada più vicina (capovolta: in piedi lì)"],
     ["B", "riavvolgi gli ultimi 5 secondi"],
     ["V", "scendi a piedi / sali (anche su un'altra auto ferma)"],
-    ["Maiuscole", "a piedi: corri"],
+    ["Maiuscole", "a piedi: corri (finché c'è fiato)"],
+    ["Spazio (a piedi)", "salta, scavalca ostacoli bassi"],
+    ["O (a piedi)", "taccuino: attività, gesti, zaino, trasporti, sfide, le 100 cose"],
+    ["F / U (a piedi)", "interagisci con la cosa più vicina"],
     ["T", "telemetria"],
     ["H (ambulanza)", "sirena accesa / spenta"],
     ["F", "abbandona la missione in corso"],
@@ -139,6 +148,10 @@
         el("span", { text: `Livello ${C.level}` }),
         el("span", { class: "menu-xp" }, [el("span", { style: `width:${Math.round(C.levelProgress * 100)}%` })]),
         el("span", { text: `${C.money.toFixed(0)} € del gioco${place}` }),
+        // in pausa: quanta strada in questa partita
+        started && window.TinySession && window.TinySession.distanceM > 50
+          ? el("span", { text: `questa partita: ${fmtDistance(window.TinySession.distanceM)}` })
+          : null,
       ]);
     }
 
@@ -275,7 +288,9 @@
         row("Pedoni e ciclisti", slider(() => w.pedestrians, (v) => { w.pedestrians = v; h.onWorld(w); }, 0, 1, 0.1)),
         row("Polizia", toggle(() => w.police, (v) => { w.police = v; h.onWorld(w); })),
         row("Benzina", toggle(() => w.fuel, (v) => { w.fuel = v; h.onWorld(w); }), "si consuma e si fa il pieno ai distributori verdi"),
-        row("Riparti da dove eri", toggle(() => S.resume, (v) => { S.resume = v; }), "alla riapertura, posizione e missione salvate")
+        row("Danni", select([["leggeri", "Leggeri (niente forature)"], ["realistici", "Realistici"]], () => w.damage, (v) => { w.damage = v; h.onWorld(w); }), "leggeri: l'auto si rovina più piano e le gomme non si forano"),
+        row("Riparti da dove eri", toggle(() => S.resume, (v) => { S.resume = v; }), "alla riapertura, posizione e missione salvate"),
+        el("div", { class: "menu-main" }, [el("button", { type: "button", text: "Parti dalla mia posizione", on: { click: () => h.startHere && h.startHere() } })])
       );
       const hd = S.hud;
       card.append(
@@ -283,6 +298,10 @@
         row("Tachimetro", select([["digitale", "Numero"], ["analogico", "Quadrante con contagiri"]], () => hd.speedo, (v) => { hd.speedo = v; h.onHud(hd); })),
         row("Bussola", toggle(() => hd.compass, (v) => { hd.compass = v; h.onHud(hd); })),
         row("Minimappa", toggle(() => hd.minimap, (v) => { hd.minimap = v; h.onHud(hd); })),
+        row("Minimappa col nord in alto", toggle(() => hd.minimapNorth, (v) => { hd.minimapNorth = v; h.onHud(hd); }), "spento: gira con l'auto"),
+        row("Grandezza della minimappa", select([["piccola", "Piccola"], ["normale", "Normale"], ["grande", "Grande"]], () => hd.minimapSize, (v) => { hd.minimapSize = v; h.onHud(hd); })),
+        row("Effetti sullo schermo", toggle(() => hd.screenFx, (v) => { hd.screenFx = v; h.onHud(hd); }), "gocce, riflesso del sole, colore dell'ora"),
+        row("Meno movimento", toggle(() => hd.reduceMotion, (v) => { hd.reduceMotion = v; h.onHud(hd); }), "niente linee di velocità, campo visivo fisso, telecamera più ferma"),
         row("Strade nuove in minimappa", toggle(() => hd.newRoads, (v) => { hd.newRoads = v; h.onHud(hd); }), "in giallo quelle mai percorse"),
         row("Suggerimenti dei comandi", toggle(() => hd.hints, (v) => { hd.hints = v; h.onHud(hd); }), "in basso, spariscono dopo 25 s di guida")
       );

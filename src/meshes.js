@@ -148,7 +148,7 @@
 
   // Fari e luci rosse per autobus e tram, accesi col buio; macchia di luce
   // sull'asfalto davanti.
-  function vehicleLights(root, W, L, y) {
+  function vehicleLights(root, W, L, y, glowParent) {
     const head = new THREE.MeshPhongMaterial({ color: 0xfff6d8, emissive: 0xfff0b0, emissiveIntensity: 0.4 });
     const tail = new THREE.MeshPhongMaterial({ color: 0xd01010, emissive: 0x900000, emissiveIntensity: 0.4 });
     for (const sx of [1, -1]) {
@@ -170,7 +170,7 @@
     }
     const glow = groundGlow(W * 1.6, 9);
     glow.position.set(0, 0.03, L / 2 + 4.5);
-    root.add(glow);
+    (glowParent || root).add(glow);
     return (dt, speed, opts) => {
       const night = opts && opts.night;
       if (transitGlass) transitGlass.emissiveIntensity = night ? 0.5 : 0;
@@ -212,7 +212,7 @@
   }
 
   function police() {
-    const c = car("utilitaria", "#1b2a5e", "POLIZIA");
+    const c = car("utilitaria", "#1b2a5e", "POLIZIA", { plain: true });
     const stripe = box(1.74, 0.12, 3.2, mat(0xf2f2f2));
     stripe.position.set(0, 0.62, 0);
     c.parts.body.add(stripe);
@@ -227,7 +227,7 @@
   }
 
   function ambulance() {
-    const c = car("furgone", "#f7f7f5", "AMBUL");
+    const c = car("furgone", "#f7f7f5", "AMBUL", { plain: true });
     const body = c.parts.body;
     const red = mat(0xd01818);
     const stripe = box(1.97, 0.18, 4.6, red);
@@ -332,6 +332,11 @@
     let steer = 0;
     let pitch = 0;
     let roll = 0;
+    // 1.0: sospensioni come molle smorzate: dopo una frenata la cassa
+    // affonda, poi torna su con un piccolo rimbalzo; in curva si inclina e si
+    // riassesta.
+    let pitchV = 0;
+    let rollV = 0;
     return {
       root: c.root,
       parts: c,
@@ -342,10 +347,18 @@
         const o = opts || {};
         glow.visible = !!o.night && !o.crashed;
         steer += ((o.steer || 0) - steer) * Math.min(1, 6 * dt);
-        pitch += ((o.pitch || 0) - pitch) * Math.min(1, 5 * dt);
-        roll += ((o.roll || 0) - roll) * Math.min(1, 5 * dt);
+        let rest = Math.min(dt, 0.25);
+        while (rest > 1e-4) {
+          const h = Math.min(0.03, rest);
+          rest -= h;
+          pitchV += (((o.pitch || 0) - pitch) * 70 - pitchV * 9) * h;
+          pitch += pitchV * h;
+          rollV += (((o.roll || 0) - roll) * 60 - rollV * 8.5) * h;
+          roll += rollV * h;
+        }
         for (const w of c.wheels) {
           w.spin.rotation.x += (speed / wheelR) * dt;
+          if (window.Car3D.setWheelBlur) window.Car3D.setWheelBlur(w, speed / wheelR);
           if (w.front) w.pivot.rotation.y = steer;
         }
         c.body.rotation.x = pitch;
@@ -373,7 +386,7 @@
 
   // Taxi: bianco (o giallo) con l'insegna sul tetto.
   function taxi() {
-    const c = car("utilitaria", Math.random() < 0.5 ? "#f2f2ee" : "#f2c200", `TX ${100 + Math.floor(Math.random() * 900)}`);
+    const c = car("utilitaria", Math.random() < 0.5 ? "#f2f2ee" : "#f2c200", `TX ${100 + Math.floor(Math.random() * 900)}`, { plain: true });
     const sign = box(0.5, 0.16, 0.22, new THREE.MeshPhongMaterial({ color: 0xffffff, emissive: 0xffe9a0, emissiveIntensity: 0.4 }));
     sign.position.set(0, 1.53, -0.15);
     c.parts.body.add(sign);
@@ -395,14 +408,18 @@
 
   // Furgone delle consegne con la scritta sulle fiancate.
   function deliveryVan() {
-    const c = car("furgone", "#f4f4f2", `CN ${100 + Math.floor(Math.random() * 900)}`);
+    const c = car("furgone", "#f4f4f2", `CN ${100 + Math.floor(Math.random() * 900)}`, { plain: true });
     sidePanels(c.parts.body, "CONSEGNE", "#19a974", "#ffffff", 1.95, 1.55, -0.6, 2.4, 0.42);
     return c;
   }
 
   // Autobus: porte, ruote che girano, numero di linea luminoso, fari.
   function bus() {
+    // 1.0: la cassa sta in un gruppo suo che rolla in curva e beccheggia in
+    // frenata; ruote e ombra restano a terra (outer)
+    const outer = new THREE.Group();
     const root = new THREE.Group();
+    outer.add(root);
     const L = 12;
     const W = 2.5;
     const paint = mat(0xf0a500, { shininess: 60 });
@@ -414,12 +431,36 @@
     front.position.set(0, 2.0, L / 2 + 0.01);
     const roof = box(W - 0.3, 0.25, 3, mat(0xdddddd));
     roof.position.set(0, 3.05, -2);
-    root.add(body, glass, front, roof, shadow(W + 0.3, L + 0.4));
-    // porte sul lato destro
-    for (const z of [L / 2 - 1.2, 0.2, -L / 2 + 2]) {
-      const door = box(0.04, 2.0, 1.1, mat(0x2a2f36, { shininess: 90 }));
-      door.position.set(W / 2 + 0.01, 1.45, z);
-      root.add(door);
+    root.add(body, glass, front, roof);
+    outer.add(shadow(W + 0.3, L + 0.4));
+    // porte sul lato destro: alla fermata escono un poco e scorrono
+    // indietro lungo la fiancata (restano fuori dalla fusione, si muovono);
+    // dietro, il vano scuro della porta aperta
+    const DOORS_Z = [L / 2 - 1.2, 0.2, -L / 2 + 2];
+    const doorLeaves = [];
+    const doorM = mat(0x2a2f36, { shininess: 90 });
+    for (const z of DOORS_Z) {
+      const well = box(0.02, 2.0, 1.1, mat(0x111214));
+      well.position.set(W / 2 + 0.002, 1.45, z);
+      const leaf = box(0.04, 2.0, 1.1, doorM);
+      leaf.position.set(W / 2 + 0.01, 1.45, z);
+      root.add(well, leaf);
+      doorLeaves.push({ mesh: leaf, z, s: -1 });
+    }
+    // sagome dei passeggeri seduti contro i finestrini: col buio, davanti ai
+    // vetri illuminati, si vede che il bus è pieno (una mesh sola)
+    const paxM = mat(0x16171b);
+    const nPax = 4 + Math.floor(Math.random() * 6);
+    for (let i = 0; i < nPax; i++) {
+      const sx = Math.random() < 0.5 ? 1 : -1;
+      let z = -L / 2 + 1.2 + Math.random() * (L - 2.8);
+      if (sx > 0 && DOORS_Z.some((dz) => Math.abs(dz - z) < 0.8)) z = -L / 2 + 3.2 + Math.random() * 1.5;
+      const x = sx * (W / 2 + 0.014);
+      const sh = box(0.006, 0.18, 0.44, paxM);
+      sh.position.set(x, 1.74, z);
+      const hd = box(0.006, 0.22, 0.19, paxM);
+      hd.position.set(x, 1.96, z + (Math.random() - 0.5) * 0.06);
+      root.add(sh, hd);
     }
     // numero di linea
     const line = String(1 + Math.floor(Math.random() * 99));
@@ -461,22 +502,80 @@
       slat.position.set(0, 0.95 + i * 0.12, -L / 2 - 0.015);
       root.add(slat);
     }
-    const wheels = wheelsAt(root, [[W / 2 - 0.15, 3.8], [-W / 2 + 0.15, 3.8], [W / 2 - 0.15, -3.6], [-W / 2 + 0.15, -3.6]], 0.5, 0.35);
+    const wheels = wheelsAt(outer, [[W / 2 - 0.15, 3.8], [-W / 2 + 0.15, 3.8], [W / 2 - 0.15, -3.6], [-W / 2 + 0.15, -3.6]], 0.5, 0.35);
     hubCaps(wheels, 0.5, 0.35);
-    const lights = vehicleLights(root, W, L, 0.75);
-    fuse(root, new Set(wheels));
+    const lights = vehicleLights(root, W, L, 0.75, outer);
+    fuse(root, new Set(doorLeaves.map((d) => d.mesh)));
+    const sway = transitSway(root, 0.9);
+    let stopT = 0;
+    let pullInT = 99; // secondi dall'ultima freccia a destra (accosta)
+    let atStop = false; // fermo dopo aver accostato: è la fermata
+    let closed = false; // porte già richiuse per ripartire
+    let doorK = 0; // 0 chiuse … 1 aperte
     return {
-      root, length: L, width: W,
+      root: outer, length: L, width: W,
       anim(dt, speed, opts) {
+        const o = opts || {};
         lights(dt, speed, opts);
         for (const w of wheels) w.rotation.x += (speed / 0.5) * dt;
+        sway(dt, o);
+        // porte: si aprono quando il bus si ferma dopo aver accostato con la
+        // freccia a destra (la fermata), si chiudono con la freccia a
+        // sinistra per ripartire o appena si muove
+        if (speed < 0.3) {
+          // appena fermo: è una fermata solo se ha appena accostato
+          if (stopT === 0) {
+            atStop = pullInT < 4;
+            closed = false;
+          }
+          stopT += dt;
+        } else {
+          stopT = 0;
+          atStop = false;
+        }
+        pullInT = o.indicator === 1 ? 0 : pullInT + dt;
+        if (o.indicator === -1) closed = true;
+        const open = o.atStop === undefined ? atStop && !closed && stopT > 1 && !o.crashed : !!o.atStop && speed < 0.3;
+        doorK += ((open ? 1 : 0) - doorK) * Math.min(1, dt * 3);
+        for (const d of doorLeaves) {
+          d.mesh.position.x = W / 2 + 0.01 + Math.min(1, doorK * 3) * 0.09;
+          d.mesh.position.z = d.z + d.s * doorK * 1.0;
+        }
       },
+    };
+  }
+
+  // Cassa di bus e tram che rolla in curva e beccheggia in frenata, con una
+  // molla smorzata (si assesta con un piccolo rimbalzo, come i mezzi veri).
+  // k: quanto è morbida rispetto a un'auto.
+  function transitSway(group, k) {
+    let roll = 0;
+    let rollV = 0;
+    let pitch = 0;
+    let pitchV = 0;
+    return (dt, o) => {
+      const tR = Math.max(-0.035, Math.min(0.035, (o.roll || 0) * k * 0.7));
+      const tP = Math.max(-0.012, Math.min(0.012, (o.pitch || 0) * k * 0.3));
+      let left = Math.min(dt, 0.25);
+      while (left > 1e-4) {
+        const h = Math.min(0.03, left);
+        left -= h;
+        rollV += ((tR - roll) * 22 - rollV * 5.5) * h;
+        roll += rollV * h;
+        pitchV += ((tP - pitch) * 30 - pitchV * 6.5) * h;
+        pitch += pitchV * h;
+      }
+      group.rotation.z = roll;
+      group.rotation.x = pitch;
     };
   }
 
   // Tram: due casse snodate, pantografo, ruote, numero di linea.
   function tram() {
+    // la cassa rolla e beccheggia piano (transitSway); ruote e ombra a terra
+    const outer = new THREE.Group();
     const root = new THREE.Group();
+    outer.add(root);
     const L = 24;
     const W = 2.4;
     const paint = mat(0xf2c200, { shininess: 60 });
@@ -510,7 +609,8 @@
     shoe.position.set(0, 4.2, 4.35);
     const horns = box(1.6, 0.03, 0.03, iron);
     horns.position.set(0, 4.17, 4.35);
-    root.add(joint, pBase, shoe, horns, shadow(W + 0.3, L + 0.4));
+    root.add(joint, pBase, shoe, horns);
+    outer.add(shadow(W + 0.3, L + 0.4));
     // porte sul lato destro, con il vetro
     for (const z of [L / 2 - 2.5, L / 4 - 2, -L / 4 + 2, -L / 2 + 2.5]) {
       const door = box(0.04, 2.1, 1.3, mat(0x2a2f36, { shininess: 90 }));
@@ -528,10 +628,11 @@
     signB.position.set(0, 2.85, -L / 2 - 0.02);
     signB.rotation.y = Math.PI;
     root.add(signB);
-    const wheels = wheelsAt(root, [[W / 2 - 0.2, 9], [-W / 2 + 0.2, 9], [W / 2 - 0.2, -9], [-W / 2 + 0.2, -9], [W / 2 - 0.2, 0.9], [-W / 2 + 0.2, 0.9]], 0.35, 0.2);
+    const wheels = wheelsAt(outer, [[W / 2 - 0.2, 9], [-W / 2 + 0.2, 9], [W / 2 - 0.2, -9], [-W / 2 + 0.2, -9], [W / 2 - 0.2, 0.9], [-W / 2 + 0.2, 0.9]], 0.35, 0.2);
     hubCaps(wheels, 0.35, 0.2);
-    const lights = vehicleLights(root, W, L, 0.9);
-    fuse(root, new Set(wheels));
+    const lights = vehicleLights(root, W, L, 0.9, outer);
+    fuse(root);
+    const sway = transitSway(root, 0.6);
     // scintilla azzurra tra strisciante e filo: scatta ogni tanto in marcia
     // (si nota soprattutto col buio)
     const arc = new THREE.Mesh(
@@ -542,10 +643,11 @@
     arc.visible = false;
     root.add(arc);
     return {
-      root, length: L, width: W,
+      root: outer, length: L, width: W,
       anim(dt, speed, opts) {
         lights(dt, speed, opts);
         for (const w of wheels) w.rotation.x += (speed / 0.35) * dt;
+        sway(dt, opts || {});
         const night = !!(opts && opts.night);
         const fl = speed > 1.5 && Math.random() < (night ? 0.1 : 0.04);
         arc.visible = fl;
@@ -576,11 +678,40 @@
   // guarda ciò che le interessa (da fermo si guarda intorno). Cade e si
   // rialza; si siede; esulta; con la pioggia apre l'ombrello.
   // o.rider (o o.height dato): chi sta in sella, senza bastone, gonna e borsa.
+  // Stagione e tempo di adesso, per vestire chi esce: mese del computer
+  // (girato di sei mesi a sud dell'equatore, dalla latitudine della
+  // partenza) e meteo del mondo, se c'è. Si ricalcola ogni 10 s al più.
+  let outfitCache = null;
+  let outfitAt = -1e9;
+  function outfitNow() {
+    const now = performance.now();
+    if (outfitCache && now - outfitAt < 10000) return outfitCache;
+    outfitAt = now;
+    const lat = window.Car3D && typeof window.Car3D.originLat === "number" ? window.Car3D.originLat : 1;
+    let m = new Date().getMonth();
+    if (lat < 0) m = (m + 6) % 12;
+    const Wd = window.World && window.World.current;
+    const weather = Wd ? Wd.weather : "sereno";
+    const night = Wd ? !!Wd.night : false;
+    const cold = weather === "neve" || m === 11 || m <= 1;
+    const cool = !cold && (m === 2 || m === 10 || ((m === 3 || m === 9) && weather === "pioggia"));
+    const hot = !cold && m >= 5 && m <= 7 && weather !== "pioggia";
+    outfitCache = { cold, cool, hot, sunny: weather === "sereno" && !night, night };
+    return outfitCache;
+  }
+  // schermo del telefono: di notte illumina un poco (un materiale per tutti)
+  let phoneMat = null;
+  const SCARVES = [0x9f2f3a, 0x2f5d9f, 0xd9a400, 0x3f5a3a, 0xe8e8e8, 0x6b2f2f, 0x2b2b2b];
+
   function person(opts) {
     const o = opts || {};
     const pick = (l) => l[Math.floor(Math.random() * l.length)];
     const rider = !!o.rider || o.height !== undefined;
     const elder = !rider && !o.helmet && !o.shirt && Math.random() < 0.12;
+    // 1.0: vestiti secondo la stagione: d'inverno giacche e cappotti lunghi,
+    // sciarpe, berretti di lana e guanti; d'estate maniche corte,
+    // pantaloncini e occhiali da sole
+    const season = outfitNow();
     const root = new THREE.Group();
     const scaleG = new THREE.Group(); // altezza e corporatura
     root.add(scaleG);
@@ -600,11 +731,15 @@
     const skinC = pick(SKIN);
     const hairC = elder ? pick(GREY_HAIR) : pick(HAIR);
     const r = Math.random();
-    const style = o.helmet ? "casco" : elder ? (r < 0.45 ? "calvo" : "corti") : r < 0.36 ? "corti" : r < 0.56 ? "lunghi" : r < 0.7 ? "coda" : r < 0.8 ? "calvo" : "berretto";
-    const longish = style === "lunghi" || style === "coda";
-    const skirt = !rider && !o.pants && longish && Math.random() < 0.4;
-    const jacket = !o.shirt && Math.random() < 0.28;
-    const sleeves = jacket || o.gloves || Math.random() < 0.3;
+    const style0 = o.helmet ? "casco" : elder ? (r < 0.45 ? "calvo" : "corti") : r < 0.36 ? "corti" : r < 0.56 ? "lunghi" : r < 0.7 ? "coda" : r < 0.8 ? "calvo" : "berretto";
+    const wool = !o.helmet && season.cold && Math.random() < 0.4;
+    const style = wool ? "lana" : style0;
+    const longish = style0 === "lunghi" || style0 === "coda";
+    const skirt = !rider && !o.pants && longish && Math.random() < (season.cold ? 0.2 : 0.4);
+    const jacket = !o.shirt && Math.random() < (season.cold ? 0.92 : season.cool ? 0.55 : season.hot ? 0.03 : 0.28);
+    const sleeves = jacket || o.gloves || season.cold || season.cool || (!season.hot && Math.random() < 0.3);
+    const coat = jacket && season.cold && !rider && Math.random() < 0.55;
+    const shorts = season.hot && !skirt && !o.pants && Math.random() < 0.45;
 
     const shirt = mat(o.shirt || pick(SHIRTS));
     const jacketM = jacket ? mat(pick(JACKETS)) : shirt;
@@ -654,6 +789,20 @@
       const visor = box(0.18, 0.02, 0.12, capM);
       visor.position.set(0, 0.15, 0.15);
       neck.add(cap, visor);
+    } else if (style === "lana") {
+      // berretto di lana col risvolto (e i capelli lunghi che escono dietro)
+      const woolM = mat(pick(SCARVES));
+      const cap = new THREE.Mesh(sphereGeo(0.142, 12, 8, Math.PI * 0.5), woolM);
+      cap.position.y = 0.14;
+      cap.scale.y = 1.15;
+      const cuff = new THREE.Mesh(cachedGeo("risvolto", () => new THREE.CylinderGeometry(0.145, 0.145, 0.05, 12, 1, true)), woolM);
+      cuff.position.y = 0.16;
+      neck.add(cap, cuff);
+      if (longish) {
+        const back = box(0.25, 0.26, 0.09, hairM);
+        back.position.set(0, 0.02, -0.08);
+        neck.add(back);
+      }
     }
     if (!longish && Math.random() < 0.18) {
       const beard = box(0.2, 0.09, 0.08, hairM);
@@ -671,7 +820,30 @@
     const nose = box(0.028, 0.04, 0.03, skin);
     nose.position.set(0, 0.095, 0.128);
     neck.add(nose);
+    // occhiali da sole nelle giornate di sole (più d'estate)
+    if (!o.helmet && season.sunny && Math.random() < (season.hot ? 0.35 : 0.12)) {
+      const shades = box(0.17, 0.036, 0.014, mat(0x0c0c0e, { shininess: 120, specular: 0x888888 }));
+      shades.position.set(0, 0.117, 0.124);
+      neck.add(shades);
+    }
     inner.add(neck);
+    // sciarpa d'inverno, con un capo che pende davanti
+    if (season.cold && !o.helmet && !o.shirt && Math.random() < 0.5) {
+      const scarfM = mat(pick(SCARVES));
+      const scarfG = new THREE.Group();
+      const wrap = box(0.26, 0.08, 0.27, scarfM);
+      wrap.position.set(0, 1.5, 0);
+      const end = box(0.08, 0.24, 0.025, scarfM);
+      end.position.set(0.06, 1.36, 0.13);
+      scarfG.add(wrap, end);
+      inner.add(fuse(scarfG));
+    }
+    // cappotto lungo: le falde scendono sulle cosce e ondeggiano con le anche
+    if (coat) {
+      const tails = box(0.44, 0.34, 0.26, jacketM);
+      tails.position.y = -0.1;
+      hips.add(tails);
+    }
     // borsa o zaino
     const extra = rider ? 1 : Math.random();
     if (extra < 0.2 && !elder) {
@@ -697,18 +869,23 @@
       thigh.position.y = -0.22;
       const knee = new THREE.Group();
       knee.position.y = -0.44;
-      const shin = box(0.13, 0.42, 0.15, legM);
+      const shin = box(0.13, 0.42, 0.15, shorts ? skin : legM);
       shin.position.y = -0.21;
+      // il piede ha la sua caviglia: resta parallelo a terra mentre la
+      // gamba oscilla (non affonda più di punta né di tacco)
+      const ankle = new THREE.Group();
+      ankle.position.set(0, -0.41, 0);
       const foot = box(0.12, 0.07, 0.25, shoes);
-      foot.position.set(0, -0.41, 0.05);
-      knee.add(shin, foot);
+      foot.position.set(0, 0, 0.05);
+      ankle.add(foot);
+      knee.add(shin, ankle);
       hip.add(thigh, knee);
       hips.add(hip);
-      legs.push({ hip, knee });
+      legs.push({ hip, knee, foot: ankle });
     }
     const arms = [];
     const elbows = [];
-    const handM = o.gloves ? mat(0xffffff) : skin;
+    const handM = o.gloves ? mat(0xffffff) : season.cold && !rider && Math.random() < 0.45 ? mat(pick([0x1d1d1d, 0x3a2a20, 0x23324f])) : skin;
     for (const x of [-0.28, 0.28]) {
       const g = new THREE.Group();
       g.position.set(x, 1.46, 0);
@@ -747,7 +924,8 @@
     // testa, naso, occhi e capelli: una mesh per materiale
     fuse(neck);
     // telefono nella mano destra: si vede solo durante una chiamata
-    const phoneMesh = box(0.05, 0.1, 0.014, mat(0x101114, { shininess: 90 }));
+    if (!phoneMat) phoneMat = new THREE.MeshPhongMaterial({ color: 0x101114, shininess: 90, emissive: 0x9ec8ff, emissiveIntensity: 0 });
+    const phoneMesh = box(0.05, 0.1, 0.014, phoneMat);
     phoneMesh.position.set(0, -0.34, 0.05);
     phoneMesh.visible = false;
     elbows[1].add(phoneMesh);
@@ -764,6 +942,17 @@
     umbrella.position.set(0, -0.3, 0.05);
     umbrella.visible = false;
     elbows[1].add(umbrella);
+    // con la pioggia non tutti hanno l'ombrello: gli altri tirano su il
+    // cappuccio, si stringono nelle spalle e vanno di fretta
+    const umbrellaUser = o.helmet || Math.random() < 0.72;
+    let hood = null;
+    if (!umbrellaUser) {
+      hood = new THREE.Mesh(sphereGeo(0.155, 10, 8, Math.PI * 0.62), jacketM);
+      hood.position.set(0, 0.12, -0.012);
+      hood.rotation.x = -0.35;
+      hood.visible = false;
+      neck.add(hood);
+    }
 
     // modo di camminare personale
     const gait = elder ? 0.74 : 0.9 + Math.random() * 0.22; // lunghezza del passo
@@ -792,8 +981,11 @@
         state = st || {};
         speedS += (speed - speedS) * Math.min(1, dt * 5);
         const sp = speedS;
-        umbrella.visible = !!state.rain && !state.sit && !state.cheer;
+        umbrella.visible = !!state.rain && umbrellaUser && !state.sit && !state.cheer;
+        const hooded = !!state.rain && !umbrellaUser && !state.fall;
+        if (hood) hood.visible = hooded;
         phoneMesh.visible = !!state.phone && !state.fall;
+        if (phoneMesh.visible) phoneMat.emissiveIntensity = outfitNow().night ? 0.9 : 0.05;
         // caduta: a terra, poi seduto, poi in piedi
         if (state.fall) {
           if (fallT < 0) fallT = 0;
@@ -812,6 +1004,7 @@
           }
           arms[0].rotation.x = -k * 1.2;
           arms[1].rotation.x = -k * 1.2;
+          for (const l of legs) l.foot.rotation.x = 0;
           return;
         }
         hips.rotation.x = 0;
@@ -841,12 +1034,14 @@
         legs[1].hip.rotation.x = -sw;
         legs[0].knee.rotation.x = amp * (state.run ? 1.6 : 1.1) * Math.max(0, Math.sin(phase - 1.2));
         legs[1].knee.rotation.x = amp * (state.run ? 1.6 : 1.1) * Math.max(0, -Math.sin(phase - 1.2));
+        // caviglie: piede quasi parallelo a terra, con un filo di rullata
+        for (const l of legs) l.foot.rotation.x = -(l.hip.rotation.x + l.knee.rotation.x) * 0.85;
         // anche che ondeggiano, busto che sale e scende e si torce al
         // contrario delle gambe; in corsa si piega in avanti dalle anche
         hips.rotation.z = Math.sin(phase) * amp * 0.08;
         hips.position.y = 0.88 + amp * 0.05 * bounce * Math.abs(Math.cos(phase));
         bodyG.rotation.y = -sw * 0.14;
-        bodyG.rotation.x = slouch + (state.run ? 0.28 : 0.03 * Math.min(2, sp));
+        bodyG.rotation.x = slouch + (state.run ? 0.28 : 0.03 * Math.min(2, sp)) + (hooded ? 0.12 : 0);
         if (state.cheer) {
           // braccia alzate che si agitano
           const w = Math.sin(performance.now() / 120) * 0.3;
@@ -855,13 +1050,20 @@
           elbows[0].rotation.x = 0;
           elbows[1].rotation.x = 0;
         } else if (!state.phone) {
-          const k = state.run ? 1.2 : 0.8 * armSwing;
+          const k = (state.run ? 1.2 : 0.8 * armSwing) * (hooded ? 0.5 : 1);
           // braccia un filo staccate dal corpo, oscillano al contrario delle gambe
           if (elder) arms[0].rotation.set(-0.18 - sw * 0.25, 0, -0.06); // bastone avanti
           else arms[0].rotation.set(-sw * k, 0, -0.05);
           arms[1].rotation.set(umbrella.visible ? -0.6 : sw * k, 0, 0.05);
           elbows[0].rotation.x = state.run ? -1.6 : elder ? -0.15 : -0.25 - amp * 0.4 * Math.max(0, -Math.sin(phase));
           elbows[1].rotation.x = umbrella.visible ? -1.3 : state.run ? -1.6 : -0.25 - amp * 0.4 * Math.max(0, Math.sin(phase));
+        }
+        // l'ombrello resta dritto sopra la testa (prima seguiva l'avambraccio
+        // e finiva inclinato all'indietro), un po' avanti verso dove si va,
+        // e ondeggia col passo
+        if (umbrella.visible) {
+          umbrella.rotation.x = -(arms[1].rotation.x + elbows[1].rotation.x + bodyG.rotation.x) + 0.15 * Math.min(1, sp / 1.4);
+          umbrella.rotation.z = -arms[1].rotation.z + Math.sin(phase) * amp * 0.12;
         }
         // fermo: respira, sposta il peso da un piede all'altro; ogni tanto
         // guarda l'orologio o si guarda intorno
@@ -974,10 +1176,14 @@
     fork.position.set(0, 0, 0.5);
     wF.position.z = 0.05;
     fork.add(wF);
-    const barsZ = delivery ? -0.12 : 0; // manubrio del motorino più arretrato
+    // 1.0: metà delle bici sono da città: manubrio alto e piegato indietro,
+    // cestino davanti, portapacchi dietro e chi pedala sta dritto
+    const city = !delivery && Math.random() < 0.45;
+    const barsZ = delivery ? -0.12 : city ? -0.1 : 0; // manubrio del motorino più arretrato
+    const barsY = city ? 1.1 : 1.02;
     const bars = box(0.55, 0.03, 0.03, mat(0x222222));
-    bars.position.set(0, 1.02, barsZ);
-    const stem = box(0.03, 0.62, 0.03, frameMat);
+    bars.position.set(0, barsY, barsZ);
+    const stem = box(0.03, city ? 0.72 : 0.62, 0.03, frameMat);
     stem.position.set(0, 0.7, 0.02);
     stem.rotation.x = 0.2;
     // faro sul manubrio
@@ -995,6 +1201,23 @@
     gR.rotation.set(0, Math.PI / 2, Math.PI * 0.15);
     gR.position.set(0, R + 0.02, -0.55);
     leanG.add(fork, wR, gR);
+    if (city) {
+      // cestino (pareti sottili attorno a un fondo) e portapacchi
+      const basketM = guardMat;
+      for (const [w, h, l, x, y, z] of [[0.32, 0.02, 0.24, 0, 0.8, 0.2], [0.32, 0.2, 0.015, 0, 0.89, 0.32], [0.32, 0.2, 0.015, 0, 0.89, 0.08], [0.015, 0.2, 0.24, 0.16, 0.89, 0.2], [0.015, 0.2, 0.24, -0.16, 0.89, 0.2]]) {
+        const p = box(w, h, l, basketM);
+        p.position.set(x, y, z);
+        fork.add(p);
+      }
+      const rack = box(0.14, 0.02, 0.38, basketM);
+      rack.position.set(0, R * 2 + 0.12, -0.5);
+      leanG.add(rack);
+      for (const sx of [1, -1]) {
+        const strut = box(0.012, R + 0.12, 0.012, basketM);
+        strut.position.set(sx * 0.07, R * 1.5 + 0.08, -0.6);
+        leanG.add(strut);
+      }
+    }
     // fanale dietro (catarifrangente rosso, acceso col buio)
     const rear = box(0.08, 0.05, 0.03, lm.rear);
     leanG.add(rear);
@@ -1077,7 +1300,7 @@
     const p = person({ shirt: delivery ? 0x19a974 : undefined, helmet: delivery || Math.random() < 0.4, helmetColor: delivery ? 0x19a974 : [0xffffff, 0xd01818, 0x222222][Math.floor(Math.random() * 3)], height: 1, rider: true });
     leanG.add(p.root);
     // busto chino in avanti (perno ai piedi del corpo), anche sulla sella
-    const torsoTilt = delivery ? 0.3 : 0.45;
+    const torsoTilt = delivery ? 0.3 : city ? 0.22 : 0.45;
     const sz = p.root.children[0] ? p.root.children[0].scale : { x: 1, y: 1, z: 1 };
     let phase = 0;
     let lean = 0;
@@ -1165,12 +1388,14 @@
           const [hip, knee] = reach2(dy, dz, 0.44, 0.42, 1);
           l.hip.rotation.x = hip;
           l.knee.rotation.x = knee;
+          // pianta del piede sul pedale (o sulla pedana, o a terra)
+          if (l.foot) l.foot.rotation.x = -(tilt + hip + knee);
         });
         // braccia: le mani sul manubrio, che sterza (spalle 1,46 m sopra i piedi)
         p.arms.forEach((arm, i) => {
           const side = i ? 1 : -1;
           const hz = 0.5 + barsZ * Math.cos(steerS) + Math.sin(steerS) * side * -0.26;
-          const [dy, dz] = toBody(1.02, hz, 1.46, 0, tilt, rootY, rootZ);
+          const [dy, dz] = toBody(barsY, hz, 1.46, 0, tilt, rootY, rootZ);
           const [up, el] = reach2(dy, dz, 0.3, 0.33, -1);
           arm.rotation.set(up, 0, 0);
           p.elbows[i].rotation.x = el;

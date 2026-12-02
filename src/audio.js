@@ -347,6 +347,13 @@
       rain.connect(rf).connect(this.rainGain).connect(this.bus.city);
     }
 
+    // Di notte il brusio lontano della città cala (meno traffico).
+    setCityNight(night) {
+      if (!this.started || this.cityNight === !!night) return;
+      this.cityNight = !!night;
+      this.cityGain.gain.setTargetAtTime(night ? 0.05 : 0.12, this.ctx.currentTime, 2);
+    }
+
     setRain(level) {
       this.rainLevel = level;
     }
@@ -943,7 +950,8 @@
       this.revGain.gain.setTargetAtTime(rev * 0.025, t, 0.08);
 
       // --- Città ---
-      this.rainGain.gain.setTargetAtTime((this.rainLevel || 0) * (this.interior ? 0.22 : 0.14), t, 0.5);
+      // dentro l'abitacolo la pioggia sul tetto si sente di più (ma morbida)
+      this.rainGain.gain.setTargetAtTime((this.rainLevel || 0) * (this.interior ? 0.28 : 0.14), t, 0.5);
 
       // --- Frecce: relè a 1,5 lampeggi al secondo ---
       if (this.indicatorOn) {

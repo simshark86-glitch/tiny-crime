@@ -194,6 +194,74 @@ class CarPhysics {
     this.pitch = 0; // rad, beccheggio della cassa (+ = muso su, in accelerazione)
     this.bodyRoll = 0; // rad, rollio della cassa (+ = lato destro più basso)
     this.surfaceWet = 0; // 0..1 quanto il fondo è bagnato (stimato dall'aderenza)
+
+    // 1.0.0 — sterzo da tastiera e cambio (tutti facoltativi per chi legge)
+    this.keySteerTime = 0.3; // s per arrivare, da tastiera e in velocità, alla sterzata utile
+    this.keySteer = 0; // 1 = lo sterzo arriva da tasti (0 o ±1 a scatti), 0 = analogico
+    this.steerIn = 0; // comando di sterzo dopo la rampa della tastiera (-1..1)
+    this.steerRawPrev = 0;
+  }
+
+  // 1.0.0 — Sterzo da tastiera. I tasti danno solo 0 o ±1: senza filtro
+  // un colpetto girava subito le ruote del tutto e in velocità l'auto
+  // scattava. Riconosciuti i tasti (valori 0/±1 che saltano), il comando:
+  // - cresce con una rampa che parte piano e poi accelera: un colpetto è
+  //   una correzione piccola, tenendo premuto si arriva alla sterzata piena;
+  // - lasciato il tasto torna al centro svelto ma senza scatto;
+  // - in velocità si ferma poco oltre l'angolo che le gomme reggono davvero
+  //   (sul bagnato e sul ghiaccio di meno): niente muso che scivola dritto;
+  // - in sbandata, il tasto di controsterzo gira le ruote di quanto serve a
+  //   seguire la scivolata, non tutto (niente pendolo da correzione eccessiva).
+  // Con il freno a mano o in derapata il limite non c'è: le derapate restano.
+  // Joystick e volante (valori intermedi) passano senza filtro.
+  shapeSteer(dt, s, input) {
+    const prev = Number.isFinite(this.steerRawPrev) ? this.steerRawPrev : 0;
+    this.steerRawPrev = s;
+    const digital = s === 0 || s === 1 || s === -1;
+    if (!digital) this.keySteer = 0;
+    else if (Math.abs(s - prev) > 0.5) this.keySteer = 1;
+    if (!Number.isFinite(this.steerIn)) this.steerIn = 0;
+    if (!(this.keySteer > 0)) {
+      this.steerIn = s;
+      return s;
+    }
+    const absU = Math.abs(this.u);
+    let target = s;
+    if (s !== 0 && absU > 4) {
+      const maxSteerNow = Math.max(0.01, this.maxSteerAngle * (1 - 0.45 * Math.min(1, absU / 40)));
+      const slip = Math.atan2(this.v, absU);
+      const counter = Math.abs(slip) > 0.08 && Math.sign(s) === Math.sign(slip) * Math.sign(this.u || 1);
+      if (counter) {
+        // ruote allineate alla scivolata, con un filo in più
+        target = s * clamp((Math.abs(slip) * 1.15) / maxSteerNow, 0.2, 1);
+      } else if (!input.handbrake && this.drift < 0.2 && this.gear !== 0 && absU > 6) {
+        const aeroK = 1 + 0.25 * (this.downforce || 0) * Math.min(1, (absU / 60) * (absU / 60));
+        const gripEst = clamp(this.surfaceGripEff, 0.1, 1.2) * (1 - 0.75 * clamp(this.aquaplane, 0, 1)) * aeroK;
+        const latMax = this.tireMu * G * gripEst * this.corneringGrip * 1.25;
+        const delta = Math.atan((latMax * this.wheelbase) / (absU * absU));
+        target = s * clamp(delta / maxSteerNow, 0.12, 1);
+      }
+    }
+    const cur = this.steerIn;
+    const keyT = Math.max(0.1, this.keySteerTime || 0.3);
+    const building = Math.abs(target) > Math.abs(cur) && Math.sign(target) !== -Math.sign(cur);
+    let rate;
+    if (building) {
+      // parte a metà e accelera man mano che il volante gira
+      const prog = 0.5 + 0.5 * clamp((Math.abs(cur) / Math.max(0.05, Math.abs(target))) * 2, 0, 1);
+      rate = (Math.max(0.3, Math.abs(target)) / keyT) * prog;
+    } else {
+      rate = Math.max(0.15, Math.abs(cur)) / (keyT * 0.55);
+    }
+    // col freno a mano e in derapata si gira il volante di colpo
+    if (input.handbrake || this.drift > 0.2) rate *= 2.2;
+    // in manovra il volante risponde subito (si parcheggia senza fatica)
+    const lowK = clamp(1 - absU / 6, 0, 1);
+    rate = rate * (1 - lowK) + 14 * lowK;
+    const step = rate * dt;
+    this.steerIn = cur + clamp(target - cur, -step, step);
+    if (!Number.isFinite(this.steerIn)) this.steerIn = 0;
+    return this.steerIn;
   }
 
   // Forza alle ruote di una marcia: rapporto più corto = più spinta.
@@ -256,14 +324,23 @@ class CarPhysics {
     const grade = Number.isFinite(this.grade) ? this.grade : 0;
     const climb = grade > 0.04 && cmd > 0.4;
     const descend = grade < -0.04 && (input.brake > 0.1 || cmd < 0.05);
-    const upRpm = climb ? Math.min(this.maxRpm - 250, this.upshiftRpm + 400) : descend ? this.maxRpm - 200 : this.upshiftRpm;
-    const downRpm = climb ? this.downshiftRpm + 700 : descend && input.brake > 0.1 ? this.downshiftRpm + 900 : this.downshiftRpm;
+    let upRpm = climb ? Math.min(this.maxRpm - 250, this.upshiftRpm + 400) : descend ? this.maxRpm - 200 : this.upshiftRpm;
+    // 1.0.0 — In piena curva col gas il cambio automatico tiene la marcia un
+    // po' di più: una cambiata a metà curva toglie spinta di colpo e scompone
+    // l'auto (come un rilascio).
+    if (cmd > 0.3 && Math.abs(this.ay) > 5 && this.drift < 0.3) upRpm = Math.max(upRpm, this.maxRpm - 300);
+    let downRpm = climb ? this.downshiftRpm + 700 : descend && input.brake > 0.1 ? this.downshiftRpm + 900 : this.downshiftRpm;
+    // 1.0.0 — Frenata decisa: scala prima (da circa 3500 giri), così
+    // all'uscita della curva si è già nella marcia giusta per ripartire.
+    const hardBrakeShift = input.brake > 0.5 && kmh > 20;
+    if (hardBrakeShift) downRpm = Math.max(downRpm, this.downshiftRpm + 900);
     if (!this.assists.manual && this.gear > 0 && this.shiftTimer === 0) {
       if (this.rpmInGear(this.gear, kmh) > upRpm && this.gear < this.gearTopKmh.length) {
         this.shiftUp();
       } else if (this.gear > 1 && this.rpmInGear(this.gear, kmh) < downRpm && Math.abs(this.ay) < 4) {
-        // in curva il cambio automatico non scala (non scompone l'auto)
-        if (this.rpmInGear(this.gear - 1, kmh) < this.upshiftRpm - 600) this.shiftDown();
+        // in curva il cambio automatico non scala (non scompone l'auto);
+        // frenando non scala in una marcia che porterebbe il motore troppo su
+        if (this.rpmInGear(this.gear - 1, kmh) < this.upshiftRpm - (hardBrakeShift ? 1200 : 600)) this.shiftDown();
       } else if (this.gear > 1 && cmd > 0.95 && this.rpmInGear(this.gear, kmh) < 3200 && this.rpmInGear(this.gear - 1, kmh) < this.upshiftRpm - 300) {
         this.shiftDown(); // kick-down: gas a fondo, una marcia in meno
       }
@@ -433,7 +510,7 @@ class CarPhysics {
     // Anche gli stati "secondari" (imbardata, sterzo, cassa, moto) non
     // devono mai portarsi dietro un NaN: tornano a riposo.
     if (!Number.isFinite(this.theta)) this.theta = this.safe && Number.isFinite(this.safe.theta) ? this.safe.theta : 0;
-    for (const k of ["r", "steer", "lean", "roll", "rollRate", "heave", "heaveVel", "ax", "ay", "tireLatAcc", "wheelie", "wheelieRate", "drift", "wheelSpin", "throttleEff", "pitch", "bodyRoll", "loadSlope", "hillHold", "launchTimer", "surfaceWet", "roughness"]) {
+    for (const k of ["r", "steer", "lean", "roll", "rollRate", "heave", "heaveVel", "ax", "ay", "tireLatAcc", "wheelie", "wheelieRate", "drift", "wheelSpin", "throttleEff", "pitch", "bodyRoll", "loadSlope", "hillHold", "launchTimer", "surfaceWet", "roughness", "steerIn", "steerRawPrev"]) {
       if (!Number.isFinite(this[k])) this[k] = 0;
     }
     for (const k of ["tireWear", "brakeWear"]) {
@@ -453,7 +530,15 @@ class CarPhysics {
       this.stepWreck(dt);
       return;
     }
+    // 1.0.0 — sterzo da tastiera con la rampa (vedi shapeSteer). L'intenzione
+    // del pilota (tasto premuto o no) resta quella vera: serve a capire
+    // derapate e controsterzo.
+    const steerRaw = Number.isFinite(input.steer) ? clamp(input.steer, -1, 1) : 0;
+    const steerShaped = this.shapeSteer(dt, steerRaw, input);
+    if (steerShaped !== input.steer) input = { throttle: input.throttle, brake: input.brake, steer: steerShaped, handbrake: input.handbrake };
     if (this.roll > 0) input = { throttle: input.throttle * 0.3, brake: input.brake, steer: input.steer * 0.3, handbrake: input.handbrake };
+    const steerIntent = this.roll > 0 ? steerRaw * 0.3 : steerRaw;
+    this.steerIntent = steerIntent;
 
     // --- Sterzo: avvicina gradualmente l'angolo al target ---
     // Ruote storte o forate davanti tirano da un lato; sterzata ridotta.
@@ -475,7 +560,10 @@ class CarPhysics {
     const spdAbs = Math.abs(this.u);
     const centering = Math.abs(input.steer) < 0.05 ? 1.1 + 0.8 * Math.min(1, spdAbs / 12) : 1;
     const parking = 1 + 0.6 * clamp(1 - spdAbs / 4, 0, 1);
-    const maxStep = ((this.steerSpeed * centering * parking * (this.gear === 0 ? 0.7 : 1)) / Math.sqrt(this.yawInertia)) * dt;
+    // 1.0.0: in retro il volante è più lento solo quando si va svelti; in
+    // manovra (sotto i 5 km/h circa) gira pronto come in avanti.
+    const reverseK = this.gear === 0 ? 1 - 0.3 * clamp((spdAbs - 1.5) / 3, 0, 1) : 1;
+    const maxStep = ((this.steerSpeed * centering * parking * reverseK) / Math.sqrt(this.yawInertia)) * dt;
     this.steer += Math.max(-maxStep, Math.min(maxStep, steerDiff));
 
     this.handbrake = !!input.handbrake;
@@ -523,7 +611,13 @@ class CarPhysics {
     let tt = this.tireTemp;
     if (tt < 1) tt += (absU > 3 ? 0.013 : -0.004) * dt;
     else tt -= 0.02 * (1 + absU / 40) * dt;
-    tt += slideHeat * dt;
+    // 1.0.0 — Sul bagnato l'acqua raffredda le gomme: strisciando si
+    // scaldano meno (niente gomme cotte nelle derapate sotto la pioggia) e,
+    // oltre la temperatura giusta, tornano giù più svelte. Sotto la
+    // temperatura giusta non cambia niente (non si perde aderenza).
+    const wetCool = clamp(this.surfaceWet, 0, 1);
+    tt += slideHeat * (1 - 0.35 * wetCool) * dt;
+    if (tt > 1) tt -= 0.02 * wetCool * dt;
     this.tireTemp = clamp(tt, 0.6, 1.3);
     const tempGrip = this.tireTemp <= 1 ? 0.9 + 0.1 * this.tireTemp : 1 - 0.25 * (this.tireTemp - 1);
     // 0.8.0 — Usura delle gomme: strisciando (derapate, pattinamenti, ruote
@@ -584,20 +678,24 @@ class CarPhysics {
     // ancora di traverso (come una derapata "di potenza"); altrimenti le
     // gomme riprendono aderenza in mezzo secondo.
     const DRIFT_MIN_U = 7; // m/s
-    if (this.handbrake && absU > DRIFT_MIN_U) {
-      this.drift = Math.min(1, this.drift + (this.isBike ? 2 : 5) * dt);
+    // 1.0.0 — Inversione col freno a mano: in avanti (auto, non moto) la coda
+    // comincia a girare già da circa 10 km/h, piano, e del tutto dai 25 km/h:
+    // si gira in una stradina tirando il freno a mano con lo sterzo tutto.
+    const hbK = this.u > 0 && !this.isBike ? clamp((absU - 2.5) / (DRIFT_MIN_U - 2.5), 0, 1) : absU > DRIFT_MIN_U ? 1 : 0;
+    if (this.handbrake && hbK > 0) {
+      this.drift = Math.min(1, this.drift + (this.isBike ? 2 : 5) * hbK * dt);
     } else {
       const speed = Math.hypot(this.u, this.v);
-      const sustain = input.throttle > 0.4 && Math.abs(input.steer) > 0.2 && Math.abs(slip) > 0.12 && speed > 5;
+      const sustain = input.throttle > 0.4 && Math.abs(steerIntent) > 0.2 && Math.abs(slip) > 0.12 && speed > 5;
       // Sbandata recuperabile: controsterzando (volante verso dove scivola
       // l'auto) e senza troppo gas, le gomme riprendono presa più svelte.
-      const counter = Math.abs(input.steer) > 0.15 && Math.abs(slip) > 0.08 && Math.sign(input.steer) === Math.sign(slip) * Math.sign(this.u || 1);
+      const counter = Math.abs(steerIntent) > 0.15 && Math.abs(slip) > 0.08 && Math.sign(steerIntent) === Math.sign(slip) * Math.sign(this.u || 1);
       const recover = counter ? (input.throttle > 0.7 ? 1.3 : 1.8) : 1;
       this.drift = Math.max(0, this.drift - (sustain ? 0.3 : 2.2) * recover * dt);
     }
     // Trazione posteriore: ruote che pattinano sterzando fanno uscire la coda.
     // Con l'autobloccante chiuso spingono entrambe e la coda esce di più.
-    if (this.wheelSpin > 0.2 && Math.abs(input.steer) > 0.2 && absU > 5 && this.drivetrain !== "awd") {
+    if (this.wheelSpin > 0.2 && Math.abs(steerIntent) > 0.2 && absU > 5 && this.drivetrain !== "awd") {
       this.drift = Math.min(1, this.drift + this.wheelSpin * (1.5 + 3 * this.setup.lsd) * dt);
     }
     const d = this.drift;
@@ -624,7 +722,8 @@ class CarPhysics {
       rTarget += Math.sign(kinematicR) * 0.18 * (this.liftOffTimer / 0.4) * clamp((this.gripUse - 0.5) * 2, 0, 1);
     }
     // Colpo di freno a mano: la coda esce verso l'esterno della curva
-    if (this.handbrake && d > 0) rTarget += Math.sign(this.steer) * d * 0.6 * Math.min(1, absU / 15);
+    // (1.0.0: in retromarcia la coda va dal lato giusto, coerente con lo sterzo)
+    if (this.handbrake && d > 0) rTarget += Math.sign(this.steer) * Math.sign(u || 1) * d * 0.6 * Math.min(1, absU / 15);
     // Oltre ~26° di traverso la scivolata tende a richiudersi: si derapa,
     // non ci si gira su se stessi (il controsterzo resta comunque decisivo).
     const over = Math.abs(slip) - 0.45;
@@ -787,7 +886,11 @@ class CarPhysics {
     if (lift > 0 && this.engineOn && this.clutch > 0.5) {
       const rpmN = clamp((this.rpm - this.idleRpm) / (this.maxRpm - this.idleRpm), 0, 1);
       const lowSpeed = clamp(Math.abs(this.u) / 2.5, 0, 1);
-      brakeForce += this.engineBraking * this.gearForceFactor(Math.max(1, this.gear)) * (0.35 + 0.9 * rpmN) * lift * lowSpeed;
+      // 1.0.0: su ghiaccio, neve e fango il freno motore è più dolce (fino a
+      // metà): tutto sulle ruote motrici, alzare il piede non deve far
+      // scodare come una frenata col freno a mano.
+      const slipperyK = clamp((grip - 0.3) / 0.4, 0, 1) * 0.5 + 0.5;
+      brakeForce += this.engineBraking * this.gearForceFactor(Math.max(1, this.gear)) * (0.35 + 0.9 * rpmN) * lift * lowSpeed * slipperyK;
     }
     // In derapata la curva "costa" meno: è la scivolata a fare il lavoro
     const latAccel = Math.min(Math.abs(this.u * this.r), this.tireMu * G * grip * this.corneringGrip);
@@ -1032,7 +1135,17 @@ class CarPhysics {
       }
     }
 
-    const tooMuch = Math.abs(slip) > 0.32 && speed > 5;
+    // 1.0.0 — Quando si cade di traverso:
+    // - da piano (sotto i 36 km/h) la soglia sale: a passo d'uomo l'angolo di
+    //   deriva è grande per poco (atan di v su u piccola) e la moto non cade
+    //   per una manovra stretta;
+    // - una scivolata della ruota dietro si può salvare: controsterzando (sterzo
+    //   verso dove scivola) e senza gas a fondo la soglia sale di 5° circa.
+    const lowSpeedK = clamp((10 - speed) / 5, 0, 1);
+    const steerCmd = Number.isFinite(this.steerIntent) ? this.steerIntent : Number.isFinite(input.steer) ? input.steer : 0;
+    const saving = Math.abs(steerCmd) > 0.1 && Math.sign(steerCmd) === Math.sign(slip) * Math.sign(this.u || 1) && (input.throttle || 0) < 0.8;
+    const fallSlip = 0.32 + 0.3 * lowSpeedK + (saving ? 0.09 : 0);
+    const tooMuch = Math.abs(slip) > fallSlip && speed > 5;
     // 0.8.0: senza ABS sulla moto si blocca prima la ruota dietro (il grosso
     // della frenata è davanti): la coda scoda un poco ma si resta in piedi;
     // si cade solo bloccando in piega o sterzando forte.
@@ -1068,6 +1181,7 @@ class CarPhysics {
     this.throttleEff = 0;
     this.pitch = 0;
     this.bodyRoll = 0;
+    this.steerIn = 0;
   }
 
   // Ripara tutto (respawn, officina): anche gomme e pastiglie nuove.
@@ -1221,6 +1335,17 @@ class CarPhysics {
       if (otherMass !== Infinity) keep = 1 - (1 - keep) * (otherMass / (this.mass + otherMass));
       worldVx += vt * tx * (keep - 1);
       worldVy += vt * ty * (keep - 1);
+      // 1.0.0 — Strisciando contro un altro veicolo l'attrito tra le lamiere
+      // trascina anche lui (quantità di moto conservata anche lungo il
+      // fianco): una sportellata lo sposta e lo fa girare, non solo l'urto
+      // di petto.
+      if (otherMass !== Infinity) {
+        const jt = (vt * (keep - 1) * this.mass) / otherMass;
+        if (Number.isFinite(jt)) {
+          result.dv[0] -= tx * jt;
+          result.dv[1] -= ty * jt;
+        }
+      }
 
       // Una siepe o un'auto leggera fanno meno male di un muro
       const felt = material === "siepe" ? -vn * 0.3 : otherMass !== Infinity ? -vn * Math.min(1, (2 * otherMass) / (this.mass + otherMass)) : -vn;
@@ -1229,6 +1354,23 @@ class CarPhysics {
       this.scrapeAge = 0;
       // Urto frontale: l'auto si gira un poco seguendo il muro
       this.r *= 0.4 + 0.5 * (1 - frontal);
+      // 1.0.0 — Un urto vero di petto chiude la derapata e il sovrasterzo da
+      // rilascio: dopo il muro le gomme riprendono presa invece di continuare
+      // a scivolare di traverso.
+      if (felt > 5) {
+        this.drift *= 1 - clamp((frontal * (felt - 5)) / 8, 0, 1);
+        if (frontal > 0.5) this.liftOffTimer = 0;
+      }
+      // 1.0.0 — Di striscio contro un muro (meno di ~30° e andando avanti)
+      // il muso si allinea un poco al muro: si scivola via lungo il muro
+      // invece di tornarci contro a ogni passo.
+      if (otherMass === Infinity && material !== "siepe" && !this.isBike && frontal < 0.5 && this.u > 4) {
+        const tdir = vt >= 0 ? 1 : -1;
+        const thetaT = Math.atan2(tx * tdir, ty * tdir);
+        let err = thetaT - this.theta;
+        err = Math.atan2(Math.sin(err), Math.cos(err));
+        if (Math.abs(err) < 0.6) this.r += clamp(err * 3, -0.5, 0.5) * (1 - 2 * frontal);
+      }
       // Urto di lato forte: un lato si solleva
       const right = [Math.cos(this.theta), -Math.sin(this.theta)];
       const sideN = nx * right[0] + ny * right[1]; // + = spinto verso destra
@@ -1260,8 +1402,15 @@ class CarPhysics {
     const ly = y - this.y;
     const [dvx, dvy] = this.lastDv;
     const cross = lx * dvy - ly * dvx; // + = antiorario nel mondo
-    const k = this.halfLength * this.halfLength * 0.9 + 0.5;
-    this.r = Math.max(-3, Math.min(3, this.r - (cross / k) * 0.6));
+    // 1.0.0 — La rotazione dipende dall'inerzia vera del mezzo: rettangolo
+    // pieno, I = m·(L² + W²)/12, quindi Δr = 3·(r × Δv)/(hl² + hw²), smorzata
+    // per il gioco (×0,25) e divisa per la pigrizia del mezzo. Un furgone
+    // lungo gira meno di prima, la sportiva un filo di più; la moto, corta,
+    // di più (ma un urto vero la fa comunque cadere).
+    const hl = this.halfLength;
+    const hw = this.halfWidth;
+    const k = (3 * 0.25) / ((hl * hl + hw * hw) * Math.sqrt(Math.max(0.3, this.yawInertia || 1)));
+    if (Number.isFinite(cross) && Number.isFinite(k)) this.r = Math.max(-3, Math.min(3, this.r - cross * k));
     this.lastDv = [0, 0];
   }
 

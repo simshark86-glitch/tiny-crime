@@ -1,0 +1,74 @@
+/* --- A piedi: fiato, attività, suggerimento e pannello (piedi.js) ------- */
+#piedi {
+  display: none;
+  position: absolute;
+  left: 16px;
+  top: 200px;
+  z-index: 7;
+  width: min(300px, calc(100vw - 32px));
+  pointer-events: none;
+  font: 500 13px/1.35 -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  color: #fff;
+}
+#piedi.on { display: block; }
+/* con una missione in corso il suo riquadro sta lì: si scende sotto */
+#mission:not([hidden]) ~ #piedi { top: 330px; }
+body.map-mode #piedi,
+body.menu-open #piedi { display: none; }
+
+#piedi .pd-hud,
+#piedi .pd-hint,
+#piedi .pd-panel {
+  background: rgba(15, 17, 21, 0.72);
+  border-radius: 10px;
+  padding: 7px 10px;
+  margin-bottom: 6px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25);
+}
+#piedi .pd-row { display: flex; align-items: center; gap: 8px; }
+#piedi .pd-row + .pd-row { margin-top: 3px; }
+#piedi .pd-lbl { opacity: 0.8; width: 38px; }
+#piedi .pd-bar {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.18);
+  overflow: hidden;
+}
+#piedi .pd-bar i {
+  display: block;
+  height: 100%;
+  background: #7fd18b;
+  transition: width 0.2s linear;
+}
+#piedi .pd-bar.low i { background: #e0a040; }
+#piedi .pd-bar.boost i { background: #ffd23f; }
+#piedi .pd-small { opacity: 0.75; font-size: 12px; }
+#piedi .pd-job { color: #ffd23f; font-weight: 600; }
+
+#piedi .pd-hint { display: none; font-weight: 600; }
+#piedi .pd-hint.on { display: block; }
+
+#piedi .pd-panel { display: none; }
+#piedi .pd-panel.on { display: block; }
+#piedi .pd-title { font-weight: 700; font-size: 14px; margin-bottom: 4px; }
+#piedi .pd-line { opacity: 0.9; margin: 2px 0; }
+#piedi .pd-opt { margin: 3px 0; }
+#piedi .pd-opt b {
+  display: inline-block;
+  min-width: 18px;
+  margin-right: 6px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.16);
+  text-align: center;
+}
+#piedi .pd-opt.off { opacity: 0.45; }
+#piedi .pd-foot { margin-top: 5px; opacity: 0.6; font-size: 11px; }
+
+@media (max-height: 560px) {
+  #piedi { top: 120px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #piedi .pd-bar i { transition: none; }
+}

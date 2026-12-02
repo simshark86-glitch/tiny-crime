@@ -30,6 +30,13 @@
 //   fermate, rastrelliere davanti a negozi e scuole, tavolini in fila
 //   davanti ai bar, fioriere, panchine e dissuasori nelle zone pedonali.
 //   Modelli uguali nello stesso posto; urti sulla forma vera degli oggetti.
+// 1.0: foglie secche sui marciapiedi in autunno (secondo il mese e
+//   l'emisfero, più vicino ai parchi), cumuli di neve spalata sul bordo del
+//   marciapiede quando c'è neve a terra (crescono e si sciolgono con lei),
+//   lampioni a luce bianca (LED) o gialla (sodio) secondo il quartiere;
+//   meno lavoro per fotogramma (accensione dei lampioni ricalcolata ogni
+//   mezzo secondo, stato delle pozzanghere una volta per fotogramma).
+//   Foglie e cumuli passano dallo stesso controllo spotFree di tutto il resto.
 // ============================================================================
 
 (function () {
@@ -324,12 +331,16 @@
     }
     // Verdetti già calcolati (per chiave): stesso posto, stessa risposta.
     // Quando arrivano strade nuove si rifanno solo quelli positivi.
+    // Centro dell'arredo: l'auto, oppure chi cammina (info.focus da game.js),
+    // così a piedi lontano dall'auto panchine e rastrelliere ci sono lo stesso.
+    // Gli urti restano sull'auto.
+    let fc = { x: car.x, y: car.y };
     const verdicts = new Map();
     let scansDone = 0;
     function inSight(x, y) {
       if (scansDone < 2) return false; // all'inizio della partita lo schermo è ancora al buio
-      const dx = x - car.x;
-      const dy = y - car.y;
+      const dx = x - fc.x;
+      const dy = y - fc.y;
       if (Math.abs(dx) > 70 || Math.abs(dy) > 70) return false;
       const d = Math.hypot(dx, dy);
       if (d > 70) return false;
@@ -451,6 +462,7 @@
       lampione: [0.12, 0.12], cartello: [0.35, 0.35], paletto: [0.1, 0.1], panchina: [0.95, 0.35], cestino: [0.25, 0.25], fioriera: [0.6, 0.6],
       idrante: [0.2, 0.2], parchimetro: [0.18, 0.15], rastrelliera: [1.2, 0.5], pensilina: [2.0, 0.8], campane: [2.1, 0.7], edicola: [1.5, 1.1],
       bidone: [0.35, 0.4], cassonetto: [0.9, 0.55], cono: [0.2, 0.2], tavolino: [1.2, 1.2],
+      foglie: [1.1, 0.5], cumulo: [1.0, 0.45],
     };
     const PARTS = {
       panchina: [[-0.6, 0, 0.3], [0, 0, 0.3], [0.6, 0, 0.3]],
@@ -499,7 +511,7 @@
     function roadNear(r) {
       const b = r.bbox;
       if (!b) return true;
-      return !(b.maxX < car.x - NEAR || b.minX > car.x + NEAR || b.maxY < car.y - NEAR || b.minY > car.y + NEAR);
+      return !(b.maxX < fc.x - NEAR || b.minX > fc.x + NEAR || b.maxY < fc.y - NEAR || b.minY > fc.y + NEAR);
     }
 
     // Arredo di un posto d'arredo (punti dispari lungo la strada).
@@ -558,8 +570,95 @@
       }
     }
 
+    // 1.0: luce dei lampioni per quartiere (celle da 250 m): in città
+    // convivono lampade nuove a LED, bianche, e vecchie al sodio, gialle.
+    function ledAt(x, y, cls) {
+      return hash(Math.floor(x / 250), Math.floor(y / 250), 33 + (cls === "pedestrian" ? 1 : 0)) < 0.4;
+    }
+    function applyLed(o) {
+      const lamp = o.mesh && o.mesh.lamp;
+      if (!o.led || !lamp) return;
+      if (lamp.emissive && lamp.emissive.setHex) lamp.emissive.setHex(0xdfe9ff);
+      if (lamp.color && lamp.color.setHex) lamp.color.setHex(0xf4f8ff);
+    }
+
+    // 1.0: foglie secche e cumuli di neve. Modelli piatti o bassi, senza
+    // urti (ci si passa sopra), materiali condivisi. Senza THREE (prove in
+    // node) l'oggetto c'è ma senza modello.
+    const decorRes = {};
+    function decorMesh(kind) {
+      if (typeof THREE === "undefined") return null;
+      try {
+        return decorMeshRaw(kind);
+      } catch (e) {
+        return null; // THREE incompleto: l'oggetto resta senza modello
+      }
+    }
+    function decorMeshRaw(kind) {
+      const [hx, hz] = SIZE[kind];
+      if (kind === "foglie") {
+        if (!decorRes.leafMat) {
+          const c = document.createElement("canvas");
+          c.width = 128;
+          c.height = 64;
+          const g = c.getContext("2d");
+          const COLS = ["#a0521d", "#c8742a", "#d9a032", "#8a3b1a", "#b5651d", "#6e4a22", "#c9a640"];
+          for (let i = 0; i < 70; i++) {
+            // più fitte al centro, rade verso i bordi
+            const x = 64 + (Math.random() + Math.random() - 1) * 60;
+            const y = 32 + (Math.random() + Math.random() - 1) * 28;
+            g.fillStyle = COLS[Math.floor(Math.random() * COLS.length)];
+            g.beginPath();
+            g.ellipse(x, y, 2 + Math.random() * 3, 1.2 + Math.random() * 1.8, Math.random() * Math.PI, 0, Math.PI * 2);
+            g.fill();
+          }
+          const tex = new THREE.CanvasTexture(c);
+          decorRes.leafMat = new THREE.MeshLambertMaterial({ map: tex, transparent: true, depthWrite: false });
+          decorRes.plane = new THREE.PlaneGeometry(1, 1);
+        }
+        const m = new THREE.Mesh(decorRes.plane, decorRes.leafMat);
+        m.rotation.x = -Math.PI / 2;
+        m.scale.set(hx * 2, hz * 2, 1);
+        m.position.y = 0.03;
+        const root = new THREE.Group();
+        root.add(m);
+        return { root, inner: m };
+      }
+      if (!decorRes.snowMat) {
+        decorRes.snowMat = new THREE.MeshLambertMaterial({ color: 0xf0f4f8 });
+        decorRes.dome = new THREE.SphereGeometry(1, 12, 6, 0, Math.PI * 2, 0, Math.PI / 2);
+      }
+      const m = new THREE.Mesh(decorRes.dome, decorRes.snowMat);
+      m.scale.set(hx, 0.35, hz);
+      const root = new THREE.Group();
+      root.add(m);
+      return { root, inner: m };
+    }
+    // Foglie e cumuli lungo una strada delle auto (punti pari, a filo del
+    // marciapiede). Non occupano posto agli altri oggetti, ma non si mettono
+    // sopra quelli che ci sono già.
+    function seasonalSlot(r, x, y, dx, dy, gx, gy, hw, walk, leaves, snow) {
+      const base = hw + walk;
+      const side = hash(gx, gy, 39) < 0.5 ? 1 : -1;
+      const fh = Math.atan2(-dy * side, dx * side);
+      const tryPut = (kind, k) => {
+        const cands = [0, 3, -3].map((along) => curbCand(x, y, dx, dy, side, depthFor(base, kind, 0.05), along, fh, kind));
+        if (!items.has(k) && !cands.some((c) => roomFor(c.x, c.y, Math.max(c.hx, c.hz), 0.2, k))) return;
+        offer(k, cands, (p) => ({ type: "decor", kind, x: p.x, y: p.y, heading: p.h, mesh: decorMesh(kind) }), { noRoom: true });
+      };
+      if (leaves) {
+        const z = zoneAt(x, y);
+        if (z !== "centro" && hash(gx, gy, 37) < (z === "parco" ? 0.55 : 0.22)) tryPut("foglie", `l${gx},${gy}`);
+      }
+      if (snow && hash(gx, gy, 38) < 0.3) tryPut("cumulo", `n${gx},${gy}`);
+    }
+
     function scan() {
       const roads = world.data.roads;
+      // 1.0: stagione (mese e emisfero, da world.js) e neve a terra
+      const se = world.season;
+      const leafSeason = !!se && !se.tropical && (se.month === 9 || se.month === 10 || (se.month === 11 && se.day <= 15));
+      const snowNow = (typeof world.snowCover === "number" ? world.snowCover : 0) > 0.25 || world.weather === "neve";
       if (roads !== junctionRoads) {
         junctionRoads = roads;
         buildJunctions(roads);
@@ -601,7 +700,7 @@
           if (len > 140 && ["primary", "secondary", "tertiary", "trunk"].includes(r.cls) && hash(Math.round(ax), Math.round(ay), 9) < 0.35) {
             const zk = `z${Math.round(ax)},${Math.round(ay)},${Math.round(bx)},${Math.round(by)}`;
             const mid = [(ax + bx) / 2, (ay + by) / 2];
-            if (Math.hypot(mid[0] - car.x, mid[1] - car.y) < NEAR + len / 2 && !zones.has(zk)) {
+            if (Math.hypot(mid[0] - fc.x, mid[1] - fc.y) < NEAR + len / 2 && !zones.has(zk)) {
               const s0 = [ax + dx * 20, ay + dy * 20];
               const s1 = [bx - dx * 20, by - dy * 20];
               const a = M.zoneLine(hw * 2);
@@ -614,7 +713,7 @@
           for (let s = carry; s < len; s += STEP, n++) {
             const x = ax + dx * s;
             const y = ay + dy * s;
-            if (Math.abs(x - car.x) > NEAR || Math.abs(y - car.y) > NEAR) continue;
+            if (Math.abs(x - fc.x) > NEAR || Math.abs(y - fc.y) > NEAR) continue;
             const gx = Math.round(x / STEP);
             const gy = Math.round(y / STEP);
             const heading = Math.atan2(dx, dy);
@@ -630,11 +729,15 @@
               offer(`p${gx},${gy}`, [{ x: x + nx * d, y: y + ny * d, h: lh, hx: 0.12, hz: 0.12 }, { x: x + nx * d + dx * 3, y: y + ny * d + dy * 3, h: lh, hx: 0.12, hz: 0.12 }], (p) => {
                 const o = { type: "palo", kind, x: p.x, y: p.y, heading: p.h, radius: 0.15, fallen: false, fallAngle: 0, fallDir: 0, mesh: M.pole(kind) };
                 o.solid = true;
+                o.led = ledAt(p.x, p.y, r.cls);
+                applyLed(o);
                 return o;
               }, { gap: 0.6 });
             }
             // posto d'arredo (punti dispari): niente sulle strade veloci e sui ponti
             if (n % 2 === 1 && !fast && !bridge) furnitureSlot(r, x, y, dx, dy, gx, gy, hw, walk);
+            // foglie in autunno e neve spalata (punti pari)
+            else if (n % 2 === 0 && !fast && !bridge && (leafSeason || snowNow) && r.cls !== "service") seasonalSlot(r, x, y, dx, dy, gx, gy, hw, walk, leafSeason, snowNow);
             // tombini in mezzo alla carreggiata (piatti: ci si passa sopra)
             const h3 = hash(gx, gy, 4);
             if (h3 < 0.12 && r.cls !== "motorway") {
@@ -676,7 +779,7 @@
         if (!fast || r.cls === "motorway_link" || r.cls === "trunk_link") {
           for (const fromStart of [true, false]) {
             const e = fromStart ? pts[0] : pts[pts.length - 1];
-            if (Math.abs(e[0] - car.x) > NEAR || Math.abs(e[1] - car.y) > NEAR) continue;
+            if (Math.abs(e[0] - fc.x) > NEAR || Math.abs(e[1] - fc.y) > NEAR) continue;
             if (hash(Math.round(e[0]), Math.round(e[1]), fromStart ? 15 : 16) > 0.55 || !realJunction(e[0], e[1])) continue;
             const cands = [];
             for (const d of [hw + 7, hw + 10, hw + 13]) {
@@ -700,7 +803,7 @@
       // (niente dossi sulle strisce: tolti nella 0.7.3)
       // paletti ai lati delle strisce, fuori dalla carreggiata
       for (const [cx, cy] of world.data.crossings || []) {
-        if (Math.abs(cx - car.x) > NEAR || Math.abs(cy - car.y) > NEAR) continue;
+        if (Math.abs(cx - fc.x) > NEAR || Math.abs(cy - fc.y) > NEAR) continue;
         const road = world.nearestRoad(cx, cy, 8, (rr) => DRIVABLE.has(rr.cls));
         if (!road) continue;
         const dir = roadDirAt(road, cx, cy);
@@ -716,7 +819,7 @@
       }
       // ringhiere vicino ai semafori, sul filo del marciapiede e parallele
       for (const [sx2, sy2] of world.data.signals || []) {
-        if (Math.abs(sx2 - car.x) > NEAR || Math.abs(sy2 - car.y) > NEAR) continue;
+        if (Math.abs(sx2 - fc.x) > NEAR || Math.abs(sy2 - fc.y) > NEAR) continue;
         if (hash(Math.round(sx2), Math.round(sy2), 22) > 0.5) continue;
         const road = world.nearestRoad(sx2, sy2, 10, (rr) => DRIVABLE.has(rr.cls));
         if (!road) continue;
@@ -730,7 +833,7 @@
       // tavolini all'aperto davanti a bar, caffè e ristoranti: in fila lungo
       // il marciapiede, ombrelloni compresi fuori dalla carreggiata
       for (const p of world.data.pois || []) {
-        if (Math.abs(p.x - car.x) > NEAR || Math.abs(p.y - car.y) > NEAR) continue;
+        if (Math.abs(p.x - fc.x) > NEAR || Math.abs(p.y - fc.y) > NEAR) continue;
         if (p.cls === "food_and_drink") {
           if (hash(Math.round(p.x), Math.round(p.y), 23) > 0.55) continue;
           const f = frontOf(p, 40);
@@ -757,7 +860,7 @@
       // distributori e ospedali veri, se nei dati della mappa ci sono
       for (const p of world.data.pois || []) {
         if (p.maki !== "fuel" && p.maki !== "hospital") continue;
-        if (Math.hypot(p.x - car.x, p.y - car.y) > NEAR) continue;
+        if (Math.hypot(p.x - fc.x, p.y - fc.y) > NEAR) continue;
         const k = `r${Math.round(p.x)},${Math.round(p.y)}`;
         const kind = p.maki === "fuel" ? "benzina" : "ospedale";
         const road = world.nearestRoad(p.x, p.y, 60, (rr) => DRIVABLE.has(rr.cls));
@@ -772,12 +875,12 @@
       // via quelli lontani (ricordando quelli spostati)
       for (const [k, o] of items) {
         if (seen.has(k)) continue;
-        if (Math.hypot(o.x - car.x, o.y - car.y) < FAR) continue;
+        if (Math.hypot(o.x - fc.x, o.y - fc.y) < FAR) continue;
         remove(k);
       }
       for (const [k, z] of zones) {
         if (seen.has(k)) continue;
-        if (Math.hypot(z.start[0] - car.x, z.start[1] - car.y) < FAR + z.length && zoneRun?.zone !== z) continue;
+        if (Math.hypot(z.start[0] - fc.x, z.start[1] - fc.y) < FAR + z.length && zoneRun?.zone !== z) continue;
         for (const m of z.meshes) scene.remove(m.root);
         zones.delete(k);
       }
@@ -828,7 +931,7 @@
         for (let s = carry; s < len; s += STEP, n++) {
           const x = ax + dx * s;
           const y = ay + dy * s;
-          if (Math.abs(x - car.x) > NEAR || Math.abs(y - car.y) > NEAR) continue;
+          if (Math.abs(x - fc.x) > NEAR || Math.abs(y - fc.y) > NEAR) continue;
           const gx = Math.round(x / STEP);
           const gy = Math.round(y / STEP);
           if (nearJunction(x, y, 8)) continue;
@@ -842,6 +945,8 @@
               // braccio verso il passaggio di mezzo
               const o = { type: "palo", kind: "lampione", x: p.x, y: p.y, heading: fh, radius: 0.15, fallen: false, fallAngle: 0, fallDir: 0, mesh: M.pole("lampione") };
               o.solid = true;
+              o.led = ledAt(p.x, p.y, "pedestrian");
+              applyLed(o);
               return o;
             }, { gap: 0.6 });
           } else if (h < 0.4) {
@@ -860,7 +965,7 @@
       // ai fianchi del passaggio
       for (const fromStart of [true, false]) {
         const e = fromStart ? pts[0] : pts[pts.length - 1];
-        if (Math.abs(e[0] - car.x) > NEAR || Math.abs(e[1] - car.y) > NEAR) continue;
+        if (Math.abs(e[0] - fc.x) > NEAR || Math.abs(e[1] - fc.y) > NEAR) continue;
         if (!inCarriageway(e[0], e[1], 1.5, true)) continue;
         for (const side of [-1, 1]) {
           for (let j = 0; j < 2; j++) {
@@ -1271,6 +1376,7 @@
       lampAge += dt;
       if (lampAge < 0.5) return;
       lampAge = 0;
+      lampTick = true;
       let el = typeof world.sunElevation === "number" ? world.sunElevation : undefined;
       if (el === undefined && typeof world.sun === "function") {
         try {
@@ -1286,10 +1392,11 @@
       // nella nebbia fitta e coi temporali si accendono prima
       if (world.weather === "nebbia" || world.weather === "pioggia" || world.weather === "neve") lampDusk = Math.min(1, lampDusk * 1.5 + (world.preset === "day" ? 0 : 0.2));
     }
+    let lampTick = true; // lampDusk ricalcolato: si rifà lo stato dei lampioni
     function lampGlow(o, which) {
       let gl = o[which];
       if (!gl) {
-        gl = window.Meshes.wallGlow(0xffcf75);
+        gl = window.Meshes.wallGlow(o.led ? 0xe6eeff : 0xffcf75);
         gl.root.rotation.x = -Math.PI / 2;
         scene.add(gl.root);
         o[which] = gl;
@@ -1300,6 +1407,13 @@
       updateLampDusk(dt || 0);
       const wetK = Math.min(1, wetness);
       const fogK = world.weather === "nebbia" ? 1 : 0;
+      // 1.0: valori uguali per tutti, calcolati una volta per fotogramma
+      const tick = lampTick;
+      lampTick = false;
+      const night = world.night;
+      const pSc = puddleScale();
+      const pFrozen = puddleFrozen();
+      const snowNow = typeof world.snowCover === "number" ? world.snowCover : 0;
       for (const o of items.values()) {
         if (!o.mesh) continue;
         const root = o.mesh.root;
@@ -1318,7 +1432,8 @@
         if (o.type === "palo" && o.mesh.tilt) {
           root.rotation.set(0, o.fallen ? o.fallDir : o.heading, 0);
           o.mesh.tilt.rotation.x = o.fallen ? o.fallAngle : 0;
-          const lit = !!o.mesh.lamp && lampOn(o);
+          if (tick || o.litNow === undefined) o.litNow = !!o.mesh.lamp && lampOn(o);
+          const lit = o.litNow && !o.fallen;
           if (o.mesh.lamp) o.mesh.lamp.emissiveIntensity = lit ? 2.2 : 0.2;
           if (o.mesh.lamp) {
             // macchia di luce sotto la lampada (1 m avanti rispetto al palo;
@@ -1342,16 +1457,25 @@
           root.visible = wetness > 0.15;
           o.mesh.mat.opacity = Math.min(0.75, wetness);
           // si allarga mentre piove e si restringe asciugando
-          const sc = puddleScale();
+          const sc = pSc;
           root.scale.set(sc, 1, sc);
           // gelata: chiara e opaca, niente riflessi
-          const frozen = puddleFrozen();
+          const frozen = pFrozen;
           if (o.frozen !== frozen && o.mesh.mat.color) {
             o.frozen = frozen;
             o.mesh.mat.color.setHex(frozen ? 0xbfd0dc : 0x23272e);
             o.mesh.mat.shininess = frozen ? 40 : 200;
           }
-          o.mesh.mat.emissive && o.mesh.mat.emissive.setHex(world.night && !frozen ? 0x2a2418 : 0x000000);
+          o.mesh.mat.emissive && o.mesh.mat.emissive.setHex(night && !frozen ? 0x2a2418 : 0x000000);
+        }
+        if (o.type === "decor") {
+          // foglie coperte dalla neve; cumuli che crescono e si sciolgono
+          if (o.kind === "foglie") root.visible = snowNow < 0.3;
+          else {
+            const k = Math.max(0, Math.min(1, (snowNow - 0.1) / 0.6));
+            root.visible = k > 0.02;
+            if (o.mesh.inner) o.mesh.inner.scale.y = 0.35 * k;
+          }
         }
       }
       for (const z of zones.values()) {
@@ -1406,7 +1530,7 @@
       for (const o of items.values()) {
         if (!o.waterT || o.waterT <= 0) continue;
         o.waterT -= dt;
-        if (Math.abs(o.x - car.x) > NEAR || Math.abs(o.y - car.y) > NEAR) continue;
+        if (Math.abs(o.x - fc.x) > NEAR || Math.abs(o.y - fc.y) > NEAR) continue;
         const n = Math.random() < 0.6 ? 2 : 1;
         for (let i = 0; i < n; i++) fx.spray(o.x, o.y, 30 * Math.max(0.2, Math.min(1, o.waterT / 6)), 0, 0);
       }
@@ -1417,6 +1541,7 @@
     let scanRoads = null;
     return {
       update(dt, info) {
+        fc = info && info.focus && isFinite(info.focus.x) && isFinite(info.focus.y) ? info.focus : { x: car.x, y: car.y };
         if (!ensureScene()) return;
         if (!(dt > 0) || !isFinite(dt)) dt = 0;
         clock += dt;
@@ -1429,13 +1554,13 @@
         // si rilegge solo se l'auto si è spostata di 10 m, se sono arrivati
         // dati nuovi o comunque ogni 4 s
         const roadsNow = world.data.roads;
-        const movedFar = !scanPos || Math.hypot(car.x - scanPos[0], car.y - scanPos[1]) > 10;
+        const movedFar = !scanPos || Math.hypot(fc.x - scanPos[0], fc.y - scanPos[1]) > 10;
         if (scanAge > 1 && roadsNow.length && (movedFar || roadsNow !== scanRoads || scanAge > 4)) {
           // dopo un salto lungo (cambio di posto, riavvio) lo schermo è
           // passato dal nero: gli oggetti vicini si mettono subito tutti
-          if (scanPos && Math.hypot(car.x - scanPos[0], car.y - scanPos[1]) > 150) scansDone = 0;
+          if (scanPos && Math.hypot(fc.x - scanPos[0], fc.y - scanPos[1]) > 150) scansDone = 0;
           scanAge = 0;
-          scanPos = [car.x, car.y];
+          scanPos = [fc.x, fc.y];
           scanRoads = roadsNow;
           scan();
           scansDone++;

@@ -18,6 +18,7 @@
     let age = 1;
     let range = RANGE_M;
     let pulse = 0;
+    let northUp = false; // opzione: nord sempre in alto invece di girare con l'auto
 
     // Scala: la lunghezza "tonda" più vicina a 40 px.
     function scaleBar(k) {
@@ -29,6 +30,9 @@
     }
 
     return {
+      setNorthUp(v) {
+        northUp = !!v;
+      },
       setVisible(v) {
         visible = v;
         document.body.classList.toggle("no-minimap", !v);
@@ -61,7 +65,7 @@
         g.fillStyle = night ? "#20242c" : "#eef0f2";
         g.fillRect(0, 0, SIZE, SIZE);
         // mondo → minimappa: centro sull'auto, avanti in su
-        const h = car.theta;
+        const h = northUp ? 0 : car.theta; // col nord in alto la mappa non gira
         const cos = Math.cos(h);
         const sin = Math.sin(h);
         const tx = (x, y) => {
@@ -194,7 +198,13 @@
           g.stroke();
           return;
         }
-        // auto al centro
+        // auto al centro (col nord in alto la freccia gira con l'auto)
+        g.save();
+        if (northUp) {
+          g.translate(c, c);
+          g.rotate(car.theta);
+          g.translate(-c, -c);
+        }
         g.fillStyle = "#c8161b";
         g.strokeStyle = "#fff";
         g.lineWidth = 2;
@@ -206,6 +216,7 @@
         g.closePath();
         g.fill();
         g.stroke();
+        g.restore();
 
         function stroke(pts) {
           g.beginPath();

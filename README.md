@@ -4,9 +4,10 @@ Gioco di guida nel browser: un'auto 3D sulle mappe vere di Mapbox, con fisica,
 collisioni con i palazzi, traffico, pedoni, polizia, missioni e navigatore GPS.
 Cinque mezzi (utilitaria, sportiva, furgone, fuoristrada 4x4, moto), danni,
 benzina, soldi e livelli del gioco, cartoline dei monumenti, si può scendere a
-piedi e prendere un'altra auto.
+piedi, con 100 cose da fare (panchine, bar, corse, consegne, caccia al tesoro,
+bus e tram, bici, sfide del giorno), e prendere un'altra auto.
 
-Versione 0.9.2.
+Versione 1.0.0.
 
 ## Cosa serve
 
@@ -60,7 +61,11 @@ Il gioco è su <http://localhost:8732>.
 | Q / E | frecce (insieme: quattro frecce) |
 | L | regolatore di velocità (freno o L per toglierlo) |
 | + / − | regolatore acceso: 5 km/h in più o in meno |
-| K | modalità foto (nasconde l'interfaccia) |
+| K | modalità foto (nasconde l'interfaccia e ferma il mondo) |
+| Trascina col mouse | gira la telecamera attorno all'auto (terza persona) |
+| Y (tenuto) | guarda indietro |
+| J | fari automatici / spenti |
+| I | motore acceso / spento (da fermi) |
 | H | clacson |
 | C | cambia visuale |
 | M | mappa, ricerca e percorso GPS |
@@ -71,7 +76,11 @@ Il gioco è su <http://localhost:8732>.
 | Invio | riprova la missione appena fallita |
 | B | riavvolge gli ultimi 5 secondi |
 | V | scendi a piedi / sali (anche su un'altra auto ferma) |
-| Maiuscole | a piedi: corri |
+| Maiuscole | a piedi: corri (finché c'è fiato) |
+| Spazio (a piedi) | salta, scavalca ostacoli bassi |
+| O (a piedi) | taccuino: attività, gesti, zaino, trasporti, sfide, le 100 cose |
+| F / U (a piedi) | interagisci con la cosa più vicina (panchina, negozio, bici, bus...) |
+| 1–9, 0 (a piedi) | scegli nel taccuino, chiudi |
 | T | telemetria |
 | F | abbandona la missione |
 

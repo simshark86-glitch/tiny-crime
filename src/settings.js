@@ -13,8 +13,8 @@
     assists: { manual: false, abs: true, traction: true, counterSteer: 0.3 },
     look: { modelId: "utilitaria", color: "#c8161b", plate: "TC 001 AB", finish: "lucida", rims: "3 razze", livery: { stripes: "nessuna", number: "", sticker: false } },
     setup: { springs: 0.5, arb: 0.5, height: 0.5, lsd: 0.5 },
-    hud: { speedo: "digitale", compass: true, minimap: true, newRoads: true, hints: true },
-    world: { timeMode: "reale", hour: 12, weather: "sereno", traffic: 0.5, pedestrians: 0.5, police: true, fuel: true },
+    hud: { speedo: "digitale", compass: true, minimap: true, newRoads: true, hints: true, minimapNorth: false, minimapSize: "normale", reduceMotion: false, screenFx: true, view: "terza" },
+    world: { timeMode: "reale", hour: 12, weather: "sereno", traffic: 0.5, pedestrians: 0.5, police: true, fuel: true, damage: "leggeri" },
     resume: true,
     // punto predefinito, usato solo se il browser non dà la posizione
     start: { name: "Duomo di Milano", lng: 9.19, lat: 45.4642, heading: 0, user: false },

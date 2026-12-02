@@ -37,6 +37,13 @@ function collideCarPolygon(car, poly) {
   let best = null;
   let bestDepth = 0;
   let bestPoint = null;
+  // 1.0.0 — punto d'urto: centro della zona di contatto (media dei punti
+  // dentro), non il primo angolo più profondo. Un muso che prende un muro
+  // di petto ha il contatto in mezzo e non gira a caso; una fiancata contro
+  // un'altra auto ha il contatto dove le lamiere si toccano davvero.
+  let sumX = 0;
+  let sumY = 0;
+  let sumW = 0;
   const vel = car.vel;
   const vLen = vel ? Math.hypot(vel[0], vel[1]) : 0;
   const useVel = vLen > 3 && Number.isFinite(vLen);
@@ -95,6 +102,12 @@ function collideCarPolygon(car, poly) {
       }
     }
     const depth = Math.sqrt(minD2);
+    if (push) {
+      const w = depth + 0.02; // i punti più dentro pesano di più
+      sumX += cx * w;
+      sumY += cy * w;
+      sumW += w;
+    }
     if (push && depth > bestDepth) {
       bestDepth = depth;
       best = push;
@@ -130,6 +143,9 @@ function collideCarPolygon(car, poly) {
       const s = lr > 0 ? -1 : 1;
       push = [car.right[0] * depth * s, car.right[1] * depth * s];
     }
+    sumX += px * (depth + 0.02);
+    sumY += py * (depth + 0.02);
+    sumW += depth + 0.02;
     if (depth > bestDepth) {
       bestDepth = depth;
       best = push;
@@ -138,6 +154,7 @@ function collideCarPolygon(car, poly) {
   }
 
   if (!best) return null;
+  if (sumW > 0 && Number.isFinite(sumX) && Number.isFinite(sumY)) bestPoint = [sumX / sumW, sumY / sumW];
   // un filo in più, così al passo dopo l'auto è davvero fuori
   const len = Math.hypot(best[0], best[1]) || 1;
   const k = (len + 0.01) / len;

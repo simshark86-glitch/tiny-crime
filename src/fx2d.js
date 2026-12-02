@@ -11,6 +11,12 @@
 // 0.8: lampi dei temporali, luci della galleria che passano sopra,
 //   riflesso del sole basso sull'asfalto bagnato, velo chiaro della foschia
 //   del mattino all'orizzonte, gocce che di notte prendono le luci della città.
+// 1.0: arcobaleno (primario e secondario, ai loro angoli veri attorno al
+//   punto opposto al sole), ombre delle nuvole che passano e sole che si vela,
+//   asfalto bagnato che riflette il cielo, brina ai bordi del vetro nelle
+//   mattine d'inverno, notti meno buie con la luna piena, luce chiara della
+//   neve a terra col sole; meno lavoro per fotogramma (niente pulizia dello
+//   schermo se era già vuoto, sfumatura dei bordi riusata).
 // ============================================================================
 
 (function () {
@@ -53,6 +59,13 @@
     let tunnelPhase = 0; // luci della galleria: dove siamo tra una lampada e l'altra
     let tunnelK = 0;
     let hazeK = 0;
+    // 1.0
+    let drew = true; // sul fotogramma precedente si è disegnato qualcosa
+    let shadeK = 0; // ombra delle nuvole sull'auto, smussata
+    let shadeFarK = 0;
+    let rainbowK = 0;
+    let lastGlare = "";
+    let vigCache = null; // sfumatura dei bordi riusata finché non cambia
 
     // Il mondo (world.js) per i dati facoltativi: lampo, strada bagnata, foschia.
     function worldNum(name) {
@@ -91,9 +104,15 @@
       if (typeof el === "number" && isFinite(el)) {
         const deg = (el * 180) / Math.PI;
         const nightK = 1 - k(-9, -3, deg); // pieno sotto i -9°, niente sopra i -3°
-        if (nightK > 0.05) return `rgba(40, 70, 150, ${(0.26 * nightK).toFixed(3)})`;
+        // 1.0: con la luna alta e piena la notte è meno cupa (a passi di 0,1
+        // per non cambiare il colore di continuo)
+        const moonK = Math.round(Math.min(1, worldNum("moonLight")) * 10) / 10;
+        if (nightK > 0.05) return `rgba(${Math.round(40 + 25 * moonK)}, ${Math.round(70 + 20 * moonK)}, 150, ${(0.26 * nightK * (1 - 0.3 * moonK)).toFixed(3)})`;
         if (weather === "neve") return "rgba(190, 210, 240, 0.2)";
         if (weather === "pioggia" || weather === "nebbia") return "rgba(110, 122, 140, 0.2)";
+        // 1.0: neve a terra col sole: luce chiara e fredda che rimbalza dal suolo
+        const snowK = Math.round(Math.max(0, Math.min(1, (worldNum("snowCover") - 0.3) / 0.5)) * 10) / 10;
+        if (snowK > 0 && deg > 3) return `rgba(235, 242, 255, ${(0.12 * snowK).toFixed(3)})`;
         const lowK = 1 - k(0, 12, deg); // sole basso: entro 12° dall'orizzonte
         if (lowK > 0.05) return hour < 12 ? `rgba(255, 160, 140, ${(0.16 * lowK).toFixed(3)})` : `rgba(255, 130, 50, ${(0.22 * lowK).toFixed(3)})`;
         return "rgba(0,0,0,0)";
@@ -126,6 +145,7 @@
         drops.length = 0;
         return;
       }
+      if (drops.length) drew = true;
       const air = Math.max(0, (speed - 45) / 60); // spinta dell'aria
       for (let i = drops.length - 1; i >= 0; i--) {
         const d = drops[i];
@@ -177,15 +197,24 @@
       const fog = info.weather === "nebbia" ? 0.5 : info.weather === "pioggia" ? 0.25 : 0;
       vignette += (Math.max(fast * 0.7, fog) - vignette) * Math.min(1, dt * 1.5);
       const inside = info.view === "prima" || info.view === "muso";
-      frost += ((info.weather === "neve" && inside && !info.inTunnel ? 1 : 0) - frost) * Math.min(1, dt * 0.25);
+      // 1.0: anche la brina delle mattine serene d'inverno resta ai bordi
+      const frostTarget = inside && !info.inTunnel ? Math.max(info.weather === "neve" ? 1 : 0, 0.6 * Math.min(1, worldNum("frost"))) : 0;
+      frost += (frostTarget - frost) * Math.min(1, dt * 0.25);
       const R = Math.hypot(w, h) / 2;
       if (vignette > 0.02) {
-        const grd = g.createRadialGradient(w / 2, h * 0.48, R * (0.62 - 0.12 * vignette), w / 2, h * 0.48, R);
         const col = info.weather === "nebbia" && !info.night ? "200,205,212" : "0,0,0";
-        grd.addColorStop(0, `rgba(${col},0)`);
-        grd.addColorStop(1, `rgba(${col},${(0.5 * vignette).toFixed(3)})`);
-        g.fillStyle = grd;
+        // la sfumatura si rifà solo quando cambia davvero (a passi di 0,02)
+        const vk = Math.round(vignette * 50) / 50;
+        const key = `${w}x${h}|${col}|${vk}`;
+        if (!vigCache || vigCache.key !== key) {
+          const grd = g.createRadialGradient(w / 2, h * 0.48, R * (0.62 - 0.12 * vk), w / 2, h * 0.48, R);
+          grd.addColorStop(0, `rgba(${col},0)`);
+          grd.addColorStop(1, `rgba(${col},${(0.5 * vk).toFixed(3)})`);
+          vigCache = { key, grd };
+        }
+        g.fillStyle = vigCache.grd;
         g.fillRect(0, 0, w, h);
+        drew = true;
       }
       if (frost > 0.02) {
         const grd = g.createRadialGradient(w / 2, h / 2, R * 0.7, w / 2, h / 2, R * 1.05);
@@ -193,7 +222,80 @@
         grd.addColorStop(1, `rgba(225,238,250,${(0.55 * frost).toFixed(3)})`);
         g.fillStyle = grd;
         g.fillRect(0, 0, w, h);
+        drew = true;
       }
+    }
+
+    // 1.0: arcobaleno. Il centro è il punto opposto al sole (sotto
+    // l'orizzonte di quanto il sole sta sopra); l'arco primario ha raggio
+    // ~42° (rosso fuori, viola dentro), il secondario ~51° coi colori
+    // rovesciati e più tenue. Si vede solo sopra l'orizzonte. Serve la mappa
+    // (window.__tc.map) per sapere dove guarda la telecamera; senza, niente.
+    const RB = ["148,0,211", "75,0,180", "0,90,255", "0,190,80", "255,230,0", "255,140,0", "230,20,20"];
+    function drawRainbow(info, k, w, h) {
+      // la mappa la espone game.js (window.TinyCrimeMap); in prova anche __tc
+      const m = window.TinyCrimeMap || (window.__tc && window.__tc.map);
+      if (!m || typeof m.project !== "function" || typeof m.getBearing !== "function" || !info.sun) return;
+      const az = num(info.sun.az, NaN);
+      const el = num(info.sun.el, NaN);
+      if (!isFinite(az) || !isFinite(el)) return;
+      const anti = (az * 180) / Math.PI + 180;
+      const rel = ((((anti - m.getBearing()) % 360) + 540) % 360) - 180;
+      if (Math.abs(rel) > 80) return; // il punto opposto al sole è alle spalle
+      let c;
+      try {
+        c = m.getCenter();
+      } catch (e) {
+        return;
+      }
+      const d = 2000;
+      const ar = (anti * Math.PI) / 180;
+      const lat = c.lat + (d * Math.cos(ar)) / 111320;
+      const lng = c.lng + (d * Math.sin(ar)) / (111320 * Math.max(0.1, Math.cos((c.lat * Math.PI) / 180)));
+      let p;
+      try {
+        p = m.project([lng, lat]);
+      } catch (e) {
+        return;
+      }
+      if (!p || !isFinite(p.x) || !isFinite(p.y)) return;
+      const fovY = m.transform && typeof m.transform.fovY === "number" ? (m.transform.fovY * 180) / Math.PI : 43;
+      const ppd = h / Math.max(10, fovY); // pixel per grado
+      const horizon = Math.max(0, Math.min(h, p.y));
+      const cx = p.x;
+      const cy = p.y + ((el * 180) / Math.PI) * ppd;
+      if (horizon <= 2) return;
+      g.save();
+      g.beginPath();
+      g.rect(0, 0, w, horizon);
+      g.clip();
+      for (const [R0, R1, alpha, rev] of [[40.6, 42.4, 0.2, false], [50.2, 53.4, 0.08, true]]) {
+        const r0 = R0 * ppd;
+        const r1 = R1 * ppd;
+        const grd = g.createRadialGradient(cx, cy, r0, cx, cy, r1);
+        grd.addColorStop(0, "rgba(0,0,0,0)");
+        RB.forEach((col, i) => {
+          const t = 0.08 + (0.84 * (rev ? RB.length - 1 - i : i)) / (RB.length - 1);
+          grd.addColorStop(t, `rgba(${col},${(alpha * k).toFixed(3)})`);
+        });
+        grd.addColorStop(1, "rgba(0,0,0,0)");
+        g.fillStyle = grd;
+        g.beginPath();
+        g.arc(cx, cy, r1, 0, Math.PI * 2);
+        g.arc(cx, cy, r0, 0, Math.PI * 2, true);
+        g.fill();
+      }
+      // dentro l'arco primario il cielo è un po' più chiaro
+      const r0 = 40.6 * ppd;
+      const ins = g.createRadialGradient(cx, cy, r0 * 0.6, cx, cy, r0);
+      ins.addColorStop(0, "rgba(255,255,255,0)");
+      ins.addColorStop(1, `rgba(255,255,255,${(0.05 * k).toFixed(3)})`);
+      g.fillStyle = ins;
+      g.beginPath();
+      g.arc(cx, cy, r0, 0, Math.PI * 2);
+      g.fill();
+      g.restore();
+      drew = true;
     }
 
     return {
@@ -203,7 +305,10 @@
         resize();
         const w = canvas.width;
         const h = canvas.height;
-        g.clearRect(0, 0, w, h);
+        // 1.0: si pulisce solo se il fotogramma prima ha disegnato qualcosa
+        // (resize() svuota già il canvas quando cambia misura)
+        if (drew) g.clearRect(0, 0, w, h);
+        drew = false;
         const dt = Math.max(0, Math.min(0.1, num(info.dt, 0)));
         const speedKmh = num(info.speedKmh, 0);
         lastInfo = info;
@@ -228,7 +333,30 @@
             g.lineTo(cx + Math.cos(s.a) * r1, cy + Math.sin(s.a) * r1);
           }
           g.stroke();
+          drew = true;
         }
+
+        // --- 1.0: ombre delle nuvole. Col sereno e il sole alto le nuvole
+        // che passano oscurano la strada: in alto (lontano) l'ombra di 120 m
+        // più avanti, in basso quella sull'auto; il bordo si vede arrivare ---
+        const outView = info.view === "alto" || info.view === "elicottero";
+        const dayK = Math.max(0, Math.min(1, ((info.sun ? num(info.sun.el, 0) : 0) * 180) / Math.PI / 8));
+        const shadeOn = info.weather === "sereno" && !info.inTunnel && !info.night ? dayK : 0;
+        shadeK += (worldNum("cloudShade") * shadeOn - shadeK) * Math.min(1, dt * 1.2);
+        shadeFarK += (worldNum("cloudShadeAhead") * shadeOn - shadeFarK) * Math.min(1, dt * 1.2);
+        if (shadeK > 0.02 || shadeFarK > 0.02) {
+          const top = outView ? 0 : h * 0.38;
+          const grd = g.createLinearGradient(0, top, 0, h);
+          grd.addColorStop(0, `rgba(25,35,50,${(0.16 * (outView ? shadeK : shadeFarK)).toFixed(3)})`);
+          grd.addColorStop(1, `rgba(25,35,50,${(0.16 * shadeK).toFixed(3)})`);
+          g.fillStyle = grd;
+          g.fillRect(0, top, w, h - top);
+          drew = true;
+        }
+
+        // --- 1.0: arcobaleno (solo nelle viste che vedono l'orizzonte) ---
+        rainbowK += ((outView || info.inTunnel ? 0 : Math.min(1, worldNum("rainbow"))) - rainbowK) * Math.min(1, dt * 0.7);
+        if (rainbowK > 0.02 && info.view !== "alto") drawRainbow(info, rainbowK, w, h);
 
         // --- Riflesso del sole (sole basso, cielo sereno, davanti) ---
         // Entra ed esce in mezzo secondo, niente lampi a ogni curva.
@@ -242,6 +370,8 @@
           const low = Math.max(0, 1 - el / 0.45);
           const inView = sx > -w * 0.1 && sx < w * 1.1 && sy > -h * 0.2 && sy < h * 0.8;
           if (inView && low > 0 && el > -0.02) sunTarget = low * Math.max(0, 1 - Math.abs(sx - w / 2) / (w * 0.75));
+          // 1.0: una nuvola davanti al sole (l'auto è nella sua ombra) lo vela
+          sunTarget *= 1 - 0.85 * Math.min(1, worldNum("cloudShade"));
         }
         sunK += (sunTarget - sunK) * Math.min(1, dt * (sunTarget > sunK ? 2 : 4));
         if (sunK > 0.01 && info.sunScreen) {
@@ -262,6 +392,7 @@
             g.arc(gx, gy, r, 0, Math.PI * 2);
             g.fill();
           }
+          drew = true;
         }
 
         // --- Riflesso del sole sull'asfalto bagnato: una scia di luce che
@@ -283,7 +414,23 @@
             g.lineTo(sx - 140, h);
             g.closePath();
             g.fill();
+            drew = true;
           }
+        }
+
+        // --- 1.0: asfalto bagnato che riflette il cielo: in basso un velo
+        // del colore del cielo (di giorno chiaro e freddo, di notte il
+        // chiarore arancio della città), più forte col bagnato pieno ---
+        const sheenK = !outView && !info.inTunnel && info.view !== "piedi" ? Math.max(0, Math.min(1, (wetRoad - 0.25) / 0.6)) * (1 - Math.min(1, worldNum("snowCover") * 2)) : 0;
+        if (sheenK > 0.02) {
+          const col = info.night ? "255,170,90" : info.weather === "sereno" ? "190,210,235" : "160,170,182";
+          const a = (info.night ? 0.07 : 0.06) * sheenK;
+          const grd = g.createLinearGradient(0, h * 0.55, 0, h);
+          grd.addColorStop(0, `rgba(${col},0)`);
+          grd.addColorStop(1, `rgba(${col},${a.toFixed(3)})`);
+          g.fillStyle = grd;
+          g.fillRect(0, h * 0.55, w, h * 0.45);
+          drew = true;
         }
 
         // --- Foschia del mattino: velo chiaro sull'orizzonte (le cose
@@ -297,6 +444,7 @@
           grd.addColorStop(1, "rgba(236,234,232,0)");
           g.fillStyle = grd;
           g.fillRect(0, h * 0.25, w, h * 0.45);
+          drew = true;
         }
 
         // --- Luci della galleria: lampade ogni 12 m sopra la strada; in
@@ -315,6 +463,7 @@
           grd.addColorStop(1, "rgba(255,170,90,0)");
           g.fillStyle = grd;
           g.fillRect(0, 0, w, h * 0.65);
+          drew = true;
         }
 
         // --- Gocce, bordi scuri e brina ---
@@ -346,8 +495,14 @@
         if (bolt > 0.01) {
           g.fillStyle = `rgba(235,240,255,${((info.night ? 0.55 : 0.3) * bolt).toFixed(3)})`;
           g.fillRect(0, 0, w, h);
+          drew = true;
         }
-        glare.style.background = glareLevel > darkLevel ? `rgba(255,252,240,${glareLevel.toFixed(3)})` : `rgba(0,0,0,${darkLevel.toFixed(3)})`;
+        // 1.0: lo stile si tocca solo quando cambia (ogni scrittura costa)
+        const glareNow = glareLevel > darkLevel ? `rgba(255,252,240,${glareLevel.toFixed(3)})` : `rgba(0,0,0,${darkLevel.toFixed(3)})`;
+        if (glareNow !== lastGlare) {
+          lastGlare = glareNow;
+          glare.style.background = glareNow;
+        }
       },
 
       // Dissolvenza al nero, fn al buio, poi si torna a vedere.

@@ -31,6 +31,9 @@
       pad.throttle = rt;
       pad.brake = lt;
       pad.handbrake = pressed(gp, 0);
+      // levetta destra (asse 2): sguardo attorno all'auto in terza persona
+      const lx = gp.axes[2] || 0;
+      pad.look = Math.abs(lx) < 0.15 ? 0 : lx;
       pad.active = Math.abs(pad.steer) > 0 || rt > 0.05 || lt > 0.05 || pad.handbrake;
       // pulsanti: azione solo quando si premono (non tenendoli giù)
       const edge = (i, fn) => {
@@ -120,6 +123,10 @@
         }
         if (touch.handbrake) out.handbrake = true;
         return out;
+      },
+      // -1..1: levetta destra, per girare la telecamera attorno all'auto
+      look() {
+        return pad.look || 0;
       },
       get padConnected() {
         return pad.active;

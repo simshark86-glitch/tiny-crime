@@ -42,6 +42,8 @@
         // 0.8.0: risposta del motore
         throttleLag: 0.08, // s di ritardo dell'acceleratore
         engineInertia: 1, // volano di serie
+        // 1.0.0: s per arrivare da tastiera, in velocità, alla sterzata utile
+        keySteerTime: 0.3,
       },
       color: "#c8161b",
     },
@@ -80,6 +82,7 @@
         downforce: 1, // alettone: più aderenza in velocità
         throttleLag: 0.05, // farfalla pronta
         engineInertia: 0.75, // volano leggero: sale di giri svelta
+        keySteerTime: 0.25, // sterzo diretto anche da tastiera
       },
       color: "#f2b705",
     },
@@ -118,6 +121,7 @@
         sideArea: 1.9, // fiancate alte: il vento lo sposta di più
         throttleLag: 0.22, // diesel turbo: il turbo ci mette un attimo
         engineInertia: 1.4, // volano pesante, pigro
+        keySteerTime: 0.38, // grande e alto: da tastiera sterza più dolce
       },
       color: "#f4f4f2",
     },
@@ -158,6 +162,7 @@
         offroad: 1, // su prato e sterrato perde molto meno
         throttleLag: 0.15,
         engineInertia: 1.25,
+        keySteerTime: 0.34,
       },
       color: "#1f7a3a",
     },
@@ -197,6 +202,7 @@
         isBike: true,
         throttleLag: 0.03, // comando del gas diretto
         engineInertia: 0.6, // motore leggero, gira altissimo
+        keySteerTime: 0.3, // la piega va presa con calma anche da tastiera
         reverseMaxKmh: 6, // niente retromarcia: si spinge coi piedi
       },
       color: "#c8161b",
@@ -250,6 +256,9 @@
     car.throttleLag = p.throttleLag || 0.08;
     car.engineInertia = p.engineInertia || 1;
     car.maxReverseSpeed = (p.reverseMaxKmh || 25) / 3.6;
+    // 1.0.0: prontezza dello sterzo da tastiera del mezzo
+    car.keySteerTime = p.keySteerTime || 0.3;
+    car.steerIn = 0;
     if (!car.isBike) {
       car.fallen = false;
       car.lean = 0;

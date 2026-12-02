@@ -14,6 +14,12 @@
 //   palazzo né sui muri troppo stretti; finestre intere agli spigoli e piani
 //   interi sotto il tetto; facciate lontane che sfumano invece di comparire;
 //   accensione graduale già al crepuscolo.
+// 1.0: uffici spenti il sabato e la domenica e meno negozi aperti la
+//   domenica; accensione che segue l'altezza del sole grado per grado (prima
+//   andava a scatti tra crepuscolo e notte); insegne più varie (pannelli
+//   colorati, lettere al neon su fondo scuro, cassonetti luminosi bianchi) e
+//   croce verde accesa davanti alle farmacie della mappa; texture
+//   ridisegnate solo quando cambia qualcosa.
 // ============================================================================
 
 (function () {
@@ -53,16 +59,20 @@
     return 0.2;
   }
   // Uffici: accesi fino alle 19, poi restano le pulizie e qualche ritardatario.
-  function officeLit(hour) {
+  function officeLit(hour, dow) {
     const h = ((hour % 24) + 24) % 24;
+    // sabato e domenica: restano solo qualche custode e le pulizie
+    if (dow === 0 || dow === 6) return h >= 9 && h < 18 ? 0.1 : 0.05;
     if (h >= 7 && h < 19) return 0.62;
     if (h >= 19 && h < 23) return 0.62 - 0.52 * smooth(19, 22, h);
     if (h >= 23 || h < 6) return 0.06;
     return 0.06 + 0.4 * smooth(6, 7, h);
   }
   // Negozi: aperti fino alle 19:30 circa, poi restano bar e ristoranti.
-  function shopOpen(hour) {
+  function shopOpen(hour, dow) {
     const h = ((hour % 24) + 24) % 24;
+    // domenica di giorno: molti negozi chiusi (restano bar e qualche negozio)
+    if (dow === 0 && h >= 8 && h < 19.5) return 0.35;
     if (h >= 8 && h < 19.5) return 0.85;
     if (h >= 19.5 && h < 24) return 0.85 - 0.6 * smooth(19.5, 23.5, h);
     if (h < 2) return 0.25 - 0.15 * smooth(0, 2, h);
@@ -123,18 +133,35 @@
   }
 
   // --- Texture dei negozi: vetrina, insegna sopra, saracinesca se chiuso ---
-  const SIGN = ["rgba(230,60,50,0.95)", "rgba(40,120,220,0.95)", "rgba(40,170,110,0.95)", "rgba(245,245,240,0.95)", "rgba(250,170,40,0.95)", "rgba(170,70,190,0.95)"];
+  const SIGN = ["230,60,50", "40,120,220", "40,170,110", "245,245,240", "250,170,40", "170,70,190", "20,170,180", "240,90,150", "255,214,70"];
   function drawShopCell(g, c, open, signOn, seed) {
     const H = SHOP_PX * 2; // altezza della fascia in pixel (insegna + vetrina)
     const x0 = c * SHOP_PX;
     g.clearRect(x0, 0, SHOP_PX, H);
     const sign = SIGN[Math.floor(rnd(seed + c * 4.7) * SIGN.length) % SIGN.length];
-    // insegna in alto (circa 0,6 m)
+    // insegna in alto (circa 0,6 m), in tre stili: pannello colorato con
+    // lettere chiare, lettere al neon su fondo scuro, cassonetto bianco
+    // luminoso con lettere colorate; lettere di larghezza diversa
     if (signOn) {
-      g.fillStyle = sign;
-      g.fillRect(x0 + 4, 6, SHOP_PX - 8, 16);
-      g.fillStyle = "rgba(255,255,255,0.55)";
-      for (let i = 0; i < 4; i++) g.fillRect(x0 + 12 + i * 11, 11, 7, 6); // lettere stilizzate
+      const style = Math.floor(rnd(seed + c * 9.1) * 3);
+      const n = 3 + Math.floor(rnd(seed + c * 2.3) * 3);
+      const lw = Math.floor((SHOP_PX - 24) / n) - 2;
+      if (style === 0) {
+        g.fillStyle = `rgba(${sign},0.95)`;
+        g.fillRect(x0 + 4, 6, SHOP_PX - 8, 16);
+        g.fillStyle = "rgba(255,255,255,0.6)";
+      } else if (style === 1) {
+        g.fillStyle = "rgba(25,25,30,0.8)";
+        g.fillRect(x0 + 4, 6, SHOP_PX - 8, 16);
+        g.fillStyle = `rgba(${sign},0.35)`; // alone del neon
+        g.fillRect(x0 + 8, 8, SHOP_PX - 16, 12);
+        g.fillStyle = `rgba(${sign},1)`;
+      } else {
+        g.fillStyle = "rgba(250,250,246,0.95)";
+        g.fillRect(x0 + 4, 6, SHOP_PX - 8, 16);
+        g.fillStyle = `rgba(${sign === "245,245,240" ? "40,40,50" : sign},0.95)`;
+      }
+      for (let i = 0; i < n; i++) g.fillRect(x0 + 12 + i * (lw + 2), 10, lw, 8); // lettere stilizzate
     }
     const wy = 30;
     const wh = H - wy - 4;
@@ -157,6 +184,29 @@
     }
   }
 
+  // --- 1.0: farmacia: croce verde accesa sopra la vetrina (resta accesa
+  // anche a farmacia chiusa) ---
+  function drawPharmacyCell(g, open) {
+    const H = SHOP_PX * 2;
+    g.clearRect(0, 0, SHOP_PX, H);
+    g.fillStyle = "rgba(20,24,22,0.8)";
+    g.fillRect(SHOP_PX / 2 - 13, 1, 26, 26);
+    g.fillStyle = "rgba(40,220,90,1)";
+    g.fillRect(SHOP_PX / 2 - 3, 4, 6, 20);
+    g.fillRect(SHOP_PX / 2 - 10, 11, 20, 6);
+    const wy = 30;
+    const wh = H - wy - 4;
+    if (open) {
+      g.fillStyle = "rgba(235,250,240,0.92)";
+      g.fillRect(4, wy, SHOP_PX - 8, wh);
+      g.fillStyle = "rgba(60,90,70,0.4)";
+      for (let i = 0; i < 3; i++) g.fillRect(8, wy + 18 + i * 22, SHOP_PX - 16, 3);
+    } else {
+      g.fillStyle = "rgba(70,74,80,0.55)";
+      g.fillRect(4, wy, SHOP_PX - 8, wh);
+    }
+  }
+
   function makeTex(w, h) {
     const canvas = document.createElement("canvas");
     canvas.width = w;
@@ -175,7 +225,8 @@
     const home = makeTex(COLS * CELL, ROWS * CELL);
     const office = makeTex(COLS * CELL, ROWS * CELL);
     const shop = makeTex(SHOP_COLS * SHOP_PX, SHOP_PX * 2);
-    const materials = [home.material, office.material, shop.material];
+    const pharmacy = makeTex(SHOP_PX, SHOP_PX * 2);
+    const materials = [home.material, office.material, shop.material, pharmacy.material];
     let mesh = null;
     let base = null; // punto attorno a cui sono costruiti i pannelli
     let builtFor = null; // elenco di palazzi usato l'ultima volta
@@ -195,11 +246,16 @@
     const officeT = thresholds(COLS * ROWS, 3.3);
     const shopT = thresholds(SHOP_COLS, 5.1);
     const flips = new Set();
+    let flipVer = 0;
 
     // Ridisegna solo le celle cambiate (la prima volta tutte).
     function paintGrid(t, thr, lit, draw, seed) {
       const n = COLS * ROWS;
       if (!t.state) t.state = new Int8Array(n).fill(-1);
+      // 1.0: stessa quota accesa e nessuna finestra cambiata da sola: niente da rifare
+      const key = `${lit}|${flipVer}`;
+      if (t.key === key) return;
+      t.key = key;
       let changed = false;
       for (let i = 0; i < n; i++) {
         let on = thr[i] < lit;
@@ -212,8 +268,15 @@
       }
       if (changed) t.texture.needsUpdate = true;
     }
-    function paintShops(hour) {
-      const open = shopOpen(hour);
+    function paintShops(hour, dow) {
+      const open = shopOpen(hour, dow);
+      // farmacia: aperta più o meno come i negozi (domenica chiusa)
+      const pOpen = dow !== 0 && open > 0.5 ? 1 : 0;
+      if (pharmacy.state !== pOpen) {
+        pharmacy.state = pOpen;
+        drawPharmacyCell(pharmacy.g, pOpen === 1);
+        pharmacy.texture.needsUpdate = true;
+      }
       const h = ((hour % 24) + 24) % 24;
       if (!shop.state) shop.state = new Int8Array(SHOP_COLS).fill(-1);
       let changed = false;
@@ -291,8 +354,12 @@
       const inside = window.World && window.World.pointInPolygon;
       const grid = gridOf(buildings);
       const pois = shopSpots();
-      // tre elenchi, uno per gruppo (case, uffici, negozi)
-      const out = [{ pos: [], uv: [], col: [] }, { pos: [], uv: [], col: [] }, { pos: [], uv: [], col: [] }];
+      // quattro elenchi, uno per gruppo (case, uffici, negozi, farmacie)
+      const out = [{ pos: [], uv: [], col: [] }, { pos: [], uv: [], col: [] }, { pos: [], uv: [], col: [] }, { pos: [], uv: [], col: [] }];
+      // farmacie vere della mappa (maki "pharmacy" di mapbox-streets-v8):
+      // la croce va su un solo muro per farmacia
+      const pharmacies = pois.filter((p) => p.maki === "pharmacy");
+      const pharmacyDone = new Set();
       let walls = 0;
       const alphaAt = (x, y) => 1 - smooth(FADE_FROM, RADIUS, Math.hypot(x, y));
       function quad(o, x0, y0, x1, y1, h0, h1, u0, u1, v0, v1) {
@@ -347,7 +414,27 @@
           const s = rnd(a[0] * 0.37 + a[1] * 0.71);
           // vetrine al piano terra nelle vie con negozi
           let shopHere = false;
-          if (len >= SHOP_W * 0.8 && pois.length && commercial(pois, mx, my) && facesStreet(mx + nx * 6, my + ny * 6)) {
+          let ph = null;
+          if (pharmacies.length && len >= SHOP_W * 0.8) {
+            for (const p of pharmacies) {
+              if (pharmacyDone.has(p) || Math.abs(p.x - mx) > 20 || Math.abs(p.y - my) > 20 || Math.hypot(p.x - mx, p.y - my) > 20) continue;
+              if (!facesStreet(mx + nx * 6, my + ny * 6)) break;
+              ph = p;
+              break;
+            }
+          }
+          if (ph) {
+            // una vetrina con la croce al centro del muro
+            pharmacyDone.add(ph);
+            shopHere = true;
+            const f0 = 0.5 - SHOP_W / 2 / len;
+            const f1 = 0.5 + SHOP_W / 2 / len;
+            const px0 = x0 + (x1 - x0) * Math.max(0, f0);
+            const py0 = y0 + (y1 - y0) * Math.max(0, f0);
+            const px1 = x0 + (x1 - x0) * Math.min(1, f1);
+            const py1 = y0 + (y1 - y0) * Math.min(1, f1);
+            quad(out[3], px0, py0, px1, py1, 0.25, SHOP_H, 0, 1, 0, 1);
+          } else if (len >= SHOP_W * 0.8 && pois.length && commercial(pois, mx, my) && facesStreet(mx + nx * 6, my + ny * 6)) {
             shopHere = true;
             const sc = Math.max(1, Math.round(len / SHOP_W));
             const su0 = Math.floor(s * SHOP_COLS) / SHOP_COLS;
@@ -414,7 +501,10 @@
         const dusk = W && W.preset === "dusk";
         const dawn = W && W.preset === "dawn";
         const foggy = W && W.weather === "nebbia" ? 0.7 : 1;
-        const target = (night ? 1 : dusk ? 0.6 : dawn ? 0.35 : 0) * foggy;
+        // 1.0: dall'altezza del sole, grado per grado (da +4° a -6°); la
+        // mattina meno finestre (molti dormono ancora)
+        const el = W && typeof W.sunElevation === "number" && isFinite(W.sunElevation) ? (W.sunElevation * 180) / Math.PI : null;
+        const target = (el !== null ? (night ? 1 : smooth(4, -6, el) * (hr < 12 ? 0.6 : 1)) : night ? 1 : dusk ? 0.6 : dawn ? 0.35 : 0) * foggy;
         fade += (target - fade) * Math.min(1, dt * 0.6);
         if (!isFinite(fade)) fade = 0;
         const any = !!buildings && buildings.length > 0;
@@ -431,10 +521,12 @@
             if (flips.has(i)) flips.delete(i);
             else flips.add(i);
             if (flips.size > 60) flips.delete(flips.values().next().value);
+            flipVer++;
           }
           paintGrid(home, homeT, homeLit(hr), drawHomeCell, 7.7);
-          paintGrid(office, officeT, officeLit(hr), drawOfficeCell, 3.3);
-          paintShops(hr);
+          const dow = new Date().getDay();
+          paintGrid(office, officeT, officeLit(hr, dow), drawOfficeCell, 3.3);
+          paintShops(hr, dow);
         }
         // si rifà dopo 40 m di strada, o se i palazzi letti sono cambiati
         // (ma non più di una volta ogni 3 s)

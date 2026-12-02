@@ -1270,3 +1270,9 @@ body.photo > :not(#map):not(#hood-canvas):not(#weather-canvas):not(#fx-canvas):n
   visibility: hidden !important;
 }
 body.photo .mapboxgl-control-container { visibility: hidden; }
+
+/* 1.0: minimappa piccola o grande, cliccabile; effetti sullo schermo spenti */
+#minimap { pointer-events: auto; cursor: pointer; }
+body.minimap-piccola #minimap { width: 120px; height: 120px; }
+body.minimap-grande #minimap { width: 230px; height: 230px; }
+body.no-screenfx #fx-canvas, body.no-screenfx #fx-tint { display: none !important; }

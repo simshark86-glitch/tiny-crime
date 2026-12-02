@@ -3,7 +3,7 @@
 // ============================================================================
 // Token Mapbox pubblico (pk.xxxxx): in src/token.js, vedi sotto.
 window.GAME_CONFIG = {
-  VERSION: "0.9.2",
+  VERSION: "1.0.0",
 
   // Il token NON sta qui: si legge da src/token.js, file locale escluso da git
   // (copia src/token.example.js). Nel container Docker lo scrive l'avvio dalla

@@ -62,6 +62,39 @@
     g.shadowBlur = 0;
   }
 
+  // Spia di una freccia: triangolo verde acceso, grigio scuro spento.
+  function drawArrow(g, x, y, dir, on) {
+    g.fillStyle = on ? "#3fdc5a" : "#26282d";
+    g.beginPath();
+    g.moveTo(x + dir * 12, y);
+    g.lineTo(x, y - 9);
+    g.lineTo(x, y - 4);
+    g.lineTo(x - dir * 10, y - 4);
+    g.lineTo(x - dir * 10, y + 4);
+    g.lineTo(x, y + 4);
+    g.lineTo(x, y + 9);
+    g.closePath();
+    g.fill();
+  }
+  // Spia delle luci anabbaglianti: faro a D (bombato a destra) con tre
+  // raggi che escono a sinistra inclinati verso il basso.
+  function drawBeam(g, x, y, on) {
+    const c = on ? "#3fdc5a" : "#26282d";
+    g.fillStyle = c;
+    g.strokeStyle = c;
+    g.lineWidth = 2.5;
+    g.beginPath();
+    g.arc(x - 2, y, 7, -Math.PI / 2, Math.PI / 2);
+    g.closePath();
+    g.fill();
+    for (let i = -1; i <= 1; i++) {
+      g.beginPath();
+      g.moveTo(x - 5, y + i * 4.5);
+      g.lineTo(x - 14, y + i * 4.5 + 3);
+      g.stroke();
+    }
+  }
+
   // Lamelle delle bocchette dell'aria (una texture per tutte).
   let ventTex = null;
   function ventTexture() {
@@ -204,6 +237,14 @@
       const py = (0.5 - d.y / rain.PH) * ch;
       const r = Math.max(1, d.r * k);
       const a = Math.min(1, d.life / 2);
+      if (d.snow) {
+        // fiocco di neve: macchia bianca e morbida, senza riflesso
+        g.fillStyle = `rgba(245,248,252,${(night ? 0.45 : 0.75) * a})`;
+        g.beginPath();
+        g.arc(px, py, r * 1.3, 0, Math.PI * 2);
+        g.fill();
+        continue;
+      }
       g.fillStyle = night ? `rgba(255,205,150,${0.22 * a})` : `rgba(205,222,240,${0.3 * a})`;
       g.beginPath();
       g.ellipse(px, py, r, r * (d.slide ? 1.6 : 1), 0, 0, Math.PI * 2);
@@ -583,6 +624,14 @@
             warn("(P)", 236, 158, !!car.handbrake, "#ff3a2a");
             warn("ABS", 278, 158, !!car.absActive, "#ffb000");
             warn("TC", 256, 182, !!car.tcActive && Math.floor(performance.now() / 120) % 2 === 0, "#ffb000");
+            // 1.0: frecce verdi che lampeggiano insieme a quelle dell'auto
+            // (stesso ritmo) e spia verde delle luci accese col buio
+            const st3 = window.Car3D && window.Car3D.lastState;
+            const ind = st3 ? st3.indicator : 0;
+            const blinkOn = Math.floor(performance.now() / 380) % 2 === 0;
+            drawArrow(g, 232, 74, -1, blinkOn && (ind === -1 || ind === 2));
+            drawArrow(g, 280, 74, 1, blinkOn && (ind === 1 || ind === 2));
+            drawBeam(g, 260, 133, night);
             parts.dial.texture.needsUpdate = true;
           }
           // specchietto e schermo del centro
@@ -633,17 +682,20 @@
         if (rain) {
           const dts = dt || 0.016;
           const kmh = car ? Math.abs(car.speedKmh || 0) : 0;
+          const wn = window.World && window.World.current;
+          const snowing = !!wn && wn.weather === "neve";
           if (wipersOn) {
-            let n = (25 + kmh * 0.4) * dts;
+            let n = (snowing ? 14 + kmh * 0.25 : 25 + kmh * 0.4) * dts;
             while (n > 0 && rain.drops.length < 220) {
               if (n < 1 && Math.random() > n) break;
               n -= 1;
               rain.drops.push({
                 x: (Math.random() - 0.5) * rain.PW,
                 y: (Math.random() - 0.5) * rain.PH,
-                r: 0.004 + Math.random() * 0.008,
-                life: 8 + Math.random() * 6,
+                r: snowing ? 0.006 + Math.random() * 0.008 : 0.004 + Math.random() * 0.008,
+                life: snowing ? 4 + Math.random() * 4 : 8 + Math.random() * 6,
                 slide: false,
+                snow: snowing,
               });
               rain.dirty = true;
             }
@@ -664,8 +716,15 @@
               d.y += push * dts * (d.r / 0.008);
               d.slide = true;
               rain.dirty = true;
+            } else if (kmh < 25 && !d.snow && d.r > 0.009) {
+              // piano o da fermi le gocce più grosse colano giù per il vetro
+              d.y -= 0.012 * dts * (d.r / 0.009);
+              d.slide = true;
+              rain.dirty = true;
             }
-            if (d.life <= 0 || d.y > rain.PH / 2) gone = true;
+            // la neve sul vetro si scioglie da sola, anche coi tergicristalli accesi
+            if (d.snow && wipersOn) d.life -= dts;
+            if (d.life <= 0 || d.y > rain.PH / 2 || d.y < -rain.PH / 2) gone = true;
             if (!gone && sweeping) {
               for (const [px, py] of rain.pivots) {
                 const dx = d.x - px;

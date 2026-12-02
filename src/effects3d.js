@@ -17,7 +17,23 @@
   const LEAF_MAX = 60;
   const DEBRIS_MAX = 160;
   const LEAF_COLORS = [0xc8792a, 0xa3561c, 0xd9a431, 0x7d8a2e, 0xf2f0e6, 0xe8e4d8];
+  // 1.0: foglie secondo la stagione (i fogli di carta ci sono sempre)
+  const LEAVES_BY_SEASON = {
+    autunno: [0xc8792a, 0xa3561c, 0xd9a431, 0x8a4a1c, 0xb8862a],
+    inverno: [0x7a5a3a, 0x8a6a48, 0x6a5040],
+    primavera: [0x8dbb4a, 0x6fa03a, 0xf2d8e0, 0xa9c95a],
+    estate: [0x5f8f2e, 0x4a7a26, 0x7d8a2e, 0x9a9a40],
+  };
+  const PAPER = [0xf2f0e6, 0xe8e4d8];
   const DUST_COLOR = 0xb09a78;
+  // il mondo attuale (meteo, buio, neve a terra), se c'è
+  const worldNow = () => (window.World && window.World.current) || null;
+  function seasonNow() {
+    const lat = window.Car3D && typeof window.Car3D.originLat === "number" ? window.Car3D.originLat : 1;
+    let m = new Date().getMonth();
+    if (lat < 0) m = (m + 6) % 12;
+    return m >= 8 && m <= 10 ? "autunno" : m === 11 || m <= 1 ? "inverno" : m <= 4 ? "primavera" : "estate";
+  }
 
   function create(scene) {
     // --- Fumo: compare piano, si allarga sempre più lento, gira su se
@@ -126,6 +142,20 @@
       scene.add(m);
       rings.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0 });
     }
+    // --- Pioggia che batte sull'asfalto: piccoli cerchi che si allargano e
+    // spariscono attorno a chi guida (solo quando piove davvero nel mondo) ---
+    const RAIN_MAX = 48;
+    const rainGeo = new THREE.RingGeometry(0.6, 1, 14);
+    const rainHits = [];
+    for (let i = 0; i < RAIN_MAX; i++) {
+      const m = new THREE.Mesh(rainGeo, new THREE.MeshBasicMaterial({ color: 0xdfe8f2, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
+      m.rotation.x = -Math.PI / 2;
+      m.visible = false;
+      scene.add(m);
+      rainHits.push({ mesh: m, life: 0, max: 1, wx: 0, wy: 0, size: 0.2 });
+    }
+    let rainNext = 0;
+    let rainAcc = 0;
     let flashNext = 0;
     let mistNext = 0;
     let emberNext = 0;
@@ -143,6 +173,9 @@
       const p = smoke[smokeNext];
       smokeNext = (smokeNext + 1) % SMOKE_MAX;
       p.base.setHex(color || 0xe4e4e4);
+      // col buio il fumo chiaro non brilla: lo illuminano solo i fari
+      const wn = worldNow();
+      if (wn && wn.night && lum(color || 0xe4e4e4) > 0.4) p.base.multiplyScalar(0.55);
       // il fumo scuro schiarisce poco, quello chiaro va verso il bianco
       p.fadeTo.copy(p.base).lerp(SMOKE_LIGHT, 0.35);
       p.mesh.material.color.copy(p.base);
@@ -240,6 +273,10 @@
         p.vh = 0.8 + Math.min(4, speed * 0.12) * Math.random();
         p.size = 0.6 + Math.min(1.5, speed / 15);
         p.splat = 0;
+        // sulla neve le ruote sollevano neve, non acqua
+        const wn = worldNow();
+        p.snow = !!wn && (wn.snowCover || 0) > 0.3;
+        p.mesh.material.color.setHex(p.snow ? 0xf6f8fa : 0xdfe8f2);
         p.mesh.visible = true;
         // sopra i 12 m/s le ruote alzano anche una nebbiolina
         if (speed > 12 && Math.random() < 0.3) {
@@ -271,6 +308,9 @@
         p.spin = (Math.random() - 0.5) * 10;
         p.sway = Math.random() * 6;
         p.swayF = 1.8 + Math.random() * 1.6;
+        const pal = Math.random() < 0.3 ? PAPER : LEAVES_BY_SEASON[seasonNow()];
+        p.mesh.material.color.setHex(pal[Math.floor(Math.random() * pal.length)]);
+        p.mesh.scale.setScalar(1);
         p.mesh.visible = true;
       },
       // Detriti di un urto: restano a terra (i più vecchi spariscono)
@@ -298,6 +338,39 @@
         }
       },
       update(dt, pose) {
+        // gocce che battono a terra attorno alla scena
+        const wn = worldNow();
+        if (wn && wn.weather === "pioggia") {
+          rainAcc += dt * 70 * Math.max(0.3, Math.min(1, wn.weatherLevel || 1));
+          while (rainAcc >= 1) {
+            rainAcc -= 1;
+            const q = rainHits[rainNext];
+            rainNext = (rainNext + 1) % RAIN_MAX;
+            const a = Math.random() * Math.PI * 2;
+            const d = 1.5 + Math.sqrt(Math.random()) * 12;
+            q.wx = pose.x + Math.cos(a) * d;
+            q.wy = pose.y + Math.sin(a) * d;
+            q.life = q.max = 0.28 + Math.random() * 0.15;
+            q.size = 0.12 + Math.random() * 0.12;
+            q.mesh.material.color.setHex(wn.night ? 0x8a94a0 : 0xdfe8f2);
+            q.mesh.visible = true;
+          }
+        } else {
+          rainAcc = 0;
+        }
+        for (const q of rainHits) {
+          if (q.life <= 0) continue;
+          q.life -= dt;
+          if (q.life <= 0) {
+            q.mesh.visible = false;
+            continue;
+          }
+          const age = 1 - q.life / q.max;
+          const s = q.size * (0.25 + age * 1.1);
+          q.mesh.scale.set(s, s, 1);
+          q.mesh.material.opacity = 0.55 * (1 - age);
+          q.mesh.position.set(q.wx - pose.x, 0.025, q.wy - pose.y);
+        }
         for (const f of flashes) {
           if (f.life <= 0) continue;
           f.life -= dt;
@@ -385,7 +458,7 @@
             p.mesh.scale.set(s, 0.12, s);
           }
           p.mesh.position.set(p.wx - pose.x, p.h, p.wy - pose.y);
-          p.mesh.material.opacity = 0.45 * (1 - age) * (p.splat > 0 ? Math.max(0, 1 - p.splat * 4) : 1);
+          p.mesh.material.opacity = (p.snow ? 0.7 : 0.45) * (1 - age) * (p.splat > 0 ? Math.max(0, 1 - p.splat * 4) : 1);
         }
         for (const p of leaves) {
           if (p.life <= 0) continue;
@@ -411,6 +484,8 @@
           } else {
             p.mesh.rotation.set(-Math.PI / 2, 0, p.mesh.rotation.z);
           }
+          // a fine vita si rimpicciolisce invece di sparire di colpo
+          if (p.life < 0.6) p.mesh.scale.setScalar(Math.max(0.05, p.life / 0.6));
           p.mesh.position.set(p.wx - pose.x, p.h, p.wy - pose.y);
         }
         for (const p of debris) {

@@ -330,6 +330,7 @@
   ]);
 
   const keys = {};
+  window.TinyCrimeMap = map; // per gli effetti sullo schermo (arcobaleno)
   const carAudio = new window.CarAudio();
   // Impostazioni salvate nel browser (settings.js)
   const SET = window.GameSettings.settings;
@@ -378,6 +379,7 @@
     if (e.code === "KeyM") toggleMapMode();
     if (e.code === "Escape" && mapMode) toggleMapMode();
     if (mapMode) return; // in mappa i tasti di guida non fanno nulla
+    if (footAct.onKey(e.code, true)) return; // a piedi: F/U, O, 1-9, 0, V da seduti...
     if (e.code === "KeyR") respawn(e.shiftKey);
     if ((e.code === "Enter" || e.code === "NumpadEnter") && missions.retry()) flashMessage("Si riprova");
     if (e.code === "KeyC") nextView();
@@ -395,6 +397,17 @@
       indicator = other ? 2 : indicator === dir ? 0 : dir; // Q+E insieme = quattro frecce
       indicatorArmed = false;
     }
+    if (e.code === "KeyJ" && !onFoot.active) {
+      // fari: automatici (col buio) o spenti
+      world.lightsOff = !world.lightsOff;
+      flashMessage(world.lightsOff ? "Fari spenti (J)" : "Fari automatici");
+    }
+    if (e.code === "KeyI" && !onFoot.active && !destroyed && car.speedKmh < 3) {
+      // motore acceso / spento da fermi (si risparmia benzina)
+      car.engineOn = !car.engineOn;
+      if (car.engineOn) carAudio.playStarter();
+      flashMessage(car.engineOn ? "Motore acceso" : "Motore spento (I per riaccenderlo)");
+    }
     if (e.code === "KeyK") {
       // modalità foto: sparisce tutta l'interfaccia, resta solo la scena
       const on = document.body.classList.toggle("photo");
@@ -403,9 +416,15 @@
     if (cruiseKmh && (e.code === "Equal" || e.code === "NumpadAdd" || e.code === "Minus" || e.code === "NumpadSubtract")) {
       const up = e.code === "Equal" || e.code === "NumpadAdd";
       cruiseKmh = Math.max(20, Math.min(250, Math.round((cruiseKmh + (up ? 5 : -5)) / 5) * 5));
+      lastCruiseKmh = cruiseKmh;
       flashMessage(`Regolatore a ${cruiseKmh} km/h`);
     }
-    if (e.code === "KeyL" && !onFoot.active) {
+    if (e.code === "KeyL" && e.shiftKey && !onFoot.active && !cruiseKmh && lastCruiseKmh && car.gear > 0 && car.speedKmh > 10) {
+      // come nelle auto vere: riprende l'ultima velocità impostata
+      cruiseKmh = lastCruiseKmh;
+      cruiseImpacts = car.impactCount;
+      flashMessage(`Regolatore ripreso: ${cruiseKmh} km/h`);
+    } else if (e.code === "KeyL" && !onFoot.active) {
       // regolatore di velocità: tiene quella attuale, sopra i 20 km/h
       if (cruiseKmh) {
         cruiseKmh = null;
@@ -413,6 +432,7 @@
       } else if (car.speedKmh > 20 && car.gear > 0) {
         cruiseKmh = Math.round(car.speedKmh);
         cruiseImpacts = car.impactCount;
+        lastCruiseKmh = cruiseKmh;
         flashMessage(`Regolatore a ${cruiseKmh} km/h`);
       } else {
         flashMessage("Regolatore: serve andare oltre i 20 km/h");
@@ -429,6 +449,21 @@
     if (GAME_KEYS.has(e.code)) e.preventDefault();
     keys[e.code] = false;
     if (e.code === "KeyH") carAudio.setHorn(false);
+    if (typeof footAct !== "undefined") footAct.onKey(e.code, false);
+  });
+  map.getCanvas().addEventListener("pointerdown", (e) => {
+    if (mapMode || paused || view !== "terza" || e.button !== 0) return;
+    orbitDrag = { x: e.clientX, yaw: orbitYaw };
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!orbitDrag) return;
+    orbitYaw = orbitDrag.yaw + (e.clientX - orbitDrag.x) * 0.35;
+  });
+  window.addEventListener("pointerup", () => {
+    orbitDrag = null;
+  });
+  document.getElementById("minimap").addEventListener("click", () => {
+    if (!paused && !mapMode) toggleMapMode();
   });
   // Joystick staccato mentre si guida: pausa, così l'auto non resta col gas
   window.addEventListener("gamepaddisconnected", () => {
@@ -495,6 +530,7 @@
   }
   let cruiseKmh = null;
   let cruiseImpacts = 0; // urti contati quando si è acceso il regolatore
+  let lastCruiseKmh = null; // ultima velocità impostata (Maiuscole + L la riprende)
 
   // Joystick, volante e comandi sullo schermo
   const extraControls = window.ExtraControls.create({
@@ -519,12 +555,28 @@
     cinema: "Cinematografica",
     alto: "Dall'alto",
   };
-  let view = VIEWS.includes(cfg.CAMERA_DEFAULT) ? cfg.CAMERA_DEFAULT : "terza";
+  // visuale: quella usata l'ultima volta (ricordata nelle impostazioni)
+  const savedView = window.GameSettings.settings.hud.view;
+  let view = VIEWS.includes(savedView) ? savedView : VIEWS.includes(cfg.CAMERA_DEFAULT) ? cfg.CAMERA_DEFAULT : "terza";
   let camHeading = cfg.START_HEADING_DEG;
 
   function nextView() {
     view = VIEWS[(VIEWS.indexOf(view) + 1) % VIEWS.length];
     applyView();
+    SET.hud.view = view;
+    window.GameSettings.save();
+  }
+
+  // Sguardo attorno all'auto in terza persona: trascinando col mouse sulla
+  // scena o con la levetta destra del joystick la telecamera gira attorno
+  // all'auto; lasciando torna dietro. Tenendo Y si guarda indietro.
+  let orbitYaw = 0; // gradi in più rispetto alla direzione dell'auto
+  let orbitDrag = null;
+  function orbitTarget() {
+    if (keys["KeyY"]) return 180;
+    const look = extraControls.look ? extraControls.look() : 0;
+    if (Math.abs(look) > 0.15) return look * 150;
+    return null;
   }
 
   function applyView() {
@@ -561,7 +613,7 @@
     const fast = view === "terza" || view === "prima" || view === "muso" ? Math.max(0, Math.min(1, (car.speedKmh - 40) / 160)) : 0;
     // in prima persona campo più largo (dal posto di guida si vede di più
     // ai lati); poi si allarga ancora con la velocità
-    const target = baseFov + (view === "prima" ? 20 : 0) + fast * 16;
+    const target = baseFov + (view === "prima" ? 20 : 0) + (SET.hud.reduceMotion ? 0 : fast * 16);
     const next = tr.fov + (target - tr.fov) * Math.min(1, 3 * dt);
     if (Math.abs(next - tr.fov) > 0.01) tr.fov = next;
   }
@@ -634,10 +686,18 @@
     const fwdY = Math.cos(h);
 
     if (view === "terza") {
-      const ahead = cfg.THIRD_AHEAD_M;
-      const baseZoom = cfg.THIRD_ZOOM - Math.max(0, Math.min(1, (car.speedKmh - 90) / 110)) * 0.7;
-      const center = origin.toLngLat(car.x + fwdX * ahead, car.y + fwdY * ahead);
-      map.jumpTo({ center, bearing: camHeading, zoom: baseZoom, pitch: cfg.THIRD_PITCH });
+      // giro attorno all'auto (mouse, levetta, Y); senza, torna dietro piano
+      const ot = orbitTarget();
+      if (!orbitDrag) {
+        const wantYaw = ot === null ? 0 : ot;
+        const dYaw = ((wantYaw - orbitYaw + 540) % 360) - 180;
+        orbitYaw += dYaw * Math.min(1, dt * (ot === null ? 2.5 : 8));
+      }
+      const oh = ((camHeading + orbitYaw) * Math.PI) / 180;
+      const ahead = cfg.THIRD_AHEAD_M * Math.max(0, Math.cos((orbitYaw * Math.PI) / 180));
+      const baseZoom = cfg.THIRD_ZOOM - (SET.hud.reduceMotion ? 0 : Math.max(0, Math.min(1, (car.speedKmh - 90) / 110)) * 0.7);
+      const center = origin.toLngLat(car.x + Math.sin(oh) * ahead, car.y + Math.cos(oh) * ahead);
+      map.jumpTo({ center, bearing: (camHeading + orbitYaw + 360) % 360, zoom: baseZoom, pitch: cfg.THIRD_PITCH });
       // Palazzo fra l'auto e la telecamera: la telecamera si avvicina (zoom)
       // finché l'auto torna visibile; quando il palazzo non c'è più si
       // riallontana piano.
@@ -1081,6 +1141,7 @@
       return;
     }
     if (onFoot.active) leaveFoot(true);
+    footAct.reset();
     car.x = x;
     car.y = y;
     car.u = car.v = car.r = 0;
@@ -1574,6 +1635,11 @@
     document.body.classList.toggle("speedo-analogico", SET.hud.speedo === "analogico");
     document.body.classList.toggle("no-compass", !SET.hud.compass);
     minimap.setVisible(SET.hud.minimap);
+    if (minimap.setNorthUp) minimap.setNorthUp(!!SET.hud.minimapNorth);
+    document.body.classList.toggle("minimap-piccola", SET.hud.minimapSize === "piccola");
+    document.body.classList.toggle("minimap-grande", SET.hud.minimapSize === "grande");
+    document.body.classList.toggle("no-screenfx", SET.hud.screenFx === false);
+    document.body.classList.toggle("reduce-motion", !!SET.hud.reduceMotion);
   }
 
   function applyAllSettings() {
@@ -1645,6 +1711,25 @@
     },
     onWorld() {
       applyWorldSettings();
+    },
+    // Opzioni → "Parti dalla mia posizione": chiede la posizione al browser
+    startHere() {
+      if (!navigator.geolocation) {
+        toast("Questo browser non dà la posizione");
+        return;
+      }
+      toast("Chiedo la posizione al browser…");
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          SET.start = { name: "La tua posizione", lng: pos.coords.longitude, lat: pos.coords.latitude, heading: 0, user: true };
+          window.GameSettings.save();
+          C.setResume(null);
+          C.save();
+          location.reload();
+        },
+        () => toast("Posizione non disponibile: scegli un posto dalla mappa (M)"),
+        { timeout: 15000 }
+      );
     },
     onHud() {
       applyHudSettings();
@@ -1843,7 +1928,29 @@
     },
   });
   let activeMission = null;
-  minimapOthers = () => traffic.minimapDots().concat(missions.dots(), props.minimapDots(), postcardDots);
+  // --- Cose da fare a piedi (piedi.js): 100 attività, taccuino col tasto O ---
+  const footAct = window.FootActivities.create({
+    foot: onFoot, car, world, props, traffic, career: C, origin,
+    toast: (t) => toast(t),
+    flash: (t) => flashMessage(t),
+    getCar3d: () => car3d,
+    buildingsNear: (bb) => buildingsNear(bb),
+    missionActive: () => !!missions.active,
+    fade: (fn) => fx.fade(fn),
+    fuelOn: () => !!SET.world.fuel,
+    carModel: () => look.modelId,
+    bringCar(x, y, heading) {
+      car.x = x;
+      car.y = y;
+      car.theta = heading;
+      car.u = car.v = car.r = 0;
+      car.steer = 0;
+      car.drift = 0;
+      rewindBuf.length = 0;
+      skidActive = null;
+    },
+  });
+  minimapOthers = () => traffic.minimapDots().concat(missions.dots(), props.minimapDots(), postcardDots, footAct.minimapDots());
 
   // --- Caricamento: zona vista dall'alto e nome ---------------------------
   const loadingEl = document.getElementById("loading");
@@ -1999,7 +2106,8 @@
   function onCrash(p, lx, lz, fxs) {
     const s = car.lastImpact;
     const mat = car.lastImpactMaterial;
-    const k = mat === "oggetto" ? 0.3 : 1;
+    const light = SET.world.damage !== "realistici"; // danni leggeri (opzione)
+    const k = (mat === "oggetto" ? 0.3 : 1) * (light ? 0.5 : 1);
     C.damage = C.damage + Math.pow(Math.max(0, s - 2.5), 1.25) * 0.011 * k;
     if (s > 4) fxs.debris(p[0], p[1], Math.min(16, Math.round(s)), 0, 0);
     if (s > 5) {
@@ -2007,7 +2115,7 @@
       car.wheelDamage[w] = Math.min(1, car.wheelDamage[w] + (s - 5) * 0.08);
       // foratura solo negli schianti violenti (oltre ~80 km/h di urto) e di
       // rado: forare spesso era frustrante
-      if (s > 22 && !car.punctured[w] && Math.random() < 0.15) {
+      if (!light && s > 22 && !car.punctured[w] && Math.random() < 0.15) {
         car.punctured[w] = true;
         flashMessage("Gomma forata!");
       }
@@ -2328,7 +2436,7 @@
       if (Math.hypot(p.x - fo.x, p.y - fo.y) < 4.5 && fo.speedKmh < 3) here = p;
     }
     // nascondiglio: fermi dentro senza polizia a vista, le stelle si spengono
-    hiddenNow = !!(here && here.kind === "nascondiglio");
+    hiddenNow = !!(here && here.kind === "nascondiglio") || !!footAct.hidden;
     if (hiddenNow && traffic.wanted > 0) {
       const seen = traffic.vehicles.some((v) => v.kind === "polizia" && Math.hypot(v.x - fo.x, v.y - fo.y) < 60);
       hideT = seen ? 0 : hideT + 0.5;
@@ -2556,7 +2664,7 @@
         sunScreen = [p.x, p.y - (sunNow.el / vfov) * window.innerHeight];
       }
     }
-    fx.update({ dt, speedKmh: car.speedKmh, view: onFoot.active ? "piedi" : view, hour: world.hour(), inTunnel, night: world.night, sun: sunNow, sunScreen, weather: world.weather });
+    fx.update({ dt, speedKmh: SET.hud.reduceMotion ? Math.min(car.speedKmh, 110) : car.speedKmh, view: onFoot.active ? "piedi" : view, hour: world.hour(), inTunnel, night: world.night, sun: sunNow, sunScreen, weather: world.weather });
     fx.telemetry(car, dt);
   }
 
@@ -2750,6 +2858,13 @@
       map.jumpTo({ center: origin.toLngLat(car.x, car.y), zoom, pitch, bearing: previewBearing });
       return;
     }
+    if (document.body.classList.contains("photo") && view === "terza") {
+      // modalità foto: il mondo si ferma, la telecamera gira attorno col mouse
+      accumulator = 0;
+      updateCamera(dt);
+      if (car3d) car3d.update(car.x, car.y, car.headingDeg);
+      return;
+    }
     if (mapMode) {
       // Pausa: nessuna fisica, la telecamera la muove chi guarda la mappa.
       accumulator = 0;
@@ -2770,6 +2885,7 @@
     world.update(dt);
     traffic.update(dt);
     missions.update(dt);
+    footAct.update(dt);
 
     accumulator += dt;
     let input = readInput();
@@ -2793,7 +2909,8 @@
     }
     recordRewind(dt);
     updateDamageAndFuel(dt, input);
-    props.update(dt, { limit: currentLimit });
+    const foP = focus();
+    props.update(dt, { limit: currentLimit, focus: { x: foP.x, y: foP.y } });
 
     updateCamera(dt);
     updateSkidMarks(dt);
@@ -2820,6 +2937,7 @@
     hud.update(dt, car, SET, view === "alto" ? 0 : camHeading, { vmaxKmh: model && model.measured ? model.measured.vmaxKmh : 240, limit: currentLimit, cruiseKmh });
     // gomme sul bagnato e raffiche di vento
     carAudio.setWet(onFoot.active ? 0 : props.wetness || 0);
+    if (carAudio.setCityNight) carAudio.setCityNight(world.night);
     const wnd = world.wind;
     carAudio.setWind(wnd ? Math.min(1, (Math.hypot(wnd.x || 0, wnd.y || 0) + (wnd.gust || 0)) / 12) : 0);
     // sopra il limite di 10 km/h: due "bip", una volta finché non si rallenta
@@ -2855,7 +2973,7 @@
     updateCareerHud(dt);
     updateScreenFx(dt);
     carAudio.update(dt, car, input);
-    speedBlur.style.opacity = String(Math.max(0, Math.min(1, (car.speedKmh - 70) / 110)));
+    speedBlur.style.opacity = SET.hud.reduceMotion ? "0" : String(Math.max(0, Math.min(1, (car.speedKmh - 70) / 110)));
     if (car3d) car3d.update(car.x, car.y, car.headingDeg);
 
     hudSpeed.textContent = Math.round(onFoot.active ? onFoot.speedKmh : car.speedKmh).toString();

@@ -16,6 +16,14 @@
 // arancio e rosa, crepuscolo viola), stelle che compaiono piano, fulmini nei
 // rovesci forti, pavé e prato bagnati più scivolosi, neve che resta ai bordi
 // della carreggiata, ghiaccio nero sui ponti nelle notti d'inverno.
+// 1.0: stagioni dal mese e dall'emisfero (il meteo "variabile" le segue:
+// niente neve d'estate né vicino all'equatore), fulmini rari d'inverno,
+// arcobaleno raro alla fine della pioggia col sole basso, nuvole che passano
+// e fanno ombra (spinte dal vento), nebbia del brutto tempo grigia e legata
+// all'altezza del sole, fase della luna (con la luna piena meno stelle),
+// foschia del mattino secondo la stagione e più fitta vicino all'acqua, brina
+// nelle mattine serene d'inverno, vento più forte sui ponti e fermo in
+// galleria, fari che sul bagnato arrivano meno lontano.
 // ============================================================================
 
 (function () {
@@ -136,6 +144,59 @@
     return { horizon, high: hexMix(S[i][2], S[i + 1][2], t), space: hexMix(S[i][3], S[i + 1][3], t), blend: S[i][4] + (S[i + 1][4] - S[i][4]) * t };
   }
 
+  // 1.0: stagione meteorologica dal mese del computer (dicembre-febbraio
+  // inverno, ecc.), rovesciata nell'emisfero sud. Vicino all'equatore
+  // (entro i tropici) "tropicale": niente neve.
+  function seasonAt(latDeg) {
+    const m = new Date().getMonth();
+    const south = typeof latDeg === "number" && latDeg < 0;
+    const mm = south ? (m + 6) % 12 : m;
+    const s = mm === 11 || mm <= 1 ? "inverno" : mm <= 4 ? "primavera" : mm <= 7 ? "estate" : "autunno";
+    return { name: s, tropical: typeof latDeg === "number" && Math.abs(latDeg) < 23.4, month: mm, day: new Date().getDate() };
+  }
+
+  // Pesi del meteo "variabile" per stagione (più sole d'estate, più pioggia
+  // e nebbia in autunno e inverno); la neve solo d'inverno e solo lontano
+  // dall'equatore (di più verso i poli). Sono pesi del gioco, non statistiche.
+  function weatherWeights(latDeg) {
+    const s = seasonAt(latDeg);
+    const a = Math.abs(latDeg || 45);
+    const W = {
+      inverno: { sereno: 3, pioggia: 2, nebbia: 2, neve: a >= 40 ? 1.2 : a >= 30 ? 0.4 : 0 },
+      primavera: { sereno: 3, pioggia: 2, nebbia: 0.5, neve: a >= 55 ? 0.3 : 0 },
+      estate: { sereno: 5, pioggia: 1.5, nebbia: 0.2, neve: 0 },
+      autunno: { sereno: 2.5, pioggia: 2.5, nebbia: 1.5, neve: a >= 50 ? 0.3 : 0 },
+    }[s.name];
+    if (s.tropical) W.neve = 0;
+    return W;
+  }
+
+  // Fase della luna (0 nuova, 0,5 piena) dal mese sinodico medio di
+  // 29,530589 giorni contato da una luna nuova nota (6 gennaio 2000, 18:14 UT).
+  function moonPhase() {
+    const days = (Date.now() - Date.UTC(2000, 0, 6, 18, 14)) / 86400000;
+    const p = (days / 29.530589) % 1;
+    return p < 0 ? p + 1 : p;
+  }
+
+  // Rumore liscio (valori 0..1) per le nuvole: griglia con valori a caso
+  // fissi e passaggio morbido tra un nodo e l'altro.
+  function vnoise(x, y) {
+    const xi = Math.floor(x);
+    const yi = Math.floor(y);
+    const fx = x - xi;
+    const fy = y - yi;
+    const h = (i, j) => {
+      const s = Math.sin((xi + i) * 127.1 + (yi + j) * 311.7) * 43758.5453;
+      return s - Math.floor(s);
+    };
+    const sx = fx * fx * (3 - 2 * fx);
+    const sy = fy * fy * (3 - 2 * fy);
+    const a = h(0, 0) + (h(1, 0) - h(0, 0)) * sx;
+    const b = h(0, 1) + (h(1, 1) - h(0, 1)) * sx;
+    return a + (b - a) * sy;
+  }
+
   function create(map, origin, car, audio, getCar3d, cockpit) {
     const S = window.GameSettings.settings;
     const canvas = document.createElement("canvas");
@@ -180,6 +241,24 @@
     let mist = 0;
     // aderenza che cambia in modo graduale tra una superficie e l'altra
     let gripNow = 1;
+    // 1.0: ponte sotto l'auto (letto con la superficie, ogni 0,2 s), acqua
+    // vicina (fiumi, laghi: entro 200 m), nuvole, arcobaleno, brina, luna.
+    let bridgeNow = false;
+    let surfaceRead = false;
+    let waterNear = 0;
+    let cloudCover = 0;
+    const cloudDrift = { x: Math.random() * 5000, y: Math.random() * 5000 };
+    let cloudShade = 0;
+    let cloudShadeAhead = 0;
+    let rainRecent = Infinity; // secondi dall'ultima pioggia vera
+    let rainbowRolled = true; // per ogni rovescio si tira a sorte una volta
+    let rainbowT = 0;
+    let rainbowDur = 0;
+    let rainbow = 0;
+    let frost = 0;
+    let frostInit = false;
+    const moon = { phase: 0, illum: 0, light: 0 };
+    let moonAge = 99;
 
     const data = {
       obstacles: [], // {ring, bbox}: recinzioni, siepi, muri, acqua
@@ -373,6 +452,19 @@
       const tunnel = tunnelRaw && tunnelFor >= 0.6;
       tunnelNow = tunnel; // anche per i fari: niente ricerca a ogni fotogramma
       const bridge = !tunnel && !!nearestRoad(car.x, car.y, 8, (r) => r.structure === "bridge");
+      bridgeNow = bridge;
+      surfaceRead = true;
+      // acqua entro 200 m (per la foschia del mattino): solo i bordi dei riquadri
+      let wn = 0;
+      for (const o of data.obstacles) {
+        if (o.kind !== "acqua" || !o.bbox) continue;
+        const b = o.bbox;
+        const dx = car.x < b.minX ? b.minX - car.x : car.x > b.maxX ? car.x - b.maxX : 0;
+        const dy = car.y < b.minY ? b.minY - car.y : car.y > b.maxY ? car.y - b.maxY : 0;
+        const d = Math.hypot(dx, dy);
+        if (d < 200) wn = Math.max(wn, 1 - d / 200);
+      }
+      waterNear = wn;
       if (!onRoad && data.grass.some(inGrass)) {
         name = "prato";
         grip = 0.55;
@@ -406,6 +498,12 @@
         if (name === "pavé") k *= 1 - 0.15 * wetOnly;
         else if (name === "prato") k *= 1 - 0.2 * wetOnly;
         else if (name === "sterrato") k *= 1 - 0.12 * wetOnly;
+        // 1.0: brina delle mattine serene d'inverno: l'erba gelata e le
+        // pietre del pavé scivolano un po' di più (l'asfalto trafficato no)
+        if (frost > 0.05) {
+          if (name === "prato") k *= 1 - 0.15 * frost;
+          else if (name === "pavé") k *= 1 - 0.06 * frost;
+        }
         // 0.8: la neve resta di più ai bordi della carreggiata (le ruote
         // delle altre auto la tolgono al centro): verso il marciapiede si
         // scivola di più
@@ -476,6 +574,97 @@
       }
     }
 
+    // 1.0: ombra delle nuvole in un punto (0 sole, 1 ombra): campo di rumore
+    // nel piano delle ombre, spostato dal vento; più copertura, più ombra.
+    function cloudShadeAt(x, y) {
+      if (cloudCover < 0.02) return 0;
+      const ux = x - cloudDrift.x;
+      const uy = y - cloudDrift.y;
+      const n = 0.65 * vnoise(ux / 420, uy / 420) + 0.35 * vnoise(ux / 170 + 7.3, uy / 170 + 1.1);
+      const t = 1 - cloudCover;
+      const s = Math.max(0, Math.min(1, (n - (t - 0.08)) / 0.16));
+      return s * s * (3 - 2 * s);
+    }
+
+    // 1.0: nuvole, arcobaleno, brina e luna (chiamata dal meteo).
+    function updateSky(dt, hr, season) {
+      const deg = sunEl !== undefined ? (sunEl * 180) / Math.PI : null;
+      // copertura: piena con pioggia e neve, alta con la nebbia; col sereno
+      // qualche nuvola che va e viene (di più col meteo variabile)
+      const wave = 0.5 + 0.5 * Math.sin(weatherClock / 140 + 0.6);
+      const fair = S.world.weather === "variabile" ? 0.15 + 0.3 * wave : 0.03 + 0.17 * wave;
+      const coverT = weather === "pioggia" || weather === "neve" ? fair + (1 - fair) * Math.min(1, weatherLevel * 1.4) : weather === "nebbia" ? Math.max(fair, 0.6 * weatherLevel) : fair;
+      cloudCover += (coverT - cloudCover) * Math.min(1, dt / 30);
+      if (!isFinite(cloudCover)) cloudCover = 0;
+      // in quota le nuvole corrono più del vento a terra (niente raffiche)
+      const aloft = 4 + 5 * (weather === "sereno" ? 0 : weatherLevel);
+      cloudDrift.x += Math.sin(wind.dir) * aloft * dt;
+      cloudDrift.y += Math.cos(wind.dir) * aloft * dt;
+      if (!isFinite(cloudDrift.x) || !isFinite(cloudDrift.y)) cloudDrift.x = cloudDrift.y = 0;
+      const sh = car.getShape ? car.getShape() : null;
+      cloudShade = cloudShadeAt(car.x, car.y);
+      cloudShadeAhead = sh ? cloudShadeAt(car.x + sh.fwd[0] * 120, car.y + sh.fwd[1] * 120) : cloudShade;
+
+      // arcobaleno: alla fine di un rovescio, col sole tra 3° e 40° (sopra i
+      // 42° l'arco sta tutto sotto l'orizzonte) e non coperto; una volta su tre
+      const raining = weather === "pioggia" && weatherLevel > 0.35;
+      if (raining) {
+        rainRecent = 0;
+        rainbowRolled = false;
+      } else rainRecent += dt;
+      const sunOk = deg !== null && deg > 3 && deg < 40;
+      if (!rainbowRolled && !raining && rainRecent < 60 && sunOk) {
+        rainbowRolled = true;
+        if (Math.random() < 0.35) {
+          rainbowDur = 100 + Math.random() * 60;
+          rainbowT = rainbowDur;
+        }
+      }
+      rainbowT = Math.max(0, rainbowT - dt);
+      let rbT = 0;
+      if (rainbowT > 0 && sunOk && !tunnelNow) {
+        const env = Math.min(1, (rainbowDur - rainbowT) / 15, rainbowT / 30);
+        // più vivo col sole basso, smorto se una nuvola copre il sole
+        rbT = env * Math.min(1, (42 - deg) / 15) * (1 - 0.85 * cloudShade);
+      }
+      rainbow += (rbT - rainbow) * Math.min(1, dt * 0.8);
+      if (!isFinite(rainbow)) rainbow = 0;
+
+      // brina: notti e mattine serene d'inverno (il suolo si raffredda
+      // irradiando verso il cielo sgombro), se ne va col sole sopra i 10°
+      const clear = (weather === "sereno" || weatherLevel < 0.1) && cloudCover < 0.4;
+      let frostT = 0;
+      if (season.name === "inverno" && !season.tropical && clear) {
+        frostT = deg !== null ? (deg < 0 ? 1 : Math.max(0, 1 - deg / 10)) : hr < 9 || hr > 18 ? 1 : 0;
+      }
+      if (!frostInit) {
+        frostInit = true;
+        frost = frostT;
+      } else frost += (frostT - frost) * Math.min(1, dt / (frostT > frost ? 90 : 40));
+      if (!isFinite(frost)) frost = 0;
+
+      // luna: fase dal calendario; in cielo circa sei ore prima e dopo il suo
+      // passaggio a sud, che ritarda di ~50 minuti al giorno (piena: a
+      // mezzanotte; primo quarto: al tramonto). Approssimato.
+      moonAge += dt;
+      if (moonAge > 5) {
+        moonAge = 0;
+        const p = moonPhase();
+        moon.phase = p;
+        moon.illum = (1 - Math.cos(2 * Math.PI * p)) / 2;
+        const real = S.world.timeMode !== "scelta" && S.world.timeMode !== "ciclo";
+        const solar = ((real ? hr - clockZone() + origin.lng0 / 15 : hr) % 24 + 24) % 24;
+        const transit = (12 + p * 24) % 24;
+        let dh = Math.abs(solar - transit);
+        if (dh > 12) dh = 24 - dh;
+        const up = Math.max(0, Math.min(1, (6 - dh) / 1.5));
+        const dark = deg === null ? (night ? 1 : 0) : Math.max(0, Math.min(1, (-2 - deg) / 6));
+        const sky = weather === "sereno" ? 1 - 0.8 * cloudCover : 0.2;
+        moon.light = moon.illum * up * dark * sky;
+        if (!isFinite(moon.light)) moon.light = 0;
+      }
+    }
+
     function updateWeather(dt) {
       const chosen = S.world.weather;
       let next = chosen;
@@ -483,8 +672,19 @@
         variableTimer -= dt;
         if (variableTimer <= 0) {
           variableTimer = 150 + Math.random() * 200;
-          const pick = ["sereno", "sereno", "pioggia", "nebbia", "neve"];
-          pendingWeather = pick[Math.floor(Math.random() * pick.length)];
+          // 1.0: scelta pesata secondo la stagione e il posto
+          const Wt = weatherWeights(origin.lat0);
+          let tot = 0;
+          for (const k in Wt) tot += Wt[k];
+          let r = Math.random() * tot;
+          pendingWeather = "sereno";
+          for (const k in Wt) {
+            r -= Wt[k];
+            if (r < 0) {
+              pendingWeather = k;
+              break;
+            }
+          }
         }
         next = pendingWeather || weather;
       }
@@ -516,7 +716,10 @@
       const gustTarget = gustT > 0 ? 1 : 0;
       wind.gust += (gustTarget - wind.gust) * Math.min(1, dt * 1.5);
       const bad = weather === "sereno" ? 0 : weatherLevel;
-      const strength = 1.5 + 4 * bad + wind.gust * (3 + 6 * bad);
+      // 1.0: sui ponti (allo scoperto, in alto) il vento si sente di più,
+      // in galleria quasi per niente
+      const exposure = tunnelNow ? 0.15 : bridgeNow ? 1.35 : 1;
+      const strength = (1.5 + 4 * bad + wind.gust * (3 + 6 * bad)) * exposure;
       wind.x = Math.sin(wind.dir) * strength;
       wind.y = Math.cos(wind.dir) * strength;
 
@@ -536,8 +739,15 @@
 
       // foschia del mattino: dalle 5 alle 10, più fitta verso le 7
       const hr = hourNow();
-      const mistTarget = hr >= 5 && hr < 10 ? Math.max(0, 1 - Math.abs(hr - 7) / 3) * (0.6 + 0.4 * roadWet) : 0;
+      // 1.0: più frequente in autunno e inverno, poca d'estate; più fitta
+      // vicino a fiumi e laghi
+      const season = seasonAt(origin.lat0);
+      const seasonMist = { inverno: 1.1, primavera: 0.8, estate: 0.4, autunno: 1.2 }[season.name] || 1;
+      const mistTarget = hr >= 5 && hr < 10 ? Math.min(1, Math.max(0, 1 - Math.abs(hr - 7) / 3) * (0.6 + 0.4 * roadWet) * seasonMist * (1 + 0.4 * waterNear)) : 0;
       mist += (mistTarget - mist) * Math.min(1, dt / 8);
+      if (!isFinite(mist)) mist = 0;
+
+      updateSky(dt, hr, season);
 
       // nebbia della mappa: colore secondo la luce (rosata all'alba,
       // calda al tramonto, scura di notte); la nebbia vera è più fitta la mattina
@@ -554,7 +764,7 @@
       // fin dove Mapbox lo permette: la distanza massima è 20 volte quella
       // del punto guardato (in prima persona circa 280 m).
       const fk = world.fogScale || 1;
-      const fogKey = (lv > 0.03 ? `${preset}${Math.round(lv * 12)}` : `no${preset}${deg}|${Math.round(mist * 5)}`) + `|${fk}`;
+      const fogKey = (lv > 0.03 ? `${preset}${weather}${Math.round(lv * 12)}|${deg !== null ? Math.round(deg / 2) : ""}` : `no${preset}${deg}|${Math.round(mist * 5)}|${Math.round(moon.light * 5)}`) + `|${fk}`;
       if (fogKey !== fogSet) {
         fogSet = fogKey;
         const COL = {
@@ -563,7 +773,20 @@
           dusk: ["#d9bfa6", "#b9a39a"],
           day: ["#d7dbe0", "#c3c8cf"],
         };
-        const [c1, c2] = COL[preset] || COL.day;
+        let [c1, c2] = COL[preset] || COL.day;
+        // 1.0: col brutto tempo il colore segue l'altezza del sole grado per
+        // grado e tende al grigio (piovoso scuro, neve chiara e fredda, nebbia
+        // lattea): prima al tramonto la pioggia restava rosa-arancio
+        const sb = deg !== null ? skyFor(deg, hr < 12) : null;
+        if (sb && lv > 0.03) {
+          const GREY = { pioggia: ["#7d848d", "#6c737c"], neve: ["#cfd6de", "#bcc4ce"], nebbia: ["#c8ccd0", "#b8bdc3"] }[weather] || ["#9aa0a8", "#8a9098"];
+          const dayK = Math.max(0, Math.min(1, (deg + 6) / 12));
+          const g1 = hexMix("#2b2f38", GREY[0], dayK);
+          const g2 = hexMix("#1b1e25", GREY[1], dayK);
+          const k = Math.min(0.9, 0.5 + 0.4 * lv);
+          c1 = hexMix(sb.horizon, g1, k);
+          c2 = hexMix(sb.high, g2, k);
+        }
         // colore del cielo sopra l'orizzonte: senza, con la visuale bassa
         // della prima persona sopra l'orizzonte restava una fascia nera
         const SKY = { night: "#0d1220", dawn: "#d9b2a6", dusk: "#c48d70", day: "#9fc4e4" };
@@ -577,7 +800,8 @@
             // foschia).
             const s = deg !== null ? skyFor(deg, hr < 12) : null;
             if (s) {
-              const stars = Math.max(0, Math.min(1, (-4 - deg) / 8)) * 0.35 * (1 - Math.min(0.8, mist));
+              // 1.0: la luna alta e piena schiarisce il cielo: meno stelle
+              const stars = Math.max(0, Math.min(1, (-4 - deg) / 8)) * 0.35 * (1 - Math.min(0.8, mist)) * (1 - 0.55 * moon.light);
               map.setFog({ range: fk > 1 ? [14, 20] : [8, 20], color: s.horizon, "high-color": s.high, "space-color": s.space, "horizon-blend": s.blend, "star-intensity": Number(stars.toFixed(3)) });
             } else {
               map.setFog({ range: fk > 1 ? [14, 20] : [8, 20], color: c1, "high-color": sky, "space-color": sky, "horizon-blend": 0.08, "star-intensity": preset === "night" ? 0.25 : 0 });
@@ -599,11 +823,14 @@
       // dell'intensità): un lampo doppio ogni 15-50 s. Lo schermo lo
       // disegna fx2d leggendo world.lightning.
       lightningT = Math.max(0, lightningT - dt);
-      const storm = weather === "pioggia" && weatherLevel > 0.7 && intensity > 0.82;
+      // 1.0: d'inverno i temporali sono rari (servono rovesci più forti e i
+      // lampi sono molto più radi), d'estate più frequenti
+      const sName = season.name;
+      const storm = weather === "pioggia" && weatherLevel > (sName === "inverno" ? 0.85 : 0.7) && intensity > (sName === "inverno" ? 0.9 : 0.82);
       if (storm) {
         lightningAt -= dt;
         if (lightningAt <= 0) {
-          lightningAt = 15 + Math.random() * 35;
+          lightningAt = (15 + Math.random() * 35) * (sName === "inverno" ? 3 : sName === "estate" ? 0.7 : 1);
           lightningT = 0.45;
           lightningCount++;
         }
@@ -764,8 +991,14 @@
       const rings = [];
       // nella foschia la luce si sparge: un po' più chiara vicino all'auto
       const scatter = 1 + Math.min(0.5, murk);
+      // 1.0: l'asfalto bagnato rimanda la luce in avanti come uno specchio
+      // invece di spargerla: il fascio lontano si vede meno; la neve a
+      // terra invece schiarisce tutto
+      const wetOnly = tunnelNow ? 0 : roadWet * (1 - snowCover);
+      const snowLift = tunnelNow ? 1 : 1 + 0.4 * snowCover;
       for (const [frac, o0] of [[1, 0.09], [0.62, 0.1], [0.3, 0.12]]) {
-        const o = o0 * (frac < 0.5 ? scatter : 1);
+        const wetK = frac > 0.9 ? 1 - 0.35 * wetOnly : frac > 0.5 ? 1 - 0.2 * wetOnly : 1;
+        const o = o0 * (frac < 0.5 ? scatter : 1) * wetK * snowLift;
         const ring = [[bx - rx * 0.8, by - ry * 0.8], [bx + rx * 0.8, by + ry * 0.8]];
         for (let i = ends.length - 1; i >= 0; i--) {
           const [dx, dy, d] = ends[i];
@@ -847,8 +1080,11 @@
       inTunnel() {
         return tunnelNow; // stessa regola dei fari (vedi updateSurface)
       },
+      // 1.0: letto con la superficie ogni 0,2 s (stessa regola), niente
+      // ricerca tra le strade a ogni chiamata
       onBridge() {
-        return !!nearestRoad(car.x, car.y, 8, (r) => r.structure === "bridge");
+        if (!surfaceRead) return !!nearestRoad(car.x, car.y, 8, (r) => r.structure === "bridge"); // prima lettura
+        return bridgeNow;
       },
       nearestRoad,
       elevation,
@@ -913,6 +1149,37 @@
       },
       get sunElevation() {
         return sunEl;
+      },
+      // Aggiunte 1.0 (facoltative): stagione {name, tropical, month, day},
+      // nuvole (copertura 0..1, ombra sull'auto e 120 m avanti), arcobaleno
+      // 0..1, brina 0..1, luna {phase, illum, light}, acqua vicina 0..1.
+      get season() {
+        return seasonAt(origin.lat0);
+      },
+      get clouds() {
+        return cloudCover;
+      },
+      get cloudShade() {
+        return cloudShade;
+      },
+      get cloudShadeAhead() {
+        return cloudShadeAhead;
+      },
+      cloudShadeAt,
+      get rainbow() {
+        return rainbow;
+      },
+      get frost() {
+        return frost;
+      },
+      get moon() {
+        return moon;
+      },
+      get moonLight() {
+        return moon.light;
+      },
+      get waterNear() {
+        return waterNear;
       },
     };
     // il mondo attuale, per chi non lo riceve (finestre, effetti sullo schermo)

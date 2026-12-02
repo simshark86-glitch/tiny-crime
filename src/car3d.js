@@ -185,6 +185,33 @@
     return g;
   }
 
+  // Disco sfocato del cerchio che gira forte (geometria per misura e un
+  // materiale per tutti). setWheelBlur lo accende sopra una certa velocità
+  // angolare (rad/s), con un po' di isteresi per non sfarfallare.
+  const blurGeoCache = new Map();
+  function blurWheelGeo(r, w) {
+    const key = r.toFixed(3) + "|" + w.toFixed(3);
+    let g = blurGeoCache.get(key);
+    if (!g) {
+      g = new THREE.CylinderGeometry(r * 0.63, r * 0.63, w + 0.014, 18);
+      blurGeoCache.set(key, g);
+    }
+    return g;
+  }
+  let blurMatShared = null;
+  function blurWheelMat() {
+    if (!blurMatShared) blurMatShared = phong(0x7d8187, { shininess: 70, specular: 0x666666 });
+    return blurMatShared;
+  }
+  function setWheelBlur(w, rate) {
+    if (!w.blur) return;
+    const a = Math.abs(rate);
+    const on = w.blur.visible ? a > 38 : a > 46;
+    if (on === w.blur.visible) return;
+    w.blur.visible = on;
+    w.rim.visible = !on;
+  }
+
   // Numero di gara in un cerchio bianco.
   function numberTexture(num) {
     const c = document.createElement("canvas");
@@ -342,9 +369,42 @@
     return mergeStatic(g);
   }
 
-  // Cerchio di una ruota secondo il disegno scelto.
+  // Cerchio di una ruota secondo il disegno scelto. 1.0: il cerchio fuso si
+  // costruisce una volta per disegno e misura e poi si clona (geometrie e
+  // materiali condivisi): con decine di auto nel traffico sono molte meno
+  // geometrie in memoria. Cromo e grigio dei cerchi non cambiano mai.
+  const rimCache = new Map();
   function rimFor(design, wheelR, wheelW, chrome, trim) {
+    const key = design + "|" + wheelR.toFixed(3) + "|" + wheelW.toFixed(3) + "|" + chrome.color.getHex() + "|" + trim.color.getHex();
+    let tpl = rimCache.get(key);
+    if (!tpl) {
+      tpl = rimBuild(design, wheelR, wheelW, chrome, trim);
+      rimCache.set(key, tpl);
+    }
+    return tpl.clone();
+  }
+  // Copricerchio di plastica argentata con le feritoie (auto di tutti i giorni)
+  let hubcapMat = null;
+  function rimBuild(design, wheelR, wheelW, chrome, trim) {
     const g = new THREE.Group();
+    if (design === "copricerchio") {
+      if (!hubcapMat) hubcapMat = phong(0xa9adb3, { shininess: 45, specular: 0x555555 });
+      const disc = new THREE.Mesh(new THREE.CylinderGeometry(wheelR * 0.66, wheelR * 0.66, wheelW + 0.012, 20), hubcapMat);
+      disc.rotation.z = Math.PI / 2;
+      g.add(disc);
+      const slotGeo = new THREE.BoxGeometry(wheelW + 0.02, wheelR * 0.2, 0.035);
+      for (let k = 0; k < 8; k++) {
+        const a = (k * Math.PI * 2) / 8;
+        const slot = new THREE.Mesh(slotGeo, trim);
+        slot.rotation.x = a;
+        slot.position.set(0, Math.cos(a) * wheelR * 0.43, Math.sin(a) * wheelR * 0.43);
+        g.add(slot);
+      }
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(wheelR * 0.14, wheelR * 0.14, wheelW + 0.022, 10), trim);
+      cap.rotation.z = Math.PI / 2;
+      g.add(cap);
+      return mergeStatic(g);
+    }
     if (design === "pieni") {
       const disc = new THREE.Mesh(new THREE.CylinderGeometry(wheelR * 0.64, wheelR * 0.64, wheelW + 0.012, 24), chrome);
       disc.rotation.z = Math.PI / 2;
@@ -378,7 +438,27 @@
     const model = window.CarModels.CAR_MODELS[modelId] || window.CarModels.CAR_MODELS.utilitaria;
     if (model.body.style === "moto") return buildBikeMesh(model, colorHex, plateText, options);
     const opts = Object.assign({ finish: "lucida", rims: "3 razze", livery: null, driver: true }, options || {});
-    const b = model.body;
+    // 1.0: le auto del traffico non sono più tutte uguali. Sulla stessa
+    // scocca (misure e fisica invariate) l'abitacolo cambia forma: tre
+    // volumi, due volumi col portellone quasi verticale, familiare col tetto
+    // lungo e le barre. Forme generiche, nessun modello vero. Cerchi diversi
+    // (anche il copricerchio di plastica) e qualche tetto in due colori.
+    let shape = opts.shape || null;
+    const traffic = !!opts.driverVariety;
+    if (!shape && traffic && model.body.style === "berlina") {
+      const r = Math.random();
+      shape = r < 0.4 ? "tre volumi" : r < 0.75 ? "due volumi" : "familiare";
+    }
+    const SHAPES = {
+      "due volumi": { cabinLen: 0.62, cabinShift: -0.42, topZ: 0.78, topShift: -0.2 },
+      familiare: { cabinLen: 0.7, cabinShift: -0.5, topZ: 0.86, topShift: -0.18 },
+    };
+    const shapeK = SHAPES[shape] || null;
+    const b = shapeK ? Object.assign({}, model.body, { cabinLen: shapeK.cabinLen, cabinShift: shapeK.cabinShift }) : model.body;
+    if (traffic && !(options && options.rims)) {
+      const RIM_POOL = ["copricerchio", "copricerchio", "copricerchio", "5 razze", "multirazze", "pieni", "3 razze"];
+      opts.rims = b.style === "furgone" ? (Math.random() < 0.6 ? "copricerchio" : "pieni") : RIM_POOL[Math.floor(Math.random() * RIM_POOL.length)];
+    }
     const { L, W, sillY, beltY, roofY, wheelR, wheelW } = b;
 
     const root = new THREE.Group(); // segue l'auto, non le sospensioni
@@ -463,16 +543,30 @@
     } else {
       const coupe = b.style === "coupe";
       const suv = b.style === "suv";
+      // forma del vetro: stringimento in alto (x), accorciamento (z) e arretramento
+      const topZc = shapeK ? shapeK.topZ : coupe ? 0.5 : suv ? 0.8 : 0.62;
+      const topSh = shapeK ? shapeK.topShift : coupe ? -0.2 : suv ? -0.06 : -0.12;
       const cabin = new THREE.Mesh(
-        taperedBox(W * 0.9, cabinH, L * b.cabinLen, coupe ? 0.8 : suv ? 0.92 : 0.84, coupe ? 0.5 : suv ? 0.8 : 0.62, coupe ? -0.2 : suv ? -0.06 : -0.12),
+        taperedBox(W * 0.9, cabinH, L * b.cabinLen, coupe ? 0.8 : suv ? 0.92 : 0.84, topZc, topSh),
         glass
       );
       cabin.position.set(0, beltY + cabinH / 2, b.cabinShift);
       body.add(cabin);
-      const roofLen = L * b.cabinLen * (coupe ? 0.46 : suv ? 0.78 : 0.58);
-      const roof = new THREE.Mesh(new THREE.BoxGeometry(W * 0.9 * (coupe ? 0.78 : suv ? 0.9 : 0.82), 0.05, roofLen), paint);
-      roof.position.set(0, roofY - 0.025, b.cabinShift + (coupe ? -0.2 : suv ? -0.06 : -0.12));
+      const roofLen = L * b.cabinLen * (shapeK ? topZc * 0.94 : coupe ? 0.46 : suv ? 0.78 : 0.58);
+      // tetto in tinta o, su qualche auto del traffico, nero o bianco
+      const twoTone = traffic && !opts.plain && b.style === "berlina" && Math.random() < 0.16;
+      const roofMat = twoTone ? phong(contrastOf(colorHex) === 0x161616 ? 0x161616 : 0xf2f2f0, { shininess: fin.shininess, specular: fin.specular }) : paint;
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(W * 0.9 * (coupe ? 0.78 : suv ? 0.9 : 0.82), 0.05, roofLen), roofMat);
+      roof.position.set(0, roofY - 0.025, b.cabinShift + topSh);
       body.add(roof);
+      if (shape === "familiare") {
+        // barre sul tetto lungo della familiare
+        for (const sx of [1, -1]) {
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.04, roofLen * 0.9), trim);
+          bar.position.set(sx * W * 0.35, roofY + 0.02, b.cabinShift + topSh);
+          body.add(bar);
+        }
+      }
       // montanti in tinta: la cabina di vetro sembra una cabina
       for (const sx of [1, -1]) {
         const post = new THREE.Mesh(new THREE.BoxGeometry(0.05, cabinH * 0.95, 0.07), paint);
@@ -483,7 +577,7 @@
         belt.position.set(sx * (W * 0.45 + 0.004), beltY + 0.012, b.cabinShift);
         body.add(belt);
       }
-      const roofZ = b.cabinShift + (coupe ? -0.2 : suv ? -0.06 : -0.12);
+      const roofZ = b.cabinShift + topSh;
       // terzo stop sul bordo del tetto, antenna a stilo
       const st3 = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.03, 0.03), lights.stop);
       st3.position.set(0, roofY - 0.04, roofZ - roofLen / 2 - 0.01);
@@ -495,9 +589,8 @@
       // riflessi: tetto e parabrezza (sulla sua inclinazione)
       sheenPlane(W * 0.62, roofLen * 0.9, 0, roofY + 0.002, roofZ);
       const Lc = L * b.cabinLen;
-      const topZ = coupe ? 0.5 : suv ? 0.8 : 0.62;
       const zb = b.cabinShift + Lc / 2;
-      const zt = b.cabinShift + (Lc / 2) * topZ + (coupe ? -0.2 : suv ? -0.06 : -0.12);
+      const zt = b.cabinShift + (Lc / 2) * topZc + topSh;
       const slope = Math.atan2(zb - zt, cabinH);
       const wsSheen = new THREE.Mesh(new THREE.PlaneGeometry(W * 0.62, Math.hypot(zb - zt, cabinH) * 0.85), sheen);
       wsSheen.rotation.x = -slope;
@@ -714,6 +807,10 @@
     const drlGeo = new THREE.BoxGeometry(0.3, 0.018, 0.02);
     // fanale posteriore che gira sulla fiancata
     const wrapGeo = new THREE.BoxGeometry(0.02, 0.1, 0.16);
+    const tailGeo = new THREE.BoxGeometry(0.38, 0.13, 0.04);
+    const tailBezelGeo = new THREE.BoxGeometry(0.42, 0.17, 0.03);
+    const reflGeo = new THREE.BoxGeometry(0.1, 0.035, 0.02);
+    const repGeo = new THREE.BoxGeometry(0.012, 0.035, 0.09);
     for (const sx of [1, -1]) {
       const bezel = new THREE.Mesh(bezelGeo, dark);
       bezel.position.set(sx * (W / 2 - 0.26), lampY - 0.005, L / 2 + 0.002);
@@ -729,9 +826,23 @@
       const drl = new THREE.Mesh(drlGeo, lights.head);
       drl.position.set(sx * (W / 2 - 0.26), lampY - 0.072, L / 2 + 0.012);
       body.add(drl);
-      const tl = new THREE.Mesh(headGeo, lights.tail);
-      tl.position.set(sx * (W / 2 - 0.26), lampY + 0.02, -L / 2 - 0.01);
+      // fanale dietro più grande, in una cornice scura: si legge bene da
+      // lontano, acceso e spento
+      const tBezel = new THREE.Mesh(tailBezelGeo, dark);
+      tBezel.position.set(sx * (W / 2 - 0.25), lampY + 0.01, -L / 2 - 0.004);
+      body.add(tBezel);
+      const tl = new THREE.Mesh(tailGeo, lights.tail);
+      tl.position.set(sx * (W / 2 - 0.25), lampY + 0.02, -L / 2 - 0.012);
       body.add(tl);
+      // catadiottro rosso sul paraurti dietro
+      const refl = new THREE.Mesh(reflGeo, lights.tail);
+      refl.position.set(sx * (W / 2 - 0.12), sillY + 0.1, -L / 2 - 0.085);
+      body.add(refl);
+      // ripetitore laterale della freccia sul parafango davanti: le svolte
+      // si vedono anche di fianco
+      const rep = new THREE.Mesh(repGeo, sx > 0 ? lights.indR : lights.indL);
+      rep.position.set(sx * (W / 2 + 0.006), sillY + (beltY - sillY) * 0.72, L / 2 - b.axleFromEnd + wheelR + 0.18);
+      body.add(rep);
       const wrap = new THREE.Mesh(wrapGeo, lights.tail);
       wrap.position.set(sx * (W / 2 + 0.004), lampY + 0.02, -L / 2 + 0.07);
       body.add(wrap);
@@ -766,6 +877,18 @@
         const rest = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.08), seatMat);
         rest.position.set(sx * W * 0.22, beltY + 0.31, seatZ - 0.27);
         body.add(back, rest);
+      }
+      // 1.0: plancia sotto il parabrezza e divano dietro: dai vetri
+      // l'abitacolo non sembra più vuoto (stesso materiale: una mesh sola)
+      const dashZ = b.style === "furgone" ? L / 2 - 0.62 : b.cabinShift + L * b.cabinLen * 0.36;
+      const dashM = new THREE.Mesh(new THREE.BoxGeometry(W * 0.86, 0.16, 0.34), seatMat);
+      dashM.position.set(0, beltY - 0.02, dashZ);
+      body.add(dashM);
+      if (b.style !== "furgone" && b.style !== "coupe") {
+        const benchBack = new THREE.Mesh(new THREE.BoxGeometry(W * 0.78, 0.42, 0.1), seatMat);
+        benchBack.position.set(0, beltY - 0.04, seatZ - 0.95);
+        benchBack.rotation.x = -0.2;
+        body.add(benchBack);
       }
     }
     // --- Fasci dei fari col buio (solo l'auto di chi gioca) ---
@@ -806,9 +929,20 @@
         const tire = new THREE.Mesh(tireGeo, dark);
         tire.rotation.z = Math.PI / 2;
         spin.add(tire);
-        spin.add(rimFor(opts.rims, wheelR, wheelW, chrome, trim));
+        const rim = rimFor(opts.rims, wheelR, wheelW, chrome, trim);
+        spin.add(rim);
+        // in velocità le razze diventano un disco sfocato (niente effetto
+        // stroboscopico di razze ferme o che girano al contrario); i cerchi
+        // pieni e i copricerchi non ne hanno bisogno
+        let blur = null;
+        if (opts.rims !== "pieni" && opts.rims !== "copricerchio") {
+          blur = new THREE.Mesh(blurWheelGeo(wheelR, wheelW), blurWheelMat());
+          blur.rotation.z = Math.PI / 2;
+          blur.visible = false;
+          pivot.add(blur);
+        }
         tilt.add(pivot);
-        wheels.push({ pivot, spin, front: z > 0, baseY: wheelR });
+        wheels.push({ pivot, spin, front: z > 0, baseY: wheelR, rim, blur });
         contact.push(addContact(root, sx * (W / 2 - wheelW / 2 + 0.02), z, wheelW * 1.7, wheelR * 1.5));
       }
     }
@@ -945,7 +1079,16 @@
       const tire = new THREE.Mesh(tireGeo, dark);
       tire.rotation.z = Math.PI / 2;
       spin.add(tire);
-      spin.add(rimFor(opts.rims || "5 razze", r, b.wheelW, chrome, dark));
+      const rimD = opts.rims || "5 razze";
+      const rim = rimFor(rimD, r, b.wheelW, chrome, dark);
+      spin.add(rim);
+      let blur = null;
+      if (rimD !== "pieni" && rimD !== "copricerchio") {
+        blur = new THREE.Mesh(blurWheelGeo(r, b.wheelW), blurWheelMat());
+        blur.rotation.z = Math.PI / 2;
+        blur.visible = false;
+        pivot.add(blur);
+      }
       if (z > 0) {
         const fork = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.7, 0.05), chrome);
         fork.position.set(0, 0.32, -0.06);
@@ -970,7 +1113,7 @@
         mergeStatic(pivot);
       }
       tilt.add(pivot);
-      wheels.push({ pivot, spin, front: z > 0, baseY: r });
+      wheels.push({ pivot, spin, front: z > 0, baseY: r, rim, blur });
     }
 
     // Motociclista: anche sulla sella, busto chino, mani sul manubrio e
@@ -986,6 +1129,8 @@
         for (const l of p.legs) {
           l.hip.rotation.x = -0.854 - lean;
           l.knee.rotation.x = 1.44;
+          // stivale appoggiato sulla pedana, non di punta
+          if (l.foot) l.foot.rotation.x = -(lean + l.hip.rotation.x + l.knee.rotation.x);
         }
         for (const a of p.arms) a.rotation.x = -0.858 - lean;
         for (const e of p.elbows) e.rotation.x = -0.2;
@@ -1031,7 +1176,11 @@
       const z = pos.getZ(i);
       const d = Math.hypot(x - lx, z - lz);
       if (d > radius) continue;
-      const k = depth * (1 - d / radius);
+      // 1.0: lamiera accartocciata, non una conca liscia: ogni vertice
+      // rientra un po' di più o di meno (pieghe fisse per punto, niente caso)
+      const crease = 0.7 + 0.6 * (0.5 + 0.5 * Math.sin(x * 23.1 + z * 17.3 + pos.getY(i) * 31.7));
+      const fall = 1 - d / radius;
+      const k = depth * fall * Math.sqrt(fall) * crease;
       // spinge verso il centro, senza attraversare l'abitacolo
       const nx = Math.abs(x) / (W / 2);
       const nz = Math.abs(z) / (L / 2);
@@ -1213,6 +1362,7 @@
         // ruote (gomma a terra: il cerchio scende)
         c.wheels.forEach((w, i) => {
           w.spin.rotation.x += state.wheelSpinRate * dt;
+          setWheelBlur(w, state.wheelSpinRate);
           if (w.front) w.pivot.rotation.y = state.steer; // + = verso destra
           w.pivot.position.y = w.baseY - (state.flat[i] ? w.baseY * 0.22 : 0);
         });
@@ -1325,11 +1475,17 @@
     buildCarMesh,
     dentMesh: dent,
     mergeStatic,
+    setWheelBlur,
+    // stato dell'auto di chi gioca (frecce, buio, freno): lo legge l'abitacolo
+    lastState: null,
     FINISHES,
     RIMS: ["3 razze", "5 razze", "multirazze", "pieni"],
     attach(map, originLng, originLat) {
       const { layer, pose, carPose, state, config, updaters, loose } = createCar3DLayer(originLng, originLat);
       map.addLayer(layer);
+      window.Car3D.lastState = state;
+      // latitudine della partenza: dice in che emisfero siamo (stagioni)
+      window.Car3D.originLat = originLat;
       return {
         state,
         // posizione dell'auto (e, se nessuno va a piedi, centro della scena)
